@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 unicode-segmentation.workspace = true
+serde.workspace = true
+serde_json.workspace = true

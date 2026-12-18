@@ -1,0 +1,13 @@
+[package]
+name = "sepia-epub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sepia-core.workspace = true
+zip.workspace = true
+roxmltree.workspace = true
+html5ever.workspace = true
+cssparser.workspace = true
+unicode-segmentation.workspace = true

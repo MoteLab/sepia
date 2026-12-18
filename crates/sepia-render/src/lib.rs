@@ -1,13 +1,25 @@
+pub mod images;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use sepia_core::ThemePalette;
-use sepia_layout::{ChapterLayout, PageLayout, PositionedGlyphRun};
+use sepia_core::{BookId, BookSource, ThemePalette};
+use sepia_layout::{
+    ChapterLayout, FillKind, PageDecoration, PageLayout, PositionedGlyphRun, PositionedImage,
+    RunColorKind,
+};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 use swash::{CacheKey, FontRef};
+
+pub use images::{
+    DEFAULT_IMAGE_CACHE_BYTES, DecodedImage, ImageDecoder, ImageError, ResourceLoader,
+    decode_raster_downscaled, decode_svg_clamped, peak_concurrent_large_decodes,
+    probe_image_dimensions,
+};
+use images::{ImageCache, ImageCacheKey};
 
 pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -208,7 +220,6 @@ impl PageCache {
     fn insert(&mut self, key: PageCacheKey, page: RenderedPage) {
         let bytes = page.rgba.len();
         if bytes > self.max_bytes {
-            // Even on ultra-high-res viewports exceeding budget, never exceed the byte budget.
             return;
         }
         self.tick += 1;
@@ -241,6 +252,11 @@ impl PageCache {
         }
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.cur_bytes = 0;
+    }
+
     fn clear_stale(&mut self, layout_generation: u64, paint_generation: u64) {
         self.entries.retain(|k, v| {
             let keep =
@@ -263,6 +279,10 @@ pub struct RenderCacheStats {
     pub page_entries: usize,
     pub page_hits: u64,
     pub page_misses: u64,
+    pub image_bytes: usize,
+    pub image_entries: usize,
+    pub image_hits: u64,
+    pub image_misses: u64,
 }
 
 pub struct PageRenderer {
@@ -270,6 +290,9 @@ pub struct PageRenderer {
     font_keys: HashMap<(u64, u32), CacheKey>,
     glyph_cache: GlyphCache,
     page_cache: PageCache,
+    image_cache: ImageCache,
+    book_id: Option<BookId>,
+    image_decoder: ImageDecoder,
     /// Reusable scratch RGBA buffer to reduce transient allocation peaks.
     scratch_rgba: Vec<u8>,
 }
@@ -282,11 +305,26 @@ impl Default for PageRenderer {
 
 impl PageRenderer {
     pub fn new(glyph_budget_bytes: usize, page_budget_bytes: usize) -> Self {
+        Self::with_budgets(
+            glyph_budget_bytes,
+            page_budget_bytes,
+            DEFAULT_IMAGE_CACHE_BYTES,
+        )
+    }
+
+    pub fn with_budgets(
+        glyph_budget_bytes: usize,
+        page_budget_bytes: usize,
+        image_budget_bytes: usize,
+    ) -> Self {
         Self {
             scale_cx: ScaleContext::new(),
             font_keys: HashMap::new(),
             glyph_cache: GlyphCache::new(glyph_budget_bytes),
             page_cache: PageCache::new(page_budget_bytes),
+            image_cache: ImageCache::new(image_budget_bytes),
+            book_id: None,
+            image_decoder: ImageDecoder::default(),
             scratch_rgba: Vec::new(),
         }
     }
@@ -301,10 +339,27 @@ impl PageRenderer {
             page_entries: self.page_cache.entries.len(),
             page_hits: self.page_cache.hits,
             page_misses: self.page_cache.misses,
+            image_bytes: self.image_cache.cur_bytes,
+            image_entries: self.image_cache.entries.len(),
+            image_hits: self.image_cache.hits,
+            image_misses: self.image_cache.misses,
         }
     }
 
-    /// Drops cached pages from superseded generations while preserving the glyph cache.
+    /// Scope resource paths and decoded pages to this book and its image budget.
+    /// The layout probe and renderer must use the same decoder.
+    pub fn set_book(&mut self, book_id: BookId, book: &dyn BookSource) -> ImageDecoder {
+        let decoder = ImageDecoder::for_book(book);
+        if self.book_id != Some(book_id) || self.image_decoder != decoder {
+            self.book_id = Some(book_id);
+            self.image_decoder = decoder;
+            self.image_cache.clear();
+            self.page_cache.clear();
+        }
+        decoder
+    }
+
+    /// Drops cached pages from superseded generations while preserving glyph and image caches.
     pub fn retain_generation(&mut self, layout_generation: u64, paint_generation: u64) {
         self.page_cache
             .clear_stale(layout_generation, paint_generation);
@@ -317,6 +372,25 @@ impl PageRenderer {
         palette: ThemePalette,
         layout_generation: u64,
         paint_generation: u64,
+    ) -> RenderedPage {
+        self.render_page_with_resources(
+            chapter,
+            page_index,
+            palette,
+            layout_generation,
+            paint_generation,
+            None,
+        )
+    }
+
+    pub fn render_page_with_resources(
+        &mut self,
+        chapter: &ChapterLayout,
+        page_index: usize,
+        palette: ThemePalette,
+        layout_generation: u64,
+        paint_generation: u64,
+        mut resource_loader: Option<ResourceLoader<'_>>,
     ) -> RenderedPage {
         let width = chapter.viewport_width_px.max(1);
         let height = chapter.viewport_height_px.max(1);
@@ -340,7 +414,14 @@ impl PageRenderer {
         }
 
         if let Some(page) = chapter.pages.get(page_index) {
-            self.rasterize_page_into_scratch(page, chapter.margin_x_px, width, height, palette);
+            self.rasterize_page_into_scratch(
+                page,
+                chapter.margin_x_px,
+                width,
+                height,
+                palette,
+                &mut resource_loader,
+            );
         }
 
         let rgba: Arc<[u8]> = Arc::from(self.scratch_rgba.as_slice());
@@ -362,87 +443,269 @@ impl PageRenderer {
         width: u32,
         height: u32,
         palette: ThemePalette,
+        resource_loader: &mut Option<ResourceLoader<'_>>,
     ) {
-        let fg = palette.fg;
+        // 1. Background decorations (code backdrop, blockquote bar, rules).
+        for deco in &page.decorations {
+            if matches!(
+                deco.kind,
+                FillKind::CodeBg | FillKind::QuoteBar | FillKind::Rule | FillKind::ImagePlaceholder
+            ) {
+                let color = decoration_color(deco.kind, palette);
+                fill_rect_alpha(&mut self.scratch_rgba, width, height, deco, color);
+            }
+        }
 
+        // 2. Positioned images (raster & SVG, downsampled & cached in 24 MiB LRU).
+        for img in &page.images {
+            self.draw_positioned_image(img, width, height, palette, resource_loader);
+        }
+
+        // 3. Text glyph runs.
         for line in &page.lines {
-            let baseline_y = line.baseline_px.round() as i32;
+            self.draw_runs(
+                &line.runs,
+                margin_x_px + line.x_offset_px,
+                line.baseline_px,
+                width,
+                height,
+                palette,
+            );
+        }
 
-            for run in &line.runs {
-                let font_bytes: &[u8] = run.font_data.data.as_ref();
-                let Some(mut font_ref) =
-                    FontRef::from_index(font_bytes, run.font_data.index as usize)
-                else {
-                    continue;
+        // 4. Foreground text decorations (underlines, link underlines, strikethroughs).
+        for deco in &page.decorations {
+            if matches!(
+                deco.kind,
+                FillKind::Underline | FillKind::LinkUnderline | FillKind::Strikethrough
+            ) {
+                let color = decoration_color(deco.kind, palette);
+                fill_rect_alpha(&mut self.scratch_rgba, width, height, deco, color);
+            }
+        }
+    }
+
+    fn draw_runs(
+        &mut self,
+        runs: &[PositionedGlyphRun],
+        line_left: f32,
+        baseline: f32,
+        width: u32,
+        height: u32,
+        palette: ThemePalette,
+    ) {
+        let baseline_y = baseline.round() as i32;
+        for run in runs {
+            let fg = match run.color_kind {
+                RunColorKind::Normal => palette.fg,
+                RunColorKind::Muted => palette.muted,
+                RunColorKind::Accent => palette.accent,
+            };
+            let font_bytes: &[u8] = run.font_data.data.as_ref();
+            let Some(mut font_ref) = FontRef::from_index(font_bytes, run.font_data.index as usize)
+            else {
+                continue;
+            };
+            let font_blob_id = run.font_data.data.id();
+            font_ref.key = *self
+                .font_keys
+                .entry((font_blob_id, run.font_data.index))
+                .or_default();
+            let coords_hash = hash_coords(&run.normalized_coords);
+
+            for glyph in &run.glyphs {
+                let abs_x = line_left + glyph.x;
+                let origin_x = abs_x.floor() as i32;
+                let frac_x = (abs_x - origin_x as f32).clamp(0.0, 0.999);
+                let subpixel_bin = (frac_x * 4.0) as u8;
+                let origin_y = baseline_y + glyph.y_offset.round() as i32;
+
+                let gkey = GlyphCacheKey {
+                    font_blob_id,
+                    font_index: run.font_data.index,
+                    glyph_id: glyph.id,
+                    size_bits: run.font_size_px.to_bits(),
+                    embolden: run.embolden,
+                    subpixel_x: subpixel_bin,
+                    coords_hash,
                 };
-                let font_blob_id = run.font_data.data.id();
-                // Stable CacheKey per (font_blob_id, font_index) so swash::ScaleContext reuses font tables.
-                font_ref.key = *self
-                    .font_keys
-                    .entry((font_blob_id, run.font_data.index))
-                    .or_default();
-                let coords_hash = hash_coords(&run.normalized_coords);
 
-                for glyph in &run.glyphs {
-                    let abs_x = margin_x_px + glyph.x;
-                    let origin_x = abs_x.floor() as i32;
-                    let frac_x = (abs_x - origin_x as f32).clamp(0.0, 0.999);
-                    let subpixel_bin = (frac_x * 4.0) as u8;
-                    let origin_y = baseline_y + glyph.y_offset.round() as i32;
-
-                    let gkey = GlyphCacheKey {
-                        font_blob_id,
-                        font_index: run.font_data.index,
-                        glyph_id: glyph.id,
-                        size_bits: run.font_size_px.to_bits(),
-                        embolden: run.embolden,
-                        subpixel_x: subpixel_bin,
-                        coords_hash,
-                    };
-
-                    // Draw misses directly so even glyphs larger than the cache remain visible.
-                    let mut rasterized = None;
-                    let cg = match self.glyph_cache.get(&gkey) {
-                        Some(cached) => cached,
-                        None => rasterized.insert(CachedGlyph::rasterize(
-                            &mut self.scale_cx,
-                            font_ref,
-                            run,
-                            gkey,
-                        )),
-                    };
-                    if cg.width > 0 && cg.height > 0 {
-                        let dst_x0 = origin_x + cg.left;
-                        let dst_y0 = origin_y - cg.top;
-                        if cg.is_color {
-                            blit_color_glyph(
-                                &mut self.scratch_rgba,
-                                width,
-                                height,
-                                dst_x0,
-                                dst_y0,
-                                cg.width,
-                                cg.height,
-                                &cg.data,
-                            );
-                        } else {
-                            blit_alpha_glyph(
-                                &mut self.scratch_rgba,
-                                width,
-                                height,
-                                dst_x0,
-                                dst_y0,
-                                cg.width,
-                                cg.height,
-                                &cg.data,
-                                fg,
-                            );
-                        }
-                    }
-                    if let Some(glyph) = rasterized {
-                        self.glyph_cache.insert(gkey, glyph);
+                let mut rasterized = None;
+                let cg = match self.glyph_cache.get(&gkey) {
+                    Some(cached) => cached,
+                    None => rasterized.insert(CachedGlyph::rasterize(
+                        &mut self.scale_cx,
+                        font_ref,
+                        run,
+                        gkey,
+                    )),
+                };
+                if cg.width > 0 && cg.height > 0 {
+                    let dst_x0 = origin_x + cg.left;
+                    let dst_y0 = origin_y - cg.top;
+                    if cg.is_color {
+                        blit_color_glyph(
+                            &mut self.scratch_rgba,
+                            width,
+                            height,
+                            dst_x0,
+                            dst_y0,
+                            cg.width,
+                            cg.height,
+                            &cg.data,
+                        );
+                    } else {
+                        blit_alpha_glyph(
+                            &mut self.scratch_rgba,
+                            width,
+                            height,
+                            dst_x0,
+                            dst_y0,
+                            cg.width,
+                            cg.height,
+                            &cg.data,
+                            fg,
+                        );
                     }
                 }
+                if let Some(glyph) = rasterized {
+                    self.glyph_cache.insert(gkey, glyph);
+                }
+            }
+        }
+    }
+
+    fn draw_positioned_image(
+        &mut self,
+        img: &PositionedImage,
+        viewport_w: u32,
+        viewport_h: u32,
+        palette: ThemePalette,
+        resource_loader: &mut Option<ResourceLoader<'_>>,
+    ) {
+        let target_w = img.width.round().max(1.0) as u32;
+        let target_h = img.height.round().max(1.0) as u32;
+        let cache_id = if !img.resource_key.is_empty() {
+            img.resource_key.as_str()
+        } else {
+            img.inline_svg.as_deref().unwrap_or("")
+        };
+        let ckey = ImageCacheKey::new(cache_id, target_w, target_h);
+
+        let decoded = if let Some(hit) = self.image_cache.get(&ckey) {
+            Some(hit)
+        } else {
+            let loaded = if img.is_svg {
+                let raw_svg = if let Some(inline) = &img.inline_svg {
+                    Some(inline.as_bytes().to_vec())
+                } else {
+                    resource_loader
+                        .as_deref_mut()
+                        .and_then(|loader| loader(&img.resource_key))
+                };
+                raw_svg.and_then(|bytes| {
+                    let mut load = |k: &str| resource_loader.as_deref_mut().and_then(|f| f(k));
+                    self.image_decoder
+                        .decode_svg(
+                            &bytes,
+                            &img.resource_key,
+                            (target_w, target_h),
+                            (viewport_w, viewport_h),
+                            Some(&mut load),
+                        )
+                        .ok()
+                })
+            } else {
+                resource_loader
+                    .as_deref_mut()
+                    .and_then(|loader| loader(&img.resource_key))
+                    .and_then(|bytes| {
+                        self.image_decoder
+                            .decode_raster(&bytes, (target_w, target_h), (viewport_w, viewport_h))
+                            .ok()
+                    })
+            };
+
+            if let Some(ref d) = loaded {
+                self.image_cache.insert(ckey, d.clone());
+            }
+            loaded
+        };
+
+        if let Some(decoded) = decoded {
+            let dst_x0 = (img.x + (img.width - decoded.width as f32) * 0.5).round() as i32;
+            let dst_y0 = (img.y + (img.height - decoded.height as f32) * 0.5).round() as i32;
+            blit_color_glyph(
+                &mut self.scratch_rgba,
+                viewport_w,
+                viewport_h,
+                dst_x0,
+                dst_y0,
+                decoded.width,
+                decoded.height,
+                &decoded.rgba,
+            );
+        } else {
+            // Subtle placeholder when an image is missing, over budget or SVG is disabled.
+            let box_deco = PageDecoration {
+                x: img.x,
+                y: img.y,
+                width: img.width,
+                height: img.height,
+                kind: FillKind::ImagePlaceholder,
+            };
+            let bg = decoration_color(FillKind::ImagePlaceholder, palette);
+            fill_rect_alpha(
+                &mut self.scratch_rgba,
+                viewport_w,
+                viewport_h,
+                &box_deco,
+                bg,
+            );
+            self.draw_runs(&img.alt_runs, img.x, img.y, viewport_w, viewport_h, palette);
+        }
+    }
+}
+
+fn decoration_color(kind: FillKind, palette: ThemePalette) -> [u8; 4] {
+    match kind {
+        FillKind::CodeBg => [palette.fg[0], palette.fg[1], palette.fg[2], 16],
+        FillKind::ImagePlaceholder => [palette.muted[0], palette.muted[1], palette.muted[2], 32],
+        FillKind::QuoteBar => [palette.accent[0], palette.accent[1], palette.accent[2], 150],
+        FillKind::Rule => [palette.muted[0], palette.muted[1], palette.muted[2], 90],
+        FillKind::Underline => [palette.fg[0], palette.fg[1], palette.fg[2], 190],
+        FillKind::LinkUnderline => [palette.accent[0], palette.accent[1], palette.accent[2], 170],
+        FillKind::Strikethrough => [palette.muted[0], palette.muted[1], palette.muted[2], 210],
+    }
+}
+
+fn fill_rect_alpha(buf: &mut [u8], buf_w: u32, buf_h: u32, deco: &PageDecoration, color: [u8; 4]) {
+    let a = color[3] as u16;
+    if a == 0 {
+        return;
+    }
+    let x0 = (deco.x.floor() as i32).clamp(0, buf_w as i32) as u32;
+    let y0 = (deco.y.floor() as i32).clamp(0, buf_h as i32) as u32;
+    let x1 = ((deco.x + deco.width).ceil() as i32).clamp(0, buf_w as i32) as u32;
+    let y1 = ((deco.y + deco.height).ceil() as i32).clamp(0, buf_h as i32) as u32;
+    let inv = 255 - a;
+
+    for y in y0..y1 {
+        let row = (y as usize) * (buf_w as usize);
+        for x in x0..x1 {
+            let idx = (row + x as usize) * 4;
+            if a == 255 {
+                buf[idx] = color[0];
+                buf[idx + 1] = color[1];
+                buf[idx + 2] = color[2];
+                buf[idx + 3] = 255;
+            } else {
+                buf[idx] = ((color[0] as u16 * a + buf[idx] as u16 * inv + 127) / 255) as u8;
+                buf[idx + 1] =
+                    ((color[1] as u16 * a + buf[idx + 1] as u16 * inv + 127) / 255) as u8;
+                buf[idx + 2] =
+                    ((color[2] as u16 * a + buf[idx + 2] as u16 * inv + 127) / 255) as u8;
+                buf[idx + 3] = 255;
             }
         }
     }
@@ -543,7 +806,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use sepia_core::{ChapterDoc, ThemeKind, TypographyConfig};
+    use sepia_core::{
+        BlockKind, BlockStyle, ChapterDoc, ImageBlockData, MAX_IMAGE_PIXELS, TextBlock, ThemeKind,
+        TypographyConfig,
+    };
     use sepia_layout::{LayoutEngine, LayoutParams};
 
     fn sample_layout(text: &str, typography: TypographyConfig) -> ChapterLayout {
@@ -568,6 +834,258 @@ mod tests {
             .count()
     }
 
+    fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let row: Vec<u8> = rgba.repeat(w as usize);
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..h {
+                data.extend_from_slice(&row);
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+        out
+    }
+
+    /// Minimal valid PNG header claiming `w x h` without full pixel payload (tests header-only check!).
+    fn make_png_header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        buf.extend_from_slice(&13u32.to_be_bytes());
+        let crc_start = buf.len();
+        buf.extend_from_slice(b"IHDR");
+        buf.extend_from_slice(&w.to_be_bytes());
+        buf.extend_from_slice(&h.to_be_bytes());
+        buf.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &buf[crc_start..] {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        buf.extend_from_slice(&(!crc).to_be_bytes());
+        // Append an empty IDAT chunk so `png` finishes reading pre-IDAT headers cleanly.
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(b"IDAT");
+        buf.extend_from_slice(&0x35AF_061Eu32.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn svg_header_probe_handles_multibyte_characters_across_byte_4096() {
+        let mut svg = String::from(r#"<svg viewBox="0 0 100 50"><text>"#);
+        svg.push_str(&" ".repeat(4095 - svg.len()));
+        svg.push_str("中文</text></svg>");
+        assert_eq!(probe_image_dimensions(svg.as_bytes(), true), Ok((100, 50)));
+    }
+
+    #[test]
+    fn rejects_over_32m_pixel_image_at_header_without_decoding() {
+        // 8000 x 5000 = 40,000,000 pixels > 32,000,000 limit.
+        let giant_header = make_png_header_only(8000, 5000);
+        let err = probe_image_dimensions(&giant_header, false).unwrap_err();
+        assert_eq!(
+            err,
+            ImageError::TooManyPixels {
+                width: 8000,
+                height: 5000,
+                limit: MAX_IMAGE_PIXELS
+            }
+        );
+        let decode_err = decode_raster_downscaled(&giant_header, 400, 300, 800, 600).unwrap_err();
+        assert!(matches!(decode_err, ImageError::TooManyPixels { .. }));
+    }
+
+    #[test]
+    fn downscales_raster_and_serializes_concurrent_large_decodes() {
+        // 1200 x 900 = 1.08M pixels (> LARGE_IMAGE_THRESHOLD_PIXELS).
+        let big_png = Arc::new(make_solid_png(1200, 900, [180, 90, 40, 255]));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let bytes = Arc::clone(&big_png);
+            handles.push(std::thread::spawn(move || {
+                decode_raster_downscaled(&bytes, 240, 180, 800, 600).unwrap()
+            }));
+        }
+        for h in handles {
+            let img = h.join().unwrap();
+            assert_eq!((img.width, img.height), (240, 180));
+            assert_eq!(img.rgba.len(), 240 * 180 * 4);
+        }
+        assert!(peak_concurrent_large_decodes() <= 1);
+    }
+
+    #[test]
+    fn renders_raster_illustration_and_clamped_svg_into_page() {
+        let png_bytes = make_solid_png(300, 200, [40, 140, 90, 255]);
+        let svg_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4000 3000"><rect x="0" y="0" width="4000" height="3000" fill="#c05030"/></svg>"##;
+
+        let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let mut engine = LayoutEngine::new(Some(&font_dir));
+        let doc = ChapterDoc::new(
+            "ch_img.xhtml",
+            "Images",
+            vec![
+                TextBlock::plain(
+                    0,
+                    BlockKind::Image(ImageBlockData {
+                        resource_key: "OEBPS/img/photo.png".into(),
+                        alt: "Photo".into(),
+                        caption: Some("照片说明".into()),
+                        is_svg: false,
+                        inline_svg: None,
+                    }),
+                    "照片说明".into(),
+                    BlockStyle::default(),
+                ),
+                TextBlock::plain(
+                    1,
+                    BlockKind::Image(ImageBlockData {
+                        resource_key: String::new(),
+                        alt: "Vector".into(),
+                        caption: None,
+                        is_svg: true,
+                        inline_svg: Some(svg_xml.into()),
+                    }),
+                    "Vector".into(),
+                    BlockStyle {
+                        page_break_before: true,
+                        ..Default::default()
+                    },
+                ),
+            ],
+        );
+
+        let params = LayoutParams {
+            viewport_width_px: 600,
+            viewport_height_px: 500,
+            scale_factor: 1.0,
+            typography: TypographyConfig::default(),
+        };
+        let layout = engine.layout_chapter_with_images(&doc, &params, &mut |img| {
+            if img.is_svg {
+                img.inline_svg
+                    .as_deref()
+                    .and_then(|s| probe_image_dimensions(s.as_bytes(), true).ok())
+            } else {
+                probe_image_dimensions(&png_bytes, false).ok()
+            }
+        });
+        assert_eq!(layout.page_count(), 2);
+
+        let mut renderer = PageRenderer::default();
+        let palette = ThemeKind::Sepia.palette();
+        let mut loader = |key: &str| (key == "OEBPS/img/photo.png").then(|| png_bytes.clone());
+
+        let p0 = renderer.render_page_with_resources(&layout, 0, palette, 1, 1, Some(&mut loader));
+        assert!(inked_pixels(&p0, palette) > 10_000);
+        assert!(renderer.stats().image_entries >= 1);
+
+        let p1 = renderer.render_page_with_resources(&layout, 1, palette, 1, 1, Some(&mut loader));
+        assert!(inked_pixels(&p1, palette) > 10_000);
+
+        // Verify SVG clamp strictly never exceeds 2x viewport even when requested larger.
+        #[cfg(feature = "svg")]
+        {
+            let clamped =
+                decode_svg_clamped(svg_xml.as_bytes(), "", 5000, 5000, 400, 300, None).unwrap();
+            assert!(clamped.width <= 800 && clamped.height <= 600);
+        }
+    }
+
+    #[test]
+    fn inline_images_use_line_positions_and_fall_back_to_alt_text() {
+        use sepia_core::{InlineSpan, InlineStyle};
+
+        let mut mixed = TextBlock::plain(
+            0,
+            BlockKind::Paragraph,
+            "示例说明".into(),
+            BlockStyle::default(),
+        );
+        let image = |byte_offset| InlineSpan::InlineImage {
+            resource_key: "icon.png".into(),
+            alt: "图示".into(),
+            byte_offset,
+        };
+        mixed.spans.push(image("示例".len() as u32));
+        mixed.spans.push(InlineSpan::Link {
+            target: "#ref".into(),
+            is_footnote_ref: false,
+            byte_range: 6..12,
+            style: InlineStyle::default(),
+        });
+        let mut only = TextBlock::plain(
+            1,
+            BlockKind::Paragraph,
+            String::new(),
+            BlockStyle {
+                page_break_before: true,
+                ..Default::default()
+            },
+        );
+        only.spans.push(image(0));
+        let doc = ChapterDoc::new("icons", "Icons", vec![mixed, only]);
+        let mut engine = LayoutEngine::new(sepia_layout::discover_font_dir().as_deref());
+        let params = LayoutParams {
+            viewport_width_px: 540,
+            viewport_height_px: 340,
+            scale_factor: 1.0,
+            typography: TypographyConfig::default(),
+        };
+        let layout = engine.layout_chapter_with_images(&doc, &params, &mut |_| Some((64, 28)));
+        let first = &layout.pages[0];
+        let line = &first.lines[0];
+        let icon = &first.images[0];
+        assert_eq!((line.byte_start, line.byte_end), (0, 12));
+        assert_eq!(icon.byte_offset, 6);
+        assert!(icon.y >= line.top_px && icon.y + icon.height <= line.top_px + line.line_height_px);
+        let link = line
+            .runs
+            .iter()
+            .find(|r| r.color_kind == RunColorKind::Accent)
+            .unwrap();
+        assert!(icon.x > layout.margin_x_px);
+        assert!(icon.x + icon.width <= layout.margin_x_px + link.glyphs[0].x);
+        assert_eq!(layout.page_for_position(1, 0), 1);
+
+        let palette = ThemeKind::Sepia.palette();
+        let mut renderer = PageRenderer::default();
+        let missing = renderer.render_page(&layout, 1, palette, 1, 1);
+        assert!(
+            missing
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[0].abs_diff(palette.bg[0]) > 40)
+        );
+
+        let color = [255, 0, 0, 255];
+        let png = make_solid_png(64, 28, color);
+        let mut loader = |key: &str| (key == "icon.png").then(|| png.clone());
+        let found =
+            renderer.render_page_with_resources(&layout, 1, palette, 2, 1, Some(&mut loader));
+        assert_eq!(
+            found
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| **pixel == color)
+                .count(),
+            64 * 28
+        );
+    }
+
     #[test]
     fn small_glyph_budgets_preserve_every_pixel() {
         let chapter = sample_layout("第一章\n\n秋夜读书 Sepia 秋夜", TypographyConfig::default());
@@ -587,7 +1105,6 @@ mod tests {
         let mut chapter = sample_layout("字", TypographyConfig::default());
         let mut renderer = PageRenderer::default();
         let palette = ThemeKind::Sepia.palette();
-        // Keep the same glyph and position while varying only the physical size.
         chapter.pages[0].lines[0].runs[0].font_size_px = 22.08;
         renderer.render_page(&chapter, 0, palette, 1, 1);
         chapter.pages[0].lines[0].runs[0].font_size_px = 22.0;
@@ -623,7 +1140,6 @@ mod tests {
 
     #[test]
     fn rare_cjk_glyphs_render_via_a_bundled_fallback() {
-        // Literata lacks both characters. Put WenKai second to exercise fallback on any host.
         let mut fonts = TypographyConfig::default();
         std::mem::swap(&mut fonts.cjk_font, &mut fonts.latin_font);
         let mut fallback = sample_layout("龘𠂔", fonts);
@@ -633,7 +1149,6 @@ mod tests {
             .flat_map(|run| &run.glyphs);
         assert_eq!(glyphs.filter(|g| g.id != 0).count(), 2);
         let primary = sample_layout("龘𠂔", TypographyConfig::default());
-        // The first family's metrics affect the line baseline even when all glyphs fall back.
         fallback.pages[0].lines[0].baseline_px = primary.pages[0].lines[0].baseline_px;
         let mut renderer = PageRenderer::default();
         let palette = ThemeKind::Sepia.palette();
@@ -685,7 +1200,6 @@ mod tests {
                 "scale {scale} rendered too few inked pixels: {inked}"
             );
 
-            // Save snapshot PNG for visual inspection
             save_png(
                 &root.join(format!(
                     "target/v0_snapshots/mixed_{}pct.png",
@@ -693,13 +1207,8 @@ mod tests {
                 )),
                 &page,
             );
-            eprintln!(
-                "[v0.0 render] scale={scale:.2} ({w}x{h}): layout={}us, render={}us, inked_px={inked}",
-                chapter.layout_elapsed_us, page.render_elapsed_us
-            );
         }
 
-        // Verify 4K byte budget enforcement (3840x2160 RGBA = 31.64 MiB -> at most 1 page in 32 MiB budget)
         let params_4k = LayoutParams {
             viewport_width_px: 3840,
             viewport_height_px: 2160,
@@ -719,14 +1228,6 @@ mod tests {
                 stats.page_bytes
             );
         }
-        let stats = renderer_4k.stats();
-        eprintln!(
-            "[v0.0 4K budget] page_entries={}, page_bytes={:.1} MiB, glyph_entries={}, glyph_bytes={:.1} KiB",
-            stats.page_entries,
-            stats.page_bytes as f64 / (1024.0 * 1024.0),
-            stats.glyph_entries,
-            stats.glyph_bytes as f64 / 1024.0,
-        );
     }
 
     #[test]
@@ -751,14 +1252,5 @@ mod tests {
         let p_night = renderer.render_page(&chapter, 0, ThemeKind::Night.palette(), 1, 2);
         assert!(!p_night.from_cache);
         assert_ne!(p_sepia.rgba[0..4], p_night.rgba[0..4]);
-
-        save_png(
-            &root.join("target/v0_snapshots/chinese_sepia.png"),
-            &p_sepia,
-        );
-        save_png(
-            &root.join("target/v0_snapshots/chinese_night.png"),
-            &p_night,
-        );
     }
 }
