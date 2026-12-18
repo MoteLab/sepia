@@ -1,0 +1,291 @@
+use std::borrow::Cow;
+
+use parley::{
+    Alignment, AlignmentOptions, FontFamily, FontWeight, IndentOptions, InlineBox, Layout,
+    LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty, VerticalAlign,
+};
+use sepia_core::{BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, TextAlign, has_cjk};
+
+use super::{Shaper, fit_image_box, inline::InlineText, positioned_run};
+use crate::{FillKind, FlowItem, LineDeco, PositionedImage, RawLine, RunColorKind};
+
+impl Shaper<'_> {
+    pub(super) fn shape_text<F>(&mut self, doc: &ChapterDoc, i: usize, image_sizer: &mut F)
+    where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let params = self.params;
+        let scale = self.scale;
+        let para_gap = self.para_gap;
+        let content_w = params.content_width_px();
+        let content_h = params.content_height_px();
+        let margin_x = params.margin_x_px();
+        let block = &doc.blocks[i];
+        let continues = doc
+            .blocks
+            .get(i + 1)
+            .is_some_and(|next| next.block_index == block.block_index);
+        let is_continuation = i > 0 && doc.blocks[i - 1].block_index == block.block_index;
+
+        let is_heading = matches!(block.kind, BlockKind::Heading(_));
+        let is_blockquote = matches!(block.kind, BlockKind::BlockQuote);
+        let is_code = matches!(block.kind, BlockKind::CodeBlock);
+        let block_cjk = has_cjk(&block.text);
+
+        let base_font_size = match block.kind {
+            BlockKind::Heading(1) => params.typography.font_size * 1.38,
+            BlockKind::Heading(2) => params.typography.font_size * 1.24,
+            BlockKind::Heading(3) => params.typography.font_size * 1.14,
+            BlockKind::Heading(_) => params.typography.font_size * 1.06,
+            BlockKind::CodeBlock => params.typography.font_size * 0.88,
+            BlockKind::BlockQuote => params.typography.font_size * 0.96,
+            _ => params.typography.font_size,
+        };
+        let font_size = (base_font_size * block.style.relative_scale).clamp(11.0, 48.0);
+
+        let weight = if is_heading {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let line_height = if is_heading {
+            LineHeight::FontSizeRelative(1.4)
+        } else if is_code {
+            LineHeight::FontSizeRelative(1.45)
+        } else {
+            LineHeight::FontSizeRelative(params.typography.line_height_ratio)
+        };
+
+        let (x_offset_px, avail_width) = match block.kind {
+            BlockKind::BlockQuote => {
+                let inset = (params.typography.font_size * 1.35 * scale).round();
+                (
+                    inset,
+                    (content_w - inset - (8.0 * scale).round()).max(100.0),
+                )
+            }
+            BlockKind::ListItem { depth, .. } => {
+                let inset =
+                    (params.typography.font_size * 1.45 * (depth as f32 + 1.0) * scale).round();
+                let clamped = inset.min(content_w * 0.45);
+                (clamped, (content_w - clamped).max(100.0))
+            }
+            BlockKind::CodeBlock => {
+                let pad = (10.0 * scale).round();
+                (pad, (content_w - pad * 2.0).max(100.0))
+            }
+            _ => (0.0, content_w),
+        };
+
+        let default_family = if is_code {
+            self.mono_stack.as_str()
+        } else if block_cjk {
+            self.cjk_stack.as_str()
+        } else {
+            self.latin_stack.as_str()
+        };
+
+        let default_brush = if is_blockquote {
+            RunColorKind::Muted
+        } else {
+            RunColorKind::Normal
+        };
+
+        let mut inline = InlineText::new(&block.text, &block.spans);
+        let text = inline.text.as_ref();
+        let mut builder =
+            self.engine
+                .layout_cx
+                .ranged_builder(&mut self.engine.font_cx, text, scale, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+            Cow::Borrowed(default_family),
+        )));
+        builder.push_default(StyleProperty::FontSize(font_size));
+        builder.push_default(StyleProperty::FontWeight(weight));
+        builder.push_default(StyleProperty::LineHeight(line_height));
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        builder.push_default(StyleProperty::Brush(default_brush));
+
+        let indent_px = if block.style.first_line_indent {
+            (params.typography.first_line_indent_em * font_size * scale).round()
+        } else {
+            0.0
+        };
+        for (id, image) in inline.images.iter().enumerate() {
+            let em = font_size * scale;
+            let max_w = if image.layout_offset == 0 {
+                (avail_width - indent_px).max(16.0)
+            } else {
+                avail_width
+            };
+            let max_h = (content_h - em).max(16.0);
+            let (width, height) = match image_sizer(&image.data) {
+                Some((w, h)) if w > 0 && h > 0 => fit_image_box(Some((w, h)), max_w, max_h, scale),
+                _ => {
+                    let label_width = image.data.alt.chars().count().max(1) as f32 * em;
+                    let rows = (label_width / max_w).ceil();
+                    (label_width.min(max_w), (rows * 1.2 * em).min(max_h))
+                }
+            };
+            builder.push_inline_box(InlineBox {
+                id: id as u64,
+                index: image.layout_offset,
+                width,
+                height,
+                baseline: None,
+                vertical_align: VerticalAlign::BASELINE,
+            });
+        }
+
+        inline.apply_styles(
+            &mut builder,
+            block,
+            font_size,
+            block_cjk,
+            &self.latin_stack,
+            &self.mono_stack,
+        );
+
+        let mut layout: Layout<RunColorKind> = builder.build(text);
+        if indent_px > 0.0 {
+            layout.set_text_indent(indent_px, IndentOptions::default());
+        }
+
+        let alignment = match block.style.align {
+            TextAlign::Center => Alignment::Center,
+            TextAlign::End => Alignment::End,
+            // CJK-aware justification lands in v0.2 (SEPIA-20); Start keeps lines crisp in v0.1.
+            TextAlign::Start | TextAlign::Justify => Alignment::Start,
+        };
+        layout.set_alignment(alignment, AlignmentOptions::default());
+        layout.break_all_lines(Some(avail_width));
+
+        let marker_runs =
+            if !is_continuation && let BlockKind::ListItem { ordered, index, .. } = block.kind {
+                let marker = if ordered {
+                    format!("{index}.")
+                } else {
+                    "•".to_string()
+                };
+
+                self.shape_list_marker(&marker, font_size)
+            } else {
+                Vec::new()
+            };
+
+        let line_count = layout.len();
+        let space_before = if is_continuation {
+            0.0
+        } else if is_heading && i > 0 {
+            (para_gap * 1.4).round()
+        } else if i > 0 && block.style.margin_top == BlockSpacing::Large {
+            (para_gap * 1.6).round()
+        } else {
+            0.0
+        };
+        let space_after = if continues {
+            0.0
+        } else if is_heading {
+            (para_gap * 0.9).round()
+        } else {
+            match block.style.margin_bottom {
+                BlockSpacing::None => (para_gap * 0.35).round(),
+                BlockSpacing::Normal => para_gap,
+                BlockSpacing::Large => (para_gap * 1.6).round(),
+            }
+        };
+
+        for (line_idx, line) in layout.lines().enumerate() {
+            let metrics = line.metrics();
+            let text_range = line.text_range();
+            if continues && text_range.start == text.len() && text_range.is_empty() {
+                continue;
+            }
+            let baseline_in_line = metrics.baseline - metrics.block_min_coord;
+            let mut runs = Vec::new();
+            let mut images = Vec::new();
+            let mut line_decorations = Vec::new();
+
+            if line_idx == 0 && !marker_runs.is_empty() {
+                runs.extend(marker_runs.clone());
+            }
+
+            for item in line.items() {
+                if let PositionedLayoutItem::InlineBox(rect) = item {
+                    let image = &mut inline.images[rect.id as usize];
+                    let alt_runs = self.shape_image_label(&image.data.alt, &rect, font_size);
+                    images.push(PositionedImage {
+                        block_index: block.block_index,
+                        byte_offset: block.base_byte_offset + image.source_offset as u32,
+                        x: margin_x + x_offset_px + rect.x,
+                        y: rect.y - metrics.block_min_coord,
+                        width: rect.width,
+                        height: rect.height,
+                        resource_key: std::mem::take(&mut image.data.resource_key),
+                        alt: std::mem::take(&mut image.data.alt),
+                        is_svg: image.data.is_svg,
+                        inline_svg: None,
+                        alt_runs,
+                    });
+                } else if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                    && let Some(run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
+                {
+                    let style = glyph_run.style();
+                    let font_size_px = run.font_size_px;
+                    let baseline_shift = glyph_run.baseline() - metrics.baseline;
+                    let run_x0 = glyph_run.offset();
+                    let run_w = glyph_run.advance();
+                    if style.underline.is_some() && run_w > 0.5 {
+                        line_decorations.push(LineDeco {
+                            x: run_x0,
+                            y_from_baseline: baseline_shift + (font_size_px * 0.14).max(1.5),
+                            width: run_w,
+                            height: (1.0 * scale).max(1.0),
+                            kind: if style.brush == RunColorKind::Accent {
+                                FillKind::LinkUnderline
+                            } else {
+                                FillKind::Underline
+                            },
+                        });
+                    }
+                    if style.strikethrough.is_some() && run_w > 0.5 {
+                        line_decorations.push(LineDeco {
+                            x: run_x0,
+                            y_from_baseline: baseline_shift - font_size_px * 0.28,
+                            width: run_w,
+                            height: (1.0 * scale).max(1.0),
+                            kind: FillKind::Strikethrough,
+                        });
+                    }
+
+                    runs.push(run);
+                }
+            }
+
+            self.items.push(FlowItem::Line(RawLine {
+                line_height_px: metrics.line_height,
+                baseline_in_line,
+                x_offset_px,
+                space_before: if line_idx == 0 { space_before } else { 0.0 },
+                space_after: if line_idx + 1 == line_count {
+                    space_after
+                } else {
+                    0.0
+                },
+                page_break_before: line_idx == 0
+                    && !is_continuation
+                    && block.style.page_break_before,
+                block_index: block.block_index,
+                byte_start: block.base_byte_offset + inline.source_offset(text_range.start),
+                byte_end: block.base_byte_offset + inline.source_offset(text_range.end),
+                is_heading,
+                is_blockquote,
+                is_code,
+                table_divider_after: false,
+                decorations: line_decorations,
+                images,
+                runs,
+            }));
+        }
+    }
+}

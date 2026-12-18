@@ -1,0 +1,416 @@
+//! Convert semantic blocks to unpaginated items. A shaper lives for one block range.
+
+mod inline;
+mod text;
+
+use std::borrow::Cow;
+
+use parley::{
+    Alignment, AlignmentOptions, FontFamily, GlyphRun, LineHeight, OverflowWrap,
+    PositionedLayoutItem, StyleProperty,
+};
+use sepia_core::{BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, TextBlock, has_cjk};
+
+use crate::{
+    FlowItem, LayoutEngine, LayoutParams, PositionedGlyph, PositionedGlyphRun, RawLine,
+    RunColorKind,
+};
+
+struct Shaper<'a> {
+    engine: &'a mut LayoutEngine,
+    params: &'a LayoutParams,
+    scale: f32,
+    para_gap: f32,
+    cjk_stack: String,
+    latin_stack: String,
+    mono_stack: String,
+    items: Vec<FlowItem>,
+}
+
+impl LayoutEngine {
+    pub(super) fn shape_blocks<F>(
+        &mut self,
+        doc: &ChapterDoc,
+        block_range: std::ops::Range<usize>,
+        params: &LayoutParams,
+        image_sizer: &mut F,
+    ) -> Vec<FlowItem>
+    where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let scale = params.scale_factor.max(0.5);
+        let content_w = params.content_width_px();
+        let para_gap = (params.typography.paragraph_spacing * scale).round();
+
+        let cjk_stack = format!(
+            "\"{}\", \"{}\", \"Microsoft YaHei\", \"Noto Serif CJK SC\", serif",
+            params.typography.cjk_font, params.typography.latin_font
+        );
+        let latin_stack = format!(
+            "\"{}\", \"{}\", \"Georgia\", \"Microsoft YaHei\", serif",
+            params.typography.latin_font, params.typography.cjk_font
+        );
+        let mono_stack = format!(
+            "\"{}\", \"{}\", monospace",
+            params.typography.mono_font, params.typography.cjk_font
+        );
+
+        let mut shaper = Shaper {
+            engine: self,
+            params,
+            scale,
+            para_gap,
+            cjk_stack,
+            latin_stack,
+            mono_stack,
+            items: Vec::new(),
+        };
+
+        for i in block_range {
+            let block = &doc.blocks[i];
+            match &block.kind {
+                BlockKind::ThematicBreak => {
+                    shaper.items.push(FlowItem::Rule {
+                        height_px: (20.0 * scale).round(),
+                        thickness_px: (1.5 * scale).max(1.0),
+                        width_px: (content_w * 0.36).clamp(60.0, content_w),
+                        space_before: if i > 0 { para_gap } else { 0.0 },
+                        space_after: para_gap,
+                        page_break_before: block.style.page_break_before,
+                    });
+                }
+
+                BlockKind::Image(img) => shaper.shape_image(block, img, i > 0, image_sizer),
+                BlockKind::SimpleTable { rows } => shaper.shape_table(block, rows, i > 0),
+                _ => shaper.shape_text(doc, i, image_sizer),
+            }
+        }
+        shaper.items
+    }
+}
+
+impl Shaper<'_> {
+    fn shape_image<F>(
+        &mut self,
+        block: &TextBlock,
+        img: &ImageBlockData,
+        has_prev: bool,
+        image_sizer: &mut F,
+    ) where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let params = self.params;
+        let scale = self.scale;
+        let para_gap = self.para_gap;
+        let content_w = params.content_width_px();
+        let content_h = params.content_height_px();
+        let margin_x = params.margin_x_px();
+        let caption_lines = img.caption.as_ref().map(|cap| {
+            self.shape_simple_lines(
+                cap,
+                params.typography.font_size * 0.86,
+                content_w,
+                Alignment::Center,
+                RunColorKind::Muted,
+                block.block_index,
+                0,
+            )
+        });
+        let caption_h: f32 = caption_lines.as_ref().map_or(0.0, |ls| {
+            ls.iter().map(|l| l.line_height_px).sum::<f32>() + 8.0 * scale
+        });
+        let max_img_h = (content_h - caption_h - 4.0 * scale).max(80.0);
+        let (disp_w, disp_h) = fit_image_box(image_sizer(img), content_w, max_img_h, scale);
+        let img_x = margin_x + ((content_w - disp_w) * 0.5).max(0.0);
+        let has_caption = caption_lines.as_ref().is_some_and(|ls| !ls.is_empty());
+
+        self.items.push(FlowItem::Image {
+            block_index: block.block_index,
+            x: img_x,
+            width: disp_w,
+            height: disp_h,
+            space_before: spacing_px(block.style.margin_top, para_gap, has_prev),
+            space_after: if has_caption {
+                (6.0 * scale).round()
+            } else {
+                spacing_px(block.style.margin_bottom, para_gap, true)
+            },
+            page_break_before: block.style.page_break_before,
+            keep_with_next_h: if has_caption { caption_h } else { 0.0 },
+            data: img.clone(),
+        });
+
+        if let Some(cap_lines) = caption_lines {
+            let cap_count = cap_lines.len();
+            for (ci, mut line) in cap_lines.into_iter().enumerate() {
+                if ci + 1 == cap_count {
+                    line.space_after = spacing_px(block.style.margin_bottom, para_gap, true);
+                }
+                self.items.push(FlowItem::Line(line));
+            }
+        }
+    }
+
+    fn shape_table(&mut self, block: &TextBlock, rows: &[Vec<String>], has_prev: bool) {
+        let params = self.params;
+        let scale = self.scale;
+        let para_gap = self.para_gap;
+        let content_w = params.content_width_px();
+        let table_font = params.typography.font_size * 0.88;
+        let row_gap = (6.0 * scale).round();
+        let row_count = rows.len();
+        let mut normalized_rows = block.text.split_terminator('\n');
+        let mut row_offset = block.base_byte_offset;
+        for (ri, row) in rows.iter().enumerate() {
+            // Shape the exact source bytes. A hand-built table may only provide cells.
+            let row_text = normalized_rows
+                .next()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(row.join(" | ")));
+            let row_start = row_offset;
+            row_offset += row_text.len() as u32 + 1; // newline between rows
+            if row_text.trim().is_empty() {
+                continue;
+            }
+            let mut shaped = self.shape_simple_lines(
+                &row_text,
+                table_font,
+                (content_w - 12.0 * scale).max(80.0),
+                Alignment::Start,
+                RunColorKind::Normal,
+                block.block_index,
+                row_start,
+            );
+            let lc = shaped.len();
+            for (li, line) in shaped.iter_mut().enumerate() {
+                line.x_offset_px = (6.0 * scale).round();
+                line.is_heading = ri == 0;
+                if ri == 0 && li == 0 {
+                    line.space_before = spacing_px(block.style.margin_top, para_gap, has_prev);
+                    line.page_break_before = block.style.page_break_before;
+                }
+                if li + 1 == lc {
+                    line.space_after = if ri + 1 == row_count {
+                        spacing_px(block.style.margin_bottom, para_gap, true)
+                    } else {
+                        row_gap
+                    };
+                    line.table_divider_after = ri + 1 < row_count;
+                }
+            }
+            for line in shaped {
+                self.items.push(FlowItem::Line(line));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_simple_lines(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        avail_width: f32,
+        alignment: Alignment,
+        brush: RunColorKind,
+        block_index: u32,
+        base_byte_offset: u32,
+    ) -> Vec<RawLine> {
+        let scale = self.scale;
+        let cjk_stack = self.cjk_stack.as_str();
+        let latin_stack = self.latin_stack.as_str();
+        let family = if has_cjk(text) {
+            cjk_stack
+        } else {
+            latin_stack
+        };
+        let mut builder =
+            self.engine
+                .layout_cx
+                .ranged_builder(&mut self.engine.font_cx, text, scale, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+            Cow::Borrowed(family),
+        )));
+        builder.push_default(StyleProperty::FontSize(font_size));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+            1.45,
+        )));
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        builder.push_default(StyleProperty::Brush(brush));
+
+        let mut layout = builder.build(text);
+        layout.set_alignment(alignment, AlignmentOptions::default());
+        layout.break_all_lines(Some(avail_width));
+
+        let mut out = Vec::new();
+        for line in layout.lines() {
+            let metrics = line.metrics();
+            let text_range = line.text_range();
+            let baseline_in_line = metrics.baseline - metrics.block_min_coord;
+            let mut runs = Vec::new();
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                    && let Some(run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
+                {
+                    runs.push(run);
+                }
+            }
+            out.push(RawLine {
+                line_height_px: metrics.line_height,
+                baseline_in_line,
+                x_offset_px: 0.0,
+                space_before: 0.0,
+                space_after: 0.0,
+                page_break_before: false,
+                block_index,
+                byte_start: base_byte_offset + text_range.start as u32,
+                byte_end: base_byte_offset + text_range.end as u32,
+                is_heading: false,
+                is_blockquote: false,
+                is_code: false,
+                table_divider_after: false,
+                decorations: Vec::new(),
+                images: Vec::new(),
+                runs,
+            });
+        }
+        out
+    }
+
+    fn shape_image_label(
+        &mut self,
+        alt: &str,
+        rect: &parley::PositionedInlineBox,
+        font_size: f32,
+    ) -> Vec<PositionedGlyphRun> {
+        let scale = self.scale;
+        if alt.is_empty() {
+            return Vec::new();
+        }
+        // Keep fallback shaping bounded even if the alt attribute is very large.
+        let label = &alt[..alt.floor_char_boundary(512)];
+        let label_size = (font_size * 0.8).min(rect.height / (1.45 * scale));
+        let lines = self.shape_simple_lines(
+            label,
+            label_size,
+            rect.width,
+            Alignment::Center,
+            RunColorKind::Muted,
+            0,
+            0,
+        );
+        let mut runs = Vec::new();
+        let mut top = 0.0;
+        for mut line in lines {
+            if top > 0.0 && top + line.line_height_px > rect.height {
+                break;
+            }
+            for run in &mut line.runs {
+                for glyph in &mut run.glyphs {
+                    glyph.y_offset += top + line.baseline_in_line;
+                }
+            }
+            runs.extend(line.runs);
+            top += line.line_height_px;
+        }
+        runs
+    }
+
+    fn shape_list_marker(&mut self, marker: &str, font_size: f32) -> Vec<PositionedGlyphRun> {
+        let scale = self.scale;
+        let cjk_stack = self.cjk_stack.as_str();
+        let latin_stack = self.latin_stack.as_str();
+        let family = if marker == "•" {
+            cjk_stack
+        } else {
+            latin_stack
+        };
+        let mut builder =
+            self.engine
+                .layout_cx
+                .ranged_builder(&mut self.engine.font_cx, marker, scale, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+            Cow::Borrowed(family),
+        )));
+        builder.push_default(StyleProperty::FontSize(font_size * 0.92));
+        builder.push_default(StyleProperty::Brush(RunColorKind::Muted));
+        let mut layout = builder.build(marker);
+        layout.break_all_lines(None);
+
+        let shift_left = -(font_size * 1.1 * scale).round();
+        let mut runs = Vec::new();
+        if let Some(line) = layout.lines().next() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                    && let Some(run) =
+                        positioned_run(&glyph_run, line.metrics().baseline, shift_left)
+                {
+                    runs.push(run);
+                }
+            }
+        }
+        runs
+    }
+}
+
+fn positioned_run(
+    glyph_run: &GlyphRun<'_, RunColorKind>,
+    baseline: f32,
+    x_shift: f32,
+) -> Option<PositionedGlyphRun> {
+    let run = glyph_run.run();
+    let glyphs: Vec<_> = glyph_run
+        .positioned_glyphs()
+        .map(|g| PositionedGlyph {
+            id: g.id as u16,
+            x: g.x + x_shift,
+            y_offset: g.y - baseline,
+        })
+        .collect();
+    if glyphs.is_empty() {
+        return None;
+    }
+    Some(PositionedGlyphRun {
+        font_data: run.font().clone(),
+        font_size_px: run.font_size(),
+        normalized_coords: run
+            .normalized_coords()
+            .iter()
+            .map(|c| c.to_bits())
+            .collect(),
+        embolden: run.synthesis().embolden(),
+        color_kind: glyph_run.style().brush,
+        glyphs,
+    })
+}
+
+fn spacing_px(spacing: BlockSpacing, para_gap: f32, has_prev: bool) -> f32 {
+    if !has_prev {
+        return 0.0;
+    }
+    match spacing {
+        BlockSpacing::None => 0.0,
+        BlockSpacing::Normal => para_gap,
+        BlockSpacing::Large => (para_gap * 1.6).round(),
+    }
+}
+
+fn fit_image_box(natural: Option<(u32, u32)>, max_w: f32, max_h: f32, scale: f32) -> (f32, f32) {
+    let Some((nw, nh)) = natural.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (
+            (max_w * 0.65).clamp(120.0, max_w).round(),
+            (160.0 * scale).min(max_h).round(),
+        );
+    };
+    let nw = nw as f32;
+    let nh = nh as f32;
+    // Allow small crisp icons/covers to scale gently up to logical DPI, while capping strictly to column box.
+    let target_w = (nw * scale).min(max_w);
+    let target_h = (nh * scale).min(max_h);
+    let ratio = (target_w / nw)
+        .min(target_h / nh)
+        .min(max_w / nw)
+        .min(max_h / nh);
+    let w = (nw * ratio).round().clamp(16.0, max_w);
+    let h = (nh * ratio).round().clamp(16.0, max_h);
+    (w, h)
+}
