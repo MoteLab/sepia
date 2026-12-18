@@ -1,3 +1,4 @@
+mod cover;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod view;
@@ -20,10 +21,10 @@ use sepia_render::RenderCacheStats;
 use crate::cli::CliArgs;
 use crate::frame_log::{Action, FrameLog, Trace};
 use crate::session::{PageTarget, ReadingSession};
-use crate::worker::{RenderRequest, RenderResult, decode_cover_thumbnail, spawn_render_worker};
+use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
+use cover::CoverLoader;
 use view::{DEFAULT_SIZE, EmptyWindow, MIN_SIZE};
 
-#[derive(Debug, Clone)]
 struct FlatTocRow {
     depth: u8,
     title: String,
@@ -33,6 +34,11 @@ struct FlatTocRow {
 }
 
 impl FlatTocRow {
+    fn selected(&self, session: &ReadingSession) -> bool {
+        self.spine_index == Some(session.spine_index)
+            && (self.fragment.is_none() || self.fragment == session.current_anchor.element_id)
+    }
+
     fn is_group(&self) -> bool {
         self.spine_index.is_none() && self.href.trim().is_empty() && self.fragment.is_none()
     }
@@ -59,7 +65,6 @@ pub(crate) struct BookEntry {
     pub(crate) book: Arc<dyn BookSource>,
     flat_toc: Vec<FlatTocRow>,
     chapter_weights: Vec<u64>,
-    cover_bitmap: Option<(u32, u32, Bitmap)>,
 }
 
 impl BookEntry {
@@ -72,8 +77,6 @@ impl BookEntry {
         let mut flat_toc = Vec::new();
         flatten_toc(book.toc(), 0, &mut flat_toc);
         let chapter_weights = book.estimated_chapter_weights();
-        let cover_bitmap = decode_cover_thumbnail(book.as_ref(), 140, 200)
-            .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba).map(|bmp| (w, h, bmp)));
         Self {
             id,
             label: label.into(),
@@ -81,7 +84,6 @@ impl BookEntry {
             book,
             flat_toc,
             chapter_weights,
-            cover_bitmap,
         }
     }
 
@@ -111,6 +113,7 @@ pub(crate) struct SepiaApp {
     viewport_phys: (u32, u32),
     scale_factor: f32,
 
+    cover: CoverLoader,
     show_toc: bool,
     show_settings: bool,
     pub(crate) status_error: Option<String>,
@@ -151,6 +154,7 @@ impl SepiaApp {
             frame_log: FrameLog::from_env(),
             viewport_phys: (0, 0),
             scale_factor: 1.0,
+            cover: CoverLoader::default(),
             show_toc: false,
             show_settings: false,
             status_error: None,
@@ -370,6 +374,7 @@ impl SepiaApp {
     }
 
     fn activate_book(&mut self) {
+        self.cover.reset();
         self.clear_page(None);
         let book = &self.books[self.active_book_idx].book;
         self.chapter_title = book.metadata().title.clone();
@@ -458,7 +463,8 @@ impl SepiaApp {
         self.schedule(Action::Jump);
     }
 
-    fn navigate_toc_row(&mut self, row: &FlatTocRow) {
+    fn navigate_toc_row(&mut self, index: usize) {
+        let row = &self.active_entry().flat_toc[index];
         if row.is_group() {
             return;
         }
