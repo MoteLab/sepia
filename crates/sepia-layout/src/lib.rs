@@ -121,6 +121,7 @@ struct RawLine {
     page_break_before: bool,
     block_index: u32,
     byte_start: u32,
+    inline_offset: u32,
     byte_end: u32,
     is_heading: bool,
     is_blockquote: bool,

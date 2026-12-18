@@ -19,6 +19,50 @@ fn load_fixture(name: &str) -> ChapterDoc {
 }
 
 #[test]
+fn consecutive_inline_images_keep_distinct_page_anchors() {
+    let mut paragraph = TextBlock::plain(
+        0,
+        BlockKind::Paragraph,
+        String::new(),
+        BlockStyle::default(),
+    );
+    for name in ["a.png", "b.png", "c.png"] {
+        paragraph.spans.push(InlineSpan::InlineImage {
+            resource_key: name.into(),
+            alt: String::new(),
+            byte_offset: 0,
+        });
+    }
+    let doc = ChapterDoc::new("images", "Images", vec![paragraph]);
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 400,
+        viewport_height_px: 360,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let layout = engine.layout_chapter_with_images(&doc, &params, &mut |_| Some((500, 500)));
+    assert_eq!(layout.page_count(), 3);
+    let wider = LayoutParams {
+        viewport_width_px: 680,
+        ..params
+    };
+    let reflow = engine.layout_chapter_with_images(&doc, &wider, &mut |_| Some((500, 500)));
+    assert_eq!(reflow.page_count(), 2);
+    for page in &layout.pages {
+        let anchor = page.first_anchor_in_doc(&doc);
+        assert_eq!(layout.page_for_anchor(&anchor), page.page_index);
+        let restored = &reflow.pages[reflow.page_for_anchor(&anchor)];
+        assert!(
+            restored
+                .images
+                .iter()
+                .any(|image| image.resource_key == page.images[0].resource_key)
+        );
+    }
+}
+
+#[test]
 fn table_page_anchors_follow_normalized_rows_and_wrapped_cells() {
     let rows: Vec<Vec<String>> = (0..12)
         .map(|n| vec![format!("第{n}行"), "中文长单元格内容".repeat(4)])

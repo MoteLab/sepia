@@ -110,6 +110,8 @@ pub struct PositionedLine {
     /// UTF-8 byte range in the original normalized semantic block.
     pub byte_start: u32,
     pub byte_end: u32,
+    /// Number of images at `byte_start` on earlier lines.
+    pub inline_offset: u32,
     pub is_heading: bool,
     pub runs: Vec<PositionedGlyphRun>,
 }
@@ -124,21 +126,26 @@ pub struct PageLayout {
 
 impl PageLayout {
     pub fn first_anchor(&self, spine_href: &str) -> ReadingAnchor {
-        let line_pos = self.lines.first().map(|l| (l.block_index, l.byte_start));
+        let line = self.lines.first();
         let img_pos = self.images.first().map(|i| (i.block_index, i.byte_offset));
-        match (line_pos, img_pos) {
-            (Some(lp), Some(ip)) => {
-                let (b, o) = lp.min(ip);
-                ReadingAnchor::at(spine_href, b, o)
-            }
-            (Some((b, o)), None) | (None, Some((b, o))) => ReadingAnchor::at(spine_href, b, o),
-            (None, None) => ReadingAnchor::start_of(spine_href),
+        if let Some(line) = line
+            && img_pos.is_none_or(|pos| (line.block_index, line.byte_start) <= pos)
+        {
+            let mut anchor = ReadingAnchor::at(spine_href, line.block_index, line.byte_start);
+            anchor.inline_offset = line.inline_offset;
+            return anchor;
+        }
+        match img_pos {
+            Some((b, o)) => ReadingAnchor::at(spine_href, b, o),
+            None => ReadingAnchor::start_of(spine_href),
         }
     }
 
     pub fn first_anchor_in_doc(&self, doc: &ChapterDoc) -> ReadingAnchor {
         let base = self.first_anchor(&doc.spine_href);
-        doc.anchor_at(base.block_index, base.byte_offset)
+        let mut anchor = doc.anchor_at(base.block_index, base.byte_offset);
+        anchor.inline_offset = base.inline_offset;
+        anchor
     }
 }
 
@@ -162,6 +169,18 @@ impl ChapterLayout {
 
     /// Finds the page containing `anchor` (or the nearest preceding item if text reflowed).
     pub fn page_for_anchor(&self, anchor: &ReadingAnchor) -> usize {
+        // After reflow the target object may now be in the middle of a line.
+        if anchor.inline_offset > 0
+            && let Some(page) = self.pages.iter().rfind(|page| {
+                page.lines.iter().any(|line| {
+                    line.block_index == anchor.block_index
+                        && (line.byte_start, line.inline_offset)
+                            <= (anchor.byte_offset, anchor.inline_offset)
+                })
+            })
+        {
+            return page.page_index;
+        }
         self.page_for_position(anchor.block_index, anchor.byte_offset)
     }
 

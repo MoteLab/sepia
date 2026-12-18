@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use super::*;
 
+#[path = "../../../../fixtures/images.rs"]
+mod images;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
@@ -292,6 +295,55 @@ fn toc_drawer_and_settings_panel_render_cleanly_in_cpui() {
     ctx.frame(&mut target, &mut app);
     assert!(!app.show_toc);
     assert!(!app.show_settings);
+}
+
+#[test]
+fn consecutive_images_restore_the_second_page_after_reflow_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("images.epub");
+    let opf = br#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <manifest>
+          <item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+          <item id="a" href="a.svg" media-type="image/svg+xml"/>
+          <item id="b" href="b.png" media-type="image/png"/>
+        </manifest>
+        <spine><itemref idref="c"/></spine>
+    </package>"#;
+    let chapter = br#"<p><img src="a.svg"><img src="b.png"></p>"#;
+    let png = images::make_png(300, 400, [10, 20, 30, 255]).unwrap();
+    epub::write_archive(
+        std::fs::File::create(&path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/chapter.xhtml", chapter),
+            ("OEBPS/a.svg", images::VECTOR_SVG.as_bytes()),
+            ("OEBPS/b.png", &png),
+        ],
+    )
+    .unwrap();
+    let open = || {
+        let store = JsonProgressStore::new(dir.path().join("progress.json"));
+        let mut app = SepiaApp::from_epub_path(&path, Some(store)).unwrap();
+        let wakes = attach_worker(&mut app);
+        app.set_viewport((360, 360), 1.0);
+        render(&mut app);
+        (app, wakes)
+    };
+    let (mut app, _wakes) = open();
+    assert_eq!(app.session.page_count, 2);
+    app.turn_page(1);
+    render(&mut app);
+    app.set_theme(ThemeKind::Night);
+    render(&mut app);
+    assert_eq!(app.session.page_index, 1);
+    app.set_viewport((380, 360), 1.0);
+    render(&mut app);
+    assert_eq!(app.session.page_index, 1);
+    drop(app);
+
+    let (reopened, _wakes) = open();
+    assert_eq!(reopened.session.page_index, 1);
 }
 
 #[test]

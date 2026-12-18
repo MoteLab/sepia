@@ -21,10 +21,17 @@ pub struct ReadingAnchor {
     pub spine_href: String,
     pub block_index: u32,
     pub byte_offset: u32,
+    /// Number of inline images already passed at this same UTF-8 offset.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inline_offset: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl ReadingAnchor {
@@ -33,6 +40,7 @@ impl ReadingAnchor {
             spine_href: spine_href.into(),
             block_index: 0,
             byte_offset: 0,
+            inline_offset: 0,
             element_id: None,
             context: None,
         }
@@ -43,6 +51,7 @@ impl ReadingAnchor {
             spine_href: spine_href.into(),
             block_index,
             byte_offset,
+            inline_offset: 0,
             element_id: None,
             context: None,
         }
@@ -53,6 +62,7 @@ impl ReadingAnchor {
             spine_href: spine_href.into(),
             block_index: 0,
             byte_offset: 0,
+            inline_offset: 0,
             element_id: Some(element_id.into()),
             context: None,
         }
@@ -69,6 +79,7 @@ impl ReadingAnchor {
             spine_href: spine_href.into(),
             block_index,
             byte_offset,
+            inline_offset: 0,
             element_id,
             context,
         }
