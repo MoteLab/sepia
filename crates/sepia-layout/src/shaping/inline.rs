@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use parley::{FontFamily, FontStyle, FontWeight, StyleProperty, TextWrapMode, VerticalAlign};
-use sepia_core::{BlockKind, ImageBlockData, InlineSpan, TextBlock, has_cjk};
+use parley::{FontFamily, FontStyle, FontWeight, StyleProperty, VerticalAlign};
+use sepia_core::{BlockKind, ImageBlockData, InlineSpan, TextBlock};
 
 use crate::RunColorKind;
 
@@ -132,24 +132,8 @@ impl<'a> InlineText<'a> {
             }
         }
 
-        if !is_code {
-            // Keep Chinese dash pairs attached to the preceding character without mutating text.
-            for (dash, _) in text.match_indices('—') {
-                let Some((start, previous)) = text[..dash].char_indices().next_back() else {
-                    continue;
-                };
-                if has_cjk(&text[start..dash]) || (block_cjk && matches!(previous, '”' | '’')) {
-                    let last_dash = if text[dash..].starts_with("——") {
-                        dash + '—'.len_utf8()
-                    } else {
-                        dash
-                    };
-                    builder.push(
-                        StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
-                        start..last_dash,
-                    );
-                }
-            }
+        if block_cjk && !is_code {
+            super::cjk::apply_boundaries(builder, text, font_size);
         }
     }
 }

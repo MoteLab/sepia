@@ -117,15 +117,26 @@ fn worker_wakes_ui_and_reuses_layout_on_theme_change() {
     wakes.recv_timeout(TIMEOUT).unwrap();
     assert!(app.page_bitmap.is_some());
     assert!(!app.last_layout_reused);
-    let previous = app.session.gens;
-    app.set_theme(ThemeKind::Night);
-    render(&mut app);
-    wakes.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!(app.session.gens.layout, previous.layout);
-    assert_eq!(app.session.gens.paint, previous.paint + 1);
-    assert!(app.last_layout_reused);
-    assert_eq!(app.last_layout_us, 0);
-    assert!(!app.last_from_cache);
+    let anchor = app.session.current_anchor.clone();
+    for theme in [
+        ThemeKind::Day,
+        ThemeKind::Sage,
+        ThemeKind::Night,
+        ThemeKind::Sepia,
+    ] {
+        let previous = app.session.gens;
+        app.set_theme(theme);
+        let result = request(&mut app);
+        assert_eq!(result.rgba[..4], theme.palette().bg);
+        app.apply_result(result);
+        wakes.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(app.session.current_anchor, anchor);
+        assert_eq!(app.session.gens.layout, previous.layout);
+        assert_eq!(app.session.gens.paint, previous.paint + 1);
+        assert!(app.last_layout_reused);
+        assert_eq!(app.last_layout_us, 0);
+        assert!(!app.last_from_cache);
+    }
 }
 
 #[test]

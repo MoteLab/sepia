@@ -34,6 +34,8 @@ impl LayoutEngine {
             },
             layout_cx: LayoutContext::new(),
             loaded_fonts,
+            #[cfg(test)]
+            text_passes: Default::default(),
         }
     }
 

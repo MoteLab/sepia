@@ -1,5 +1,6 @@
 //! Convert semantic blocks to unpaginated items. A shaper lives for one block range.
 
+mod cjk;
 mod inline;
 mod text;
 
@@ -34,6 +35,7 @@ impl LayoutEngine {
         block_range: std::ops::Range<usize>,
         params: &LayoutParams,
         image_sizer: &mut F,
+        cached: &mut [crate::reflow::Slot],
     ) -> Vec<FlowItem>
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
@@ -66,7 +68,7 @@ impl LayoutEngine {
             items: Vec::new(),
         };
 
-        for i in block_range {
+        for (local, i) in block_range.enumerate() {
             let block = &doc.blocks[i];
             match &block.kind {
                 BlockKind::ThematicBreak => {
@@ -82,7 +84,7 @@ impl LayoutEngine {
 
                 BlockKind::Image(img) => shaper.shape_image(block, img, i > 0, image_sizer),
                 BlockKind::SimpleTable { rows } => shaper.shape_table(block, rows, i > 0),
-                _ => shaper.shape_text(doc, i, image_sizer),
+                _ => shaper.shape_text(doc, i, image_sizer, cached.get_mut(local)),
             }
         }
         shaper.items

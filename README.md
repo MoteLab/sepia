@@ -14,6 +14,8 @@ cargo run --locked --release -- example.epub
 
 不传文件时打开内置样本。阅读进度默认保存在应用本地数据目录的 `progress.json`，可用 `--progress-file target/demo-progress.json` 指定试读记录。崩溃日志保存在同一数据目录的 `logs/panic.log`。
 
+默认使用暖纸，可从工具栏或「排版」切换到纸白、青绿或夜间。详见[阅读主题与对比度](docs/reading-themes.md)。
+
 ## 开发检查
 
 `sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。

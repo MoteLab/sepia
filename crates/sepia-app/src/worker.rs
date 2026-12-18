@@ -6,7 +6,7 @@ use std::thread;
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender};
 use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
-use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, discover_font_dir};
+use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, ReflowCache, discover_font_dir};
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
 use crate::frame_log::Trace;
@@ -106,6 +106,7 @@ pub fn spawn_render_worker(
             let font_dir = discover_font_dir();
             let mut layout_engine = LayoutEngine::new(font_dir.as_deref());
             let mut renderer = PageRenderer::default();
+            let mut reflow = ReflowCache::default();
             let mut doc_cache: Vec<CachedDoc> = Vec::new();
             let mut cached_layout: Option<CachedLayout> = None;
             let mut dim_cache: HashMap<(BookId, String), Option<(u32, u32)>> = HashMap::new();
@@ -222,7 +223,8 @@ pub fn spawn_render_worker(
                                 dims
                             };
 
-                        let ch = layout_engine.layout_chunk_with_images(
+                        let ch = reflow.layout_chunk(
+                            &mut layout_engine,
                             &doc,
                             chunk_index,
                             &req.params,

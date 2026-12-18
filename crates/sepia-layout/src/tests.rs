@@ -233,7 +233,7 @@ fn loads_plan_a_fonts_and_paginates_all_fixtures() {
             assert_eq!(layout.page_for_anchor(&last), page.page_index);
         }
         eprintln!(
-            "[v0.1 layout] {fixture}: pages={}, lines={}, layout={}us, approx={}KB, kinsoku_violations={kinsoku_violations}",
+            "[v0.2 layout] {fixture}: pages={}, lines={}, layout={}us, approx={}KB, kinsoku_violations={kinsoku_violations}",
             layout.pages.len(),
             layout.total_lines,
             layout.layout_elapsed_us,
@@ -508,4 +508,165 @@ fn anchor_survives_font_size_and_width_changes() {
         (first.block_index, first.byte_start),
         (last.block_index, last.byte_end)
     );
+}
+
+fn paragraph(text: &str, align: sepia_core::TextAlign) -> ChapterDoc {
+    let style = BlockStyle {
+        align,
+        ..Default::default()
+    };
+    ChapterDoc::new(
+        "ch",
+        "chapter",
+        vec![TextBlock::plain(
+            0,
+            BlockKind::Paragraph,
+            text.into(),
+            style,
+        )],
+    )
+}
+
+#[test]
+fn chinese_punctuation_and_long_urls_keep_source_positions() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let raw = format!(
+        "清晨的“书页”……随风翻动——她说：「这是《春天》。」请看https://example.org/{}\n“再见！”",
+        "abcdef".repeat(20)
+    );
+    let doc = paragraph(&raw, sepia_core::TextAlign::Justify);
+    for width in (132..=296).step_by(9) {
+        let params = LayoutParams {
+            viewport_width_px: width + 112,
+            viewport_height_px: 400,
+            scale_factor: 1.0,
+            typography: TypographyConfig::default(),
+        };
+        let layout = engine.layout_chapter(&doc, &params);
+        let mut offset = 0;
+        for line in layout.pages.iter().flat_map(|p| &p.lines) {
+            assert_eq!(line.byte_start, offset);
+            offset = line.byte_end;
+            let part = &raw[line.byte_start as usize..offset as usize];
+            assert!(!part.starts_with(FORBIDDEN_LINE_START), "{width}: {part}");
+            assert!(
+                !part.trim_end().ends_with(['“', '「', '《']),
+                "{width}: {part}"
+            );
+            assert!(
+                line.runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| g.x < params.content_width_px()),
+                "{width}: {part}"
+            );
+        }
+        assert_eq!(offset as usize, raw.len());
+    }
+    assert_eq!(doc.blocks[0].text, raw);
+}
+
+#[test]
+fn mixed_spacing_counts_before_wrapping_and_justification_respects_breaks() {
+    use sepia_core::TextAlign::{Justify, Start};
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let mut params = LayoutParams {
+        viewport_width_px: 500,
+        viewport_height_px: 500,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let positions = |l: &crate::PositionedLine| {
+        l.runs
+            .iter()
+            .flat_map(|r| &r.glyphs)
+            .map(|g| g.x)
+            .collect::<Vec<_>>()
+    };
+    let text = "春夏秋冬天A山";
+    let doc = paragraph(text, Start);
+    let wide = engine.layout_chapter(&doc, &params);
+    let x = positions(&wide.pages[0].lines[0]);
+    assert!((x[5] - x[4] - 22.5).abs() < 0.1, "{x:?}");
+    // There would be room for the last ideograph without the two 1/8 em gaps.
+    params.viewport_width_px = 112 + (x[6] + 18.0) as u32;
+    let narrow = engine.layout_chapter(&doc, &params);
+    assert_eq!(narrow.total_lines, 2);
+    assert_eq!(narrow.pages[0].lines[1].byte_start as usize, text.len() - 3);
+
+    params.viewport_width_px = 112 + 155;
+    let justified =
+        engine.layout_chapter(&paragraph("春夏秋冬春夏秋冬春夏\n春夏", Justify), &params);
+    let lines = &justified.pages[0].lines;
+    assert_eq!(lines.len(), 3);
+    assert!((positions(&lines[0])[6] - 135.0).abs() < 0.1);
+    for line in &lines[1..] {
+        assert!((positions(line)[1] - 20.0).abs() < 0.1);
+    }
+}
+
+#[test]
+fn text_reflow_only_repeats_the_passes_that_changed() {
+    let doc = std::sync::Arc::new(paragraph(
+        &"夜读Sepia书页。".repeat(60),
+        sepia_core::TextAlign::Justify,
+    ));
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let mut cache = crate::ReflowCache::default();
+    let mut params = LayoutParams {
+        viewport_width_px: 520,
+        viewport_height_px: 640,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let mut render = |params: &LayoutParams, shaped, broken| {
+        let layout = cache.layout_chunk(&mut engine, &doc, 0, params, &mut |_| None);
+        assert_eq!(engine.text_passes.shaped, shaped);
+        assert_eq!(engine.text_passes.broken, broken);
+        layout
+    };
+    let first = render(&params, 1, 1);
+    params.viewport_height_px = 320;
+    let shorter = render(&params, 1, 1);
+    assert!(shorter.page_count() > first.page_count());
+    params.typography.line_height_ratio = 2.1;
+    let spaced = render(&params, 1, 1);
+    assert!(spaced.pages[0].lines[1].top_px > shorter.pages[0].lines[1].top_px);
+    params.viewport_width_px = 800;
+    let wider = render(&params, 1, 2);
+    assert!(wider.total_lines < first.total_lines);
+    params.typography.font_size = 26.0;
+    render(&params, 2, 3);
+    params.typography.latin_font = "JetBrains Mono".into();
+    render(&params, 3, 4);
+}
+
+#[test]
+fn overlong_punctuation_can_wrap_without_splitting_pairs() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 232,
+        viewport_height_px: 600,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    for marks in ["……", "——", "！", "！？"] {
+        let raw = format!("你好{}", marks.repeat(14));
+        let doc = paragraph(&raw, sepia_core::TextAlign::Justify);
+        let layout = engine.layout_chapter(&doc, &params);
+        assert!(layout.total_lines > 2);
+        for line in layout.pages.iter().flat_map(|p| &p.lines) {
+            assert!(
+                line.runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| g.x < params.content_width_px()),
+                "{marks}"
+            );
+            if matches!(marks, "……" | "——") {
+                let part = &raw[line.byte_start as usize..line.byte_end as usize];
+                assert_eq!(part.trim_start_matches(['你', '好']).chars().count() % 2, 0);
+            }
+        }
+    }
 }

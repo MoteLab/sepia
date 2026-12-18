@@ -355,18 +355,8 @@ impl SepiaApp {
 
         let palette = self.theme.palette();
         let page_bg = rgba_to_color(palette.bg);
-        let bar_bg = match self.theme {
-            ThemeKind::Night => Color::hex(0x1f2228),
-            ThemeKind::Sepia => Color::hex(0xebe1ce),
-            ThemeKind::Sage => Color::hex(0xdce7d9),
-            ThemeKind::Day => Color::hex(0xf2f2ef),
-        };
-        let panel_bg = match self.theme {
-            ThemeKind::Night => Color::hex(0x1c1e24),
-            ThemeKind::Sepia => Color::hex(0xefe6d5),
-            ThemeKind::Sage => Color::hex(0xe0ebdd),
-            ThemeKind::Day => Color::hex(0xf6f6f3),
-        };
+        let bar_bg = rgba_to_color(palette.bar);
+        let panel_bg = rgba_to_color(palette.panel);
         let controls = Theme {
             foreground: rgba_to_color(palette.fg),
             muted_foreground: rgba_to_color(palette.muted),
@@ -375,7 +365,8 @@ impl SepiaApp {
             } else {
                 Theme::light()
             }
-        };
+        }
+        .with_accent(rgba_to_color(palette.accent));
 
         let spine_len = self.active_entry().book.spine().len();
         let page_fraction =

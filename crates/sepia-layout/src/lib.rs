@@ -3,6 +3,7 @@
 mod fonts;
 mod model;
 mod pagination;
+mod reflow;
 mod shaping;
 #[cfg(test)]
 mod tests;
@@ -17,11 +18,21 @@ pub use model::{
     ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout, PositionedGlyph,
     PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind,
 };
+pub use reflow::ReflowCache;
 
 pub struct LayoutEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<RunColorKind>,
     loaded_fonts: Vec<LoadedFontInfo>,
+    #[cfg(test)]
+    text_passes: TextPasses,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TextPasses {
+    shaped: usize,
+    broken: usize,
 }
 
 impl LayoutEngine {
@@ -41,7 +52,7 @@ impl LayoutEngine {
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
-        self.layout_block_range_with_images(doc, 0..doc.blocks.len(), params, image_sizer)
+        self.layout_block_range_with_images(doc, 0..doc.blocks.len(), params, image_sizer, &mut [])
     }
 
     /// Paginate one virtual chunk, using its neighbors in the original document
@@ -56,12 +67,13 @@ impl LayoutEngine {
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
-        let chunks = &doc.virtual_chunks;
-        let range = match chunks.get(chunk_index).or_else(|| chunks.last()) {
-            Some(chunk) => chunk.block_slice.clone(),
-            None => 0..doc.blocks.len(),
-        };
-        self.layout_block_range_with_images(doc, range, params, image_sizer)
+        self.layout_block_range_with_images(
+            doc,
+            chunk_range(doc, chunk_index),
+            params,
+            image_sizer,
+            &mut [],
+        )
     }
 
     fn layout_block_range_with_images<F>(
@@ -70,6 +82,7 @@ impl LayoutEngine {
         block_range: std::ops::Range<usize>,
         params: &LayoutParams,
         image_sizer: &mut F,
+        cached: &mut [reflow::Slot],
     ) -> ChapterLayout
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
@@ -81,7 +94,7 @@ impl LayoutEngine {
         let margin_x = params.margin_x_px();
         let margin_y = params.margin_y_px();
 
-        let items = self.shape_blocks(doc, block_range, params, image_sizer);
+        let items = self.shape_blocks(doc, block_range, params, image_sizer, cached);
         let total_lines = items
             .iter()
             .filter(|it| matches!(it, FlowItem::Line(_)))
@@ -100,6 +113,14 @@ impl LayoutEngine {
             total_lines,
             layout_elapsed_us: started.elapsed().as_micros() as u64,
         }
+    }
+}
+
+fn chunk_range(doc: &ChapterDoc, index: usize) -> std::ops::Range<usize> {
+    let chunks = &doc.virtual_chunks;
+    match chunks.get(index).or_else(|| chunks.last()) {
+        Some(chunk) => chunk.block_slice.clone(),
+        None => 0..doc.blocks.len(),
     }
 }
 
