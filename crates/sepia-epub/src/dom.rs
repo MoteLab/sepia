@@ -1,0 +1,579 @@
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+
+use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{Attribute, LocalName, Namespace, ParseOpts, QualName, parse_document};
+use sepia_core::{BookError, ResourceLimitKind};
+
+use crate::limits::ResourceLimits;
+
+pub type NodeId = usize;
+
+#[derive(Debug, Clone)]
+pub enum NodeData {
+    Document,
+    Element {
+        name: QualName,
+        attrs: Vec<(String, String)>,
+        template_contents: Option<NodeId>,
+        mathml_annotation_xml_integration_point: bool,
+    },
+    Text(String),
+    Comment,
+}
+
+#[derive(Debug, Clone)]
+pub struct DomNode {
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub data: NodeData,
+}
+
+impl DomNode {
+    pub fn tag_name(&self) -> Option<&str> {
+        match &self.data {
+            NodeData::Element { name, .. } => Some(&name.local),
+            _ => None,
+        }
+    }
+
+    pub fn attr(&self, target: &str) -> Option<&str> {
+        match &self.data {
+            NodeData::Element { attrs, .. } => attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn attr_local(&self, local: &str) -> Option<&str> {
+        match &self.data {
+            NodeData::Element { attrs, .. } => attrs
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case(local)
+                        || k.rsplit_once(':')
+                            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(local))
+                })
+                .map(|(_, v)| v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn classes(&self) -> impl Iterator<Item = &str> {
+        self.attr("class")
+            .into_iter()
+            .flat_map(str::split_whitespace)
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.attr("id").map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug)]
+pub struct DomTree {
+    pub nodes: Vec<DomNode>,
+    pub document: NodeId,
+    pub limit_exceeded: Option<(ResourceLimitKind, u64, u64)>,
+}
+
+impl DomTree {
+    pub fn node(&self, id: NodeId) -> &DomNode {
+        &self.nodes[id]
+    }
+
+    /// Collects normalized visible text under `root` respecting `max_depth`.
+    pub fn collect_text(&self, root: NodeId, max_depth: usize) -> String {
+        let mut out = String::new();
+        let mut stack = vec![(root, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            let node = &self.nodes[id];
+            match &node.data {
+                NodeData::Text(s) => out.push_str(s),
+                NodeData::Element { name, .. } => {
+                    let tag = name.local.as_ref();
+                    if matches!(tag, "script" | "style" | "noscript" | "iframe" | "object") {
+                        continue;
+                    }
+                    let next_depth = (depth + 1).min(max_depth);
+                    if depth < max_depth {
+                        for &child in node.children.iter().rev() {
+                            stack.push((child, next_depth));
+                        }
+                    }
+                }
+                NodeData::Document => {
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, depth));
+                    }
+                }
+                NodeData::Comment => {}
+            }
+        }
+        out
+    }
+
+    /// Iteratively flattens visible text under `root` without call-stack recursion,
+    /// used when DOM nesting exceeds `max_dom_depth`.
+    pub fn collect_text_flat(&self, root: NodeId) -> String {
+        let mut out = String::new();
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        let max_visits = self.nodes.len();
+        while let Some(id) = stack.pop() {
+            if visited >= max_visits {
+                break;
+            }
+            visited += 1;
+            let node = &self.nodes[id];
+            match &node.data {
+                NodeData::Text(s) => out.push_str(s),
+                NodeData::Element { name, .. } => {
+                    let tag = name.local.as_ref();
+                    if matches!(tag, "script" | "style" | "noscript" | "iframe" | "object" | "embed") {
+                        continue;
+                    }
+                    for &child in node.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+                NodeData::Document => {
+                    for &child in node.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+                NodeData::Comment => {}
+            }
+        }
+        out
+    }
+
+    /// Serializes an inline `<svg>` subtree back into clean XML (stripping scripts and external refs).
+    pub fn serialize_svg(&self, root: NodeId, max_depth: usize) -> String {
+        let mut out = String::new();
+        self.serialize_svg_node(root, 0, max_depth, &mut out);
+        out
+    }
+
+    fn serialize_svg_node(&self, id: NodeId, depth: usize, max_depth: usize, out: &mut String) {
+        if depth > max_depth {
+            return;
+        }
+        let node = &self.nodes[id];
+        match &node.data {
+            NodeData::Text(t) => push_xml_escaped(out, t),
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref();
+                if matches!(tag, "script" | "foreignobject" | "iframe" | "object" | "embed") {
+                    return;
+                }
+                out.push('<');
+                out.push_str(tag);
+                let mut has_xmlns = false;
+                for (k, v) in attrs {
+                    let kl = k.to_ascii_lowercase();
+                    if kl.starts_with("on") {
+                        continue;
+                    }
+                    if (kl == "href" || kl.ends_with(":href"))
+                        && (v.contains("://")
+                            || v.trim_start().to_ascii_lowercase().starts_with("file:")
+                            || v.trim_start().to_ascii_lowercase().starts_with("javascript:"))
+                    {
+                        continue;
+                    }
+                    if kl == "xmlns" {
+                        has_xmlns = true;
+                    }
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    push_xml_attr_escaped(out, v);
+                    out.push('"');
+                }
+                if depth == 0 && tag.eq_ignore_ascii_case("svg") && !has_xmlns {
+                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                }
+                if node.children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for &child in &node.children {
+                        self.serialize_svg_node(child, depth + 1, max_depth, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+            NodeData::Document | NodeData::Comment => {}
+        }
+    }
+}
+
+fn push_xml_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_xml_attr_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaElemName(QualName);
+
+impl ElemName for ArenaElemName {
+    fn ns(&self) -> &Namespace {
+        &self.0.ns
+    }
+
+    fn local_name(&self) -> &LocalName {
+        &self.0.local
+    }
+}
+
+struct ArenaSink {
+    nodes: RefCell<Vec<DomNode>>,
+    limits: ResourceLimits,
+    text_bytes: Cell<usize>,
+    limit_exceeded: Cell<Option<(ResourceLimitKind, u64, u64)>>,
+}
+
+impl ArenaSink {
+    fn new(limits: ResourceLimits) -> Self {
+        let root = DomNode {
+            parent: None,
+            children: Vec::new(),
+            data: NodeData::Document,
+        };
+        Self {
+            nodes: RefCell::new(vec![root]),
+            limits,
+            text_bytes: Cell::new(0),
+            limit_exceeded: Cell::new(None),
+        }
+    }
+
+    fn alloc(&self, data: NodeData) -> NodeId {
+        let mut nodes = self.nodes.borrow_mut();
+        if nodes.len() >= self.limits.max_dom_nodes {
+            if self.limit_exceeded.get().is_none() {
+                self.limit_exceeded.set(Some((
+                    ResourceLimitKind::DomNodeCount,
+                    self.limits.max_dom_nodes as u64,
+                    nodes.len() as u64 + 1,
+                )));
+            }
+            return 0;
+        }
+        let id = nodes.len();
+        nodes.push(DomNode {
+            parent: None,
+            children: Vec::new(),
+            data,
+        });
+        id
+    }
+
+    fn record_text_bytes(&self, add: usize) -> bool {
+        let next = self.text_bytes.get().saturating_add(add);
+        if next > self.limits.max_dom_text_bytes {
+            if self.limit_exceeded.get().is_none() {
+                self.limit_exceeded.set(Some((
+                    ResourceLimitKind::DomTextBytes,
+                    self.limits.max_dom_text_bytes as u64,
+                    next as u64,
+                )));
+            }
+            return false;
+        }
+        self.text_bytes.set(next);
+        true
+    }
+
+    fn detach(&self, nodes: &mut [DomNode], child: NodeId) {
+        if let Some(old_parent) = nodes[child].parent.take() {
+            nodes[old_parent].children.retain(|&c| c != child);
+        }
+    }
+}
+
+impl TreeSink for ArenaSink {
+    type Handle = NodeId;
+    type Output = DomTree;
+    type ElemName<'a> = ArenaElemName;
+
+    fn finish(self) -> Self::Output {
+        DomTree {
+            nodes: self.nodes.into_inner(),
+            document: 0,
+            limit_exceeded: self.limit_exceeded.get(),
+        }
+    }
+
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Self::Handle {
+        0
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        let nodes = self.nodes.borrow();
+        match &nodes[*target].data {
+            NodeData::Element { name, .. } => ArenaElemName(name.clone()),
+            _ => ArenaElemName(QualName::new(None, Namespace::from(""), LocalName::from(""))),
+        }
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Self::Handle {
+        let template_contents = if flags.template {
+            Some(self.alloc(NodeData::Document))
+        } else {
+            None
+        };
+        let converted_attrs: Vec<(String, String)> = attrs
+            .into_iter()
+            .map(|a| {
+                let key = match a.name.prefix {
+                    Some(prefix) => format!("{}:{}", prefix, a.name.local),
+                    None => a.name.local.to_string(),
+                };
+                (key, a.value.to_string())
+            })
+            .collect();
+        self.alloc(NodeData::Element {
+            name,
+            attrs: converted_attrs,
+            template_contents,
+            mathml_annotation_xml_integration_point: flags.mathml_annotation_xml_integration_point,
+        })
+    }
+
+    fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+        self.alloc(NodeData::Comment)
+    }
+
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        self.alloc(NodeData::Comment)
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        if self.limit_exceeded.get().is_some() {
+            return;
+        }
+        match child {
+            NodeOrText::AppendText(text) => {
+                if !self.record_text_bytes(text.len()) {
+                    return;
+                }
+                let mut nodes = self.nodes.borrow_mut();
+                if let Some(&last_id) = nodes[*parent].children.last()
+                    && let NodeData::Text(existing) = &mut nodes[last_id].data
+                {
+                    existing.push_str(&text);
+                    return;
+                }
+                drop(nodes);
+                let tid = self.alloc(NodeData::Text(text.to_string()));
+                if tid != 0 {
+                    let mut nodes = self.nodes.borrow_mut();
+                    nodes[tid].parent = Some(*parent);
+                    nodes[*parent].children.push(tid);
+                }
+            }
+            NodeOrText::AppendNode(id) => {
+                if id == 0 || id == *parent {
+                    return;
+                }
+                let mut nodes = self.nodes.borrow_mut();
+                self.detach(&mut nodes, id);
+                nodes[id].parent = Some(*parent);
+                nodes[*parent].children.push(id);
+            }
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        let has_parent = self.nodes.borrow()[*element].parent.is_some();
+        if has_parent {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        let nodes = self.nodes.borrow();
+        if let NodeData::Element {
+            template_contents: Some(id),
+            ..
+        } = &nodes[*target].data
+        {
+            *id
+        } else {
+            0
+        }
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        if self.limit_exceeded.get().is_some() {
+            return;
+        }
+        let parent = {
+            let nodes = self.nodes.borrow();
+            nodes[*sibling].parent
+        };
+        let Some(parent_id) = parent else {
+            return;
+        };
+        match new_node {
+            NodeOrText::AppendText(text) => {
+                if !self.record_text_bytes(text.len()) {
+                    return;
+                }
+                let mut nodes = self.nodes.borrow_mut();
+                let pos = nodes[parent_id]
+                    .children
+                    .iter()
+                    .position(|&c| c == *sibling)
+                    .unwrap_or(nodes[parent_id].children.len());
+                if pos > 0 {
+                    let prev_id = nodes[parent_id].children[pos - 1];
+                    if let NodeData::Text(existing) = &mut nodes[prev_id].data {
+                        existing.push_str(&text);
+                        return;
+                    }
+                }
+                drop(nodes);
+                let tid = self.alloc(NodeData::Text(text.to_string()));
+                if tid != 0 {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let pos = nodes[parent_id]
+                        .children
+                        .iter()
+                        .position(|&c| c == *sibling)
+                        .unwrap_or(nodes[parent_id].children.len());
+                    nodes[tid].parent = Some(parent_id);
+                    nodes[parent_id].children.insert(pos, tid);
+                }
+            }
+            NodeOrText::AppendNode(id) => {
+                if id == 0 || id == parent_id {
+                    return;
+                }
+                let mut nodes = self.nodes.borrow_mut();
+                self.detach(&mut nodes, id);
+                let pos = nodes[parent_id]
+                    .children
+                    .iter()
+                    .position(|&c| c == *sibling)
+                    .unwrap_or(nodes[parent_id].children.len());
+                nodes[id].parent = Some(parent_id);
+                nodes[parent_id].children.insert(pos, id);
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let NodeData::Element {
+            attrs: existing, ..
+        } = &mut nodes[*target].data
+        {
+            for attr in attrs {
+                let key = match attr.name.prefix {
+                    Some(prefix) => format!("{}:{}", prefix, attr.name.local),
+                    None => attr.name.local.to_string(),
+                };
+                if !existing.iter().any(|(k, _)| k == &key) {
+                    existing.push((key, attr.value.to_string()));
+                }
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        let mut nodes = self.nodes.borrow_mut();
+        self.detach(&mut nodes, *target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        if node == new_parent {
+            return;
+        }
+        let mut nodes = self.nodes.borrow_mut();
+        let children = std::mem::take(&mut nodes[*node].children);
+        for child in children {
+            nodes[child].parent = Some(*new_parent);
+            nodes[*new_parent].children.push(child);
+        }
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
+        let nodes = self.nodes.borrow();
+        matches!(
+            &nodes[*handle].data,
+            NodeData::Element {
+                mathml_annotation_xml_integration_point: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Fault-tolerant HTML5 parsing into a flat arena DOM with node-count & text-size guards.
+pub fn parse_html(input: &str, limits: ResourceLimits, context: &str) -> Result<DomTree, BookError> {
+    let sink = ArenaSink::new(limits);
+    let tree = parse_document(sink, ParseOpts::default()).one(input);
+    if let Some((kind, limit, actual)) = tree.limit_exceeded {
+        return Err(BookError::ResourceLimitExceeded {
+            kind,
+            limit,
+            actual: Some(actual),
+            context: context.to_string(),
+        });
+    }
+    Ok(tree)
+}

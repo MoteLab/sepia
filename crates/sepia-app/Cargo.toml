@@ -8,9 +8,19 @@ license.workspace = true
 name = "sepia"
 path = "src/main.rs"
 
+[features]
+default = ["svg"]
+svg = ["sepia-render/svg"]
+
 [dependencies]
 sepia-core.workspace = true
+sepia-epub.workspace = true
 sepia-layout.workspace = true
 sepia-render.workspace = true
 cpui.workspace = true
 crossbeam-channel.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
+png.workspace = true

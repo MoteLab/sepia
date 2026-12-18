@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["svg"]
+svg = ["dep:resvg"]
+
 [dependencies]
 sepia-core.workspace = true
 sepia-layout.workspace = true
 swash.workspace = true
+image.workspace = true
+resvg = { workspace = true, optional = true }
 
 [dev-dependencies]
 png.workspace = true
