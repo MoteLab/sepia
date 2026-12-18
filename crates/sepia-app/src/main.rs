@@ -8,6 +8,7 @@ mod epub_bench;
 #[cfg(test)]
 mod frame_bench;
 mod frame_log;
+mod panic_log;
 mod session;
 mod worker;
 
@@ -17,5 +18,6 @@ fn main() -> Result<(), cpui::Error> {
         benchmark::run_benchmark(cli.epub_path.as_deref());
         return Ok(());
     }
+    panic_log::install();
     app::run(cli)
 }
