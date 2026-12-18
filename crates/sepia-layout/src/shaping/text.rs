@@ -262,6 +262,8 @@ impl Shaper<'_> {
                 }
             }
 
+            let (byte_start, inline_offset) = inline.source_position(text_range.start);
+            let (byte_end, _) = inline.source_position(text_range.end);
             self.items.push(FlowItem::Line(RawLine {
                 line_height_px: metrics.line_height,
                 baseline_in_line,
@@ -276,8 +278,9 @@ impl Shaper<'_> {
                     && !is_continuation
                     && block.style.page_break_before,
                 block_index: block.block_index,
-                byte_start: block.base_byte_offset + inline.source_offset(text_range.start),
-                byte_end: block.base_byte_offset + inline.source_offset(text_range.end),
+                byte_start: block.base_byte_offset + byte_start,
+                inline_offset,
+                byte_end: block.base_byte_offset + byte_end,
                 is_heading,
                 is_blockquote,
                 is_code,

@@ -176,7 +176,9 @@ pub fn spawn_render_worker(
                         // During reflow the current anchor already belongs to this document.
                         if !*preserve_exact {
                             let (block, offset) = doc.resolve_anchor(anchor);
-                            *anchor = doc.anchor_at(block, offset);
+                            let mut resolved = doc.anchor_at(block, offset);
+                            resolved.inline_offset = anchor.inline_offset;
+                            *anchor = resolved;
                         }
                         doc.chunk_for_position(anchor.block_index, anchor.byte_offset)
                     }

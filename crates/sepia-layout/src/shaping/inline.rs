@@ -78,11 +78,14 @@ impl<'a> InlineText<'a> {
         (range.start + before_start * marker_len)..(range.end + before_end * marker_len)
     }
 
-    pub(super) fn source_offset(&self, offset: usize) -> u32 {
+    // Several line starts can share a byte offset when only inline boxes wrap.
+    pub(super) fn source_position(&self, offset: usize) -> (u32, u32) {
         let count = self
             .images
             .partition_point(|img| img.layout_offset < offset);
-        (offset - count * OBJECT_MARKER.len_utf8()) as u32
+        let byte = offset - count * OBJECT_MARKER.len_utf8();
+        let before = self.images[..count].partition_point(|img| img.source_offset < byte);
+        (byte as u32, (count - before) as u32)
     }
 
     pub(super) fn apply_styles<'b>(

@@ -193,6 +193,7 @@ pub(super) fn paginate_items(
                     x_offset_px: line.x_offset_px,
                     block_index: line.block_index,
                     byte_start: line.byte_start,
+                    inline_offset: line.inline_offset,
                     byte_end: line.byte_end,
                     is_heading: line.is_heading,
                     runs: line.runs,

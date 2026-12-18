@@ -263,6 +263,7 @@ impl Shaper<'_> {
                 page_break_before: false,
                 block_index,
                 byte_start: base_byte_offset + text_range.start as u32,
+                inline_offset: 0,
                 byte_end: base_byte_offset + text_range.end as u32,
                 is_heading: false,
                 is_blockquote: false,
