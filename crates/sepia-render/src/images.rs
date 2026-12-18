@@ -22,7 +22,7 @@ static PEAK_CONCURRENT_LARGE_DECODES: AtomicUsize = AtomicUsize::new(0);
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Straight-alpha RGBA8 pixels (`width * height * 4` bytes), downsampled to display size.
+    /// Straight-alpha RGBA8 pixels (`width * height * 4` bytes), scaled to display size.
     pub rgba: Arc<[u8]>,
 }
 
@@ -127,12 +127,14 @@ impl Drop for LargeDecodeGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDecoder {
     max_pixels: u64,
+    upscale_rasters: bool,
 }
 
 impl Default for ImageDecoder {
     fn default() -> Self {
         Self {
             max_pixels: MAX_IMAGE_PIXELS,
+            upscale_rasters: false,
         }
     }
 }
@@ -141,7 +143,14 @@ impl ImageDecoder {
     pub fn for_book(book: &dyn BookSource) -> Self {
         Self {
             max_pixels: book.max_image_pixels().min(MAX_IMAGE_PIXELS),
+            ..Self::default()
         }
+    }
+
+    /// Page layout already accounts for display scaling. Thumbnails stay downscale-only.
+    pub(crate) fn for_page(mut self) -> Self {
+        self.upscale_rasters = true;
+        self
     }
 
     pub fn probe_dimensions(self, bytes: &[u8], is_svg: bool) -> Result<(u32, u32), ImageError> {
@@ -183,17 +192,17 @@ impl ImageDecoder {
         let (nat_w, nat_h) = self.probe_dimensions(bytes, false)?;
         let pixels = (nat_w as u64).saturating_mul(nat_h as u64);
 
-        let max_w = target_w
-            .max(1)
-            .min(viewport_w.saturating_mul(2).max(1))
-            .min(nat_w);
-        let max_h = target_h
-            .max(1)
-            .min(viewport_h.saturating_mul(2).max(1))
-            .min(nat_h);
-        let (out_w, out_h) = fit_preserving_aspect(nat_w, nat_h, max_w, max_h);
-
-        let _guard = (pixels >= LARGE_IMAGE_THRESHOLD_PIXELS).then(LargeDecodeGuard::acquire);
+        let max_w = target_w.max(1).min(viewport_w.saturating_mul(2).max(1));
+        let max_h = target_h.max(1).min(viewport_h.saturating_mul(2).max(1));
+        let (out_w, out_h) = if !self.upscale_rasters && nat_w <= max_w && nat_h <= max_h {
+            (nat_w, nat_h)
+        } else {
+            fit_preserving_aspect(nat_w, nat_h, max_w, max_h)
+        };
+        self.check_pixel_limit(out_w, out_h)?;
+        let output_pixels = u64::from(out_w) * u64::from(out_h);
+        let _guard = (pixels.max(output_pixels) >= LARGE_IMAGE_THRESHOLD_PIXELS)
+            .then(LargeDecodeGuard::acquire);
         let mut reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|e| ImageError::DecodeFailed(e.to_string()))?;
@@ -207,7 +216,7 @@ impl ImageDecoder {
             .decode()
             .map_err(|e| ImageError::DecodeFailed(e.to_string()))?;
 
-        // Immediately downsample and drop the full-resolution buffer to keep memory flat.
+        // Drop the original buffer before converting the resized image to RGBA.
         let rgba_img = if img.width() != out_w || img.height() != out_h {
             let resized = img.resize_exact(out_w, out_h, FilterType::Triangle);
             drop(img);
@@ -336,9 +345,7 @@ impl ImageDecoder {
 }
 
 fn fit_preserving_aspect(nat_w: u32, nat_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let scale = (max_w as f64 / nat_w as f64)
-        .min(max_h as f64 / nat_h as f64)
-        .min(1.0);
+    let scale = (max_w as f64 / nat_w as f64).min(max_h as f64 / nat_h as f64);
     let w = ((nat_w as f64 * scale).round() as u32).clamp(1, max_w.max(1));
     let h = ((nat_h as f64 * scale).round() as u32).clamp(1, max_h.max(1));
     (w, h)

@@ -456,7 +456,7 @@ impl PageRenderer {
             }
         }
 
-        // 2. Positioned images (raster & SVG, downsampled & cached in 24 MiB LRU).
+        // 2. Positioned images (raster & SVG, scaled & cached in 24 MiB LRU).
         for img in &page.images {
             self.draw_positioned_image(img, width, height, palette, resource_loader);
         }
@@ -595,6 +595,7 @@ impl PageRenderer {
         let decoded = if let Some(hit) = self.image_cache.get(&ckey) {
             Some(hit)
         } else {
+            let decoder = self.image_decoder.for_page();
             let loaded = if img.is_svg {
                 let raw_svg = if let Some(inline) = &img.inline_svg {
                     Some(inline.as_bytes().to_vec())
@@ -605,7 +606,7 @@ impl PageRenderer {
                 };
                 raw_svg.and_then(|bytes| {
                     let mut load = |k: &str| resource_loader.as_deref_mut().and_then(|f| f(k));
-                    self.image_decoder
+                    decoder
                         .decode_svg(
                             &bytes,
                             &img.resource_key,
@@ -620,7 +621,7 @@ impl PageRenderer {
                     .as_deref_mut()
                     .and_then(|loader| loader(&img.resource_key))
                     .and_then(|bytes| {
-                        self.image_decoder
+                        decoder
                             .decode_raster(&bytes, (target_w, target_h), (viewport_w, viewport_h))
                             .ok()
                     })
@@ -921,6 +922,37 @@ mod tests {
             assert_eq!(img.rgba.len(), 240 * 180 * 4);
         }
         assert!(peak_concurrent_large_decodes() <= 1);
+    }
+
+    #[test]
+    fn hidpi_raster_fills_its_positioned_box() {
+        let color = [40, 140, 90, 255];
+        let png = make_solid_png(100, 80, color);
+        let image = PositionedImage {
+            block_index: 0,
+            byte_offset: 0,
+            x: 8.0,
+            y: 12.0,
+            width: 200.0,
+            height: 160.0,
+            resource_key: "photo.png".into(),
+            alt: String::new(),
+            alt_runs: Vec::new(),
+            is_svg: false,
+            inline_svg: None,
+        };
+        let mut renderer = PageRenderer::default();
+        renderer.scratch_rgba.resize(240 * 200 * 4, 0);
+        let mut loader = |_: &str| Some(png.clone());
+        renderer.draw_positioned_image(
+            &image,
+            240,
+            200,
+            ThemeKind::Sepia.palette(),
+            &mut Some(&mut loader),
+        );
+        let pixels = renderer.scratch_rgba.as_chunks::<4>().0;
+        assert_eq!(pixels.iter().filter(|&&px| px == color).count(), 200 * 160);
     }
 
     #[test]
