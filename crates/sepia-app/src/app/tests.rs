@@ -303,6 +303,7 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
     let opf = r#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/2007/opf">
       <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>端到端测试书</dc:title></metadata>
       <manifest>
+        <item id="cover" href="broken.png" media-type="image/png" properties="cover-image"/>
         <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
         <item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
         <item id="c2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/>
@@ -335,6 +336,7 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
             ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
             ("OEBPS/content.opf", opf.as_bytes()),
             ("OEBPS/nav.xhtml", nav.as_bytes()),
+            ("OEBPS/broken.png", b"invalid image"),
             ("OEBPS/Text/ch1.xhtml", ch1.as_bytes()),
             ("OEBPS/Text/ch2.xhtml", ch2.as_bytes()),
             ("OEBPS/Text/ch3.xhtml", b"<p>Third chapter</p>"),
@@ -352,6 +354,19 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
         assert_eq!(app.session.spine_index, 0);
         assert!(app.page_bitmap.is_some());
 
+        // A broken thumbnail must not prevent navigation.
+        let (wake, wakes) = unbounded();
+        let waker = Waker::new(move || {
+            let _ = wake.send(());
+        });
+        assert!(
+            app.cover
+                .thumbnail(&app.books[0].book, waker.clone())
+                .is_none()
+        );
+        wakes.recv_timeout(TIMEOUT).unwrap();
+        assert!(app.cover.thumbnail(&app.books[0].book, waker).is_none());
+
         // Flip forward across the end of chapter 1 into chapter 2 page 0.
         let ch1_pages = app.session.page_count;
         for _ in 1..ch1_pages {
@@ -366,9 +381,8 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
         app.apply_result(landing);
         render(&mut app);
         assert_eq!((app.session.spine_index, app.session.page_index), (1, 1));
-        let group = app.active_entry().flat_toc[0].clone();
-        assert!(group.is_group());
-        app.navigate_toc_row(&group);
+        assert!(app.active_entry().flat_toc[0].is_group());
+        app.navigate_toc_row(0);
         assert!(!app.session.dirty);
         assert_eq!(app.session.page_index, 1);
 
@@ -386,10 +400,9 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
             .active_entry()
             .flat_toc
             .iter()
-            .find(|r| r.fragment.as_deref() == Some("emoji-sec"))
-            .cloned()
+            .position(|r| r.fragment.as_deref() == Some("emoji-sec"))
             .expect("toc fragment entry");
-        app.navigate_toc_row(&frag_row);
+        app.navigate_toc_row(frag_row);
         app.set_viewport((760, 560), 1.0);
         render(&mut app);
         assert_eq!(app.session.spine_index, 1);
@@ -430,4 +443,79 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
     );
     assert_eq!(app2.session.current_anchor.context, saved_anchor.context);
     assert!(app2.session.page_index > 0);
+}
+
+#[test]
+#[ignore = "requires cargo xtask samples"]
+fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
+    use cpui::accesskit::Role;
+
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/samples");
+    let book = Arc::new(EpubBook::open(samples.join("toc-1000.epub")).unwrap());
+    let opened_bytes = book.total_decompressed_bytes();
+    let entry = BookEntry::from_source(BookId(1), "toc", None, book.clone());
+    assert_eq!(entry.flat_toc.len(), 1000);
+    assert_eq!(entry.flat_toc[0].depth, 0);
+    assert_eq!(entry.flat_toc[999].depth, 1);
+    let mut app = SepiaApp::from_samples(vec![entry], None);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.0).unwrap();
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(book.total_decompressed_bytes(), opened_bytes);
+
+    let (wake, wakes) = unbounded();
+    ctx.set_waker(Waker::new(move || {
+        let _ = wake.send(());
+    }));
+    app.show_toc = true;
+    ctx.frame(&mut target, &mut app);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    ctx.frame(&mut target, &mut app);
+    let buttons = |ctx: &cpui::Context| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button)
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let first = buttons(&ctx);
+    assert!(first.len() < 60);
+    assert!(first.iter().any(|s| s == "第 1 章"));
+    assert!(!first.iter().any(|s| s == "第 49 节"));
+    ctx.input.pointer = Some((128.0, 448.0));
+    ctx.input.scroll = 40_000.0;
+    ctx.input.touch_scroll = true;
+    ctx.frame(&mut target, &mut app);
+    let last = buttons(&ctx);
+    assert!(last.len() < 60);
+    assert!(!last.iter().any(|s| s == "第 1 章"));
+    assert!(last.iter().any(|s| s == "第 49 节"));
+    click_button(&mut ctx, "第 49 节");
+    ctx.frame(&mut target, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 19);
+    assert_eq!(
+        app.session.current_anchor.element_id.as_deref(),
+        Some("s49")
+    );
+    assert!(app.active_entry().flat_toc[999].selected(&app.session));
+    assert!(!app.active_entry().flat_toc[998].selected(&app.session));
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.cover
+            .thumbnail(&app.books[0].book, Waker::new(|| {}))
+            .is_some()
+    );
+
+    app.open_epub_file(&samples.join("mixed.epub"));
+    assert!(
+        app.cover
+            .thumbnail(&app.books[0].book, Waker::new(|| {}))
+            .is_none()
+    );
+    app.navigate_toc_row(2);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 2);
 }

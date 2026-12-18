@@ -1,7 +1,7 @@
 use cpui::{App, Color, FileDialog, Key, Scrollbar, Theme, Ui};
 use sepia_core::{ThemeKind, TypographyConfig};
 
-use super::{FlatTocRow, SepiaApp};
+use super::SepiaApp;
 use crate::frame_log::Action;
 use crate::session::PageTarget;
 
@@ -114,15 +114,13 @@ impl SepiaApp {
     }
 
     fn toc_drawer(&mut self, ui: &mut Ui<'_>, panel_bg: Color, height: f32) {
-        let title = self.active_entry().book.metadata().title.clone();
-        let author = self.active_entry().book.metadata().authors.join(" / ");
-        let cover = self.active_entry().cover_bitmap.clone();
-        let rows = self.active_entry().flat_toc.clone();
-        let active_spine = self.session.spine_index;
-        let active_element_id = self.session.current_anchor.element_id.clone();
-        let chapter_count = self.active_entry().book.spine().len();
-
-        let mut clicked_row: Option<FlatTocRow> = None;
+        let entry = &self.books[self.active_book_idx];
+        let metadata = entry.book.metadata();
+        let author = metadata.authors.join(" / ");
+        let cover = self.cover.thumbnail(&entry.book, ui.waker());
+        let rows = &entry.flat_toc;
+        let chapter_count = entry.book.spine().len();
+        let mut clicked_row = None;
 
         ui.column()
             .w(TOC_DRAWER_W)
@@ -133,14 +131,15 @@ impl SepiaApp {
             .children(|ui| {
                 // Book header with optional cover thumbnail.
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if let Some((cw, ch, bmp)) = cover {
+                    if let Some(bmp) = cover {
+                        let (cw, ch) = bmp.size();
                         let scale = (56.0 / cw.max(1) as f32).min(80.0 / ch.max(1) as f32);
                         let dw = (cw as f32 * scale).max(28.0);
                         let dh = (ch as f32 * scale).max(40.0);
-                        ui.image(&bmp).size(dw, dh).alt("书籍封面");
+                        ui.image(bmp).size(dw, dh).alt("书籍封面");
                     }
                     ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text(&title).font_bold().truncate();
+                        ui.text(&metadata.title).font_bold().truncate();
                         if !author.is_empty() {
                             ui.text(&author).text_sm().muted().truncate();
                         }
@@ -152,43 +151,37 @@ impl SepiaApp {
 
                 ui.sidebar_label("目录");
 
-                let list_h = (height - 130.0).max(120.0);
-                ui.scroll()
-                    .w_fill()
-                    .h(list_h)
-                    .scrollbar(Scrollbar::Auto)
-                    .children(|ui| {
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            for (i, row) in rows.iter().enumerate() {
-                                let indent = (row.depth as f32) * 14.0;
-                                let selected = row.spine_index == Some(active_spine)
-                                    && (row.fragment.is_none()
-                                        || row.fragment == active_element_id);
-                                ui.key(i, |ui| {
-                                    ui.row().w_fill().pl(indent).children(|ui| {
-                                        if row.is_group() {
-                                            ui.text(&row.title).font_bold().truncate();
-                                            return;
-                                        }
-                                        let btn = ui.button(&row.title).small().w_fill();
-                                        let clicked = if selected {
-                                            btn.primary().clicked()
-                                        } else {
-                                            btn.ghost().clicked()
-                                        };
-                                        if clicked {
-                                            release_pointer_focus(ui);
-                                            clicked_row = Some(row.clone());
-                                        }
-                                    });
-                                });
-                            }
+                let row_height = 30.0 * ui.theme().text_scale;
+                ui.key(entry.id.0, |ui| {
+                    ui.list(rows.len())
+                        .row_height(row_height)
+                        .fill()
+                        .scrollbar(Scrollbar::Auto)
+                        .show(|ui, index| {
+                            let row = &rows[index];
+                            let indent = f32::from(row.depth) * 14.0;
+                            ui.row().w_fill().pl(indent).items_center().children(|ui| {
+                                if row.is_group() {
+                                    ui.text(&row.title).font_bold().truncate();
+                                    return;
+                                }
+                                let btn = ui.button(&row.title).small().w_fill();
+                                let clicked = if row.selected(&self.session) {
+                                    btn.primary().clicked()
+                                } else {
+                                    btn.ghost().clicked()
+                                };
+                                if clicked {
+                                    release_pointer_focus(ui);
+                                    clicked_row = Some(index);
+                                }
+                            });
                         });
-                    });
+                });
             });
 
         if let Some(row) = clicked_row {
-            self.navigate_toc_row(&row);
+            self.navigate_toc_row(row);
         }
     }
 
