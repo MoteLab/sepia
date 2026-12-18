@@ -362,6 +362,72 @@ mod tests {
     }
 
     #[test]
+    fn list_items_keep_nested_lists_and_paragraphs_in_reading_order() {
+        let html = br#"<ol>
+          <li>Before<ul><li>Nested</li></ul>After<p>First</p><p>Second</p></li>
+          <li><p>Next</p><p>Last</p></li>
+        </ol>"#;
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "", html, &archive, limits).unwrap();
+        let texts: Vec<_> = doc.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Before", "Nested", "After", "First", "Second", "Next", "Last"
+            ]
+        );
+        let markers: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::ListItem {
+                    ordered,
+                    index,
+                    depth,
+                } => Some((b.text.as_str(), ordered, index, depth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                ("Before", true, 1, 0),
+                ("Nested", false, 1, 1),
+                ("Next", true, 2, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn figures_preserve_multiple_images_and_explanatory_text() {
+        let html = br#"<figure>
+          <img src="a.png" alt="A"><img src="b.png" alt="B"><figcaption>Pair</figcaption>
+        </figure>
+        <figure>
+          Before<img src="c.png" alt="C">After<figcaption>Single</figcaption>
+        </figure>
+        <figure><figcaption>Leading</figcaption><img src="d.png"></figure>"#;
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "", html, &archive, limits).unwrap();
+        let content: Vec<_> = doc
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Image(image) => image.resource_key.as_str(),
+                _ => b.text.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            content,
+            [
+                "a.png", "b.png", "Pair", "Before", "c.png", "After", "Single", "Leading", "d.png"
+            ]
+        );
+    }
+
+    #[test]
     fn nested_lists_flatten_at_the_configured_depth_without_losing_text() {
         let depth = 320;
         let html = format!(
