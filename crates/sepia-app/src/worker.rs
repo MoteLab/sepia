@@ -55,12 +55,6 @@ pub struct RenderResult {
     pub error: Option<String>,
 }
 
-struct CachedDoc {
-    book_id: BookId,
-    spine_index: usize,
-    doc: Arc<ChapterDoc>,
-}
-
 struct CachedLayout {
     book_id: BookId,
     spine_index: usize,
@@ -101,6 +95,7 @@ pub fn decode_cover_thumbnail(
 }
 
 pub fn spawn_render_worker(
+    shared: crate::scheduler::Shared,
     cmd_rx: Receiver<RenderRequest>,
     res_tx: Sender<RenderResult>,
     latest_request: Arc<AtomicU64>,
@@ -113,7 +108,6 @@ pub fn spawn_render_worker(
             let mut layout_engine = LayoutEngine::new(font_dir.as_deref());
             let mut renderer = PageRenderer::default();
             let mut reflow = ReflowCache::default();
-            let mut doc_cache: Vec<CachedDoc> = Vec::new();
             let mut cached_layout: Option<CachedLayout> = None;
             let mut dim_cache: HashMap<(BookId, String), Option<(u32, u32)>> = HashMap::new();
 
@@ -130,12 +124,7 @@ pub fn spawn_render_worker(
                 if let Some(trace) = &mut req.trace {
                     trace.worker_started();
                 }
-                let doc = match load_or_get_doc(
-                    &mut doc_cache,
-                    req.book_id,
-                    req.spine_index,
-                    req.book.as_ref(),
-                ) {
+                let doc = match shared.load(req.book_id, req.book.as_ref(), req.spine_index) {
                     Ok(doc) => doc,
                     Err(err_msg) => {
                         if let Some(trace) = &mut req.trace {
@@ -232,13 +221,16 @@ pub fn spawn_render_worker(
                                 dims
                             };
 
-                        let mut ch = reflow.layout_chunk(
+                        let Some(mut ch) = reflow.try_layout_chunk(
                             &mut layout_engine,
                             &doc,
                             chunk_index,
                             &req.mode.column_params(&req.params),
                             &mut sizer,
-                        );
+                            &cancelled,
+                        ) else {
+                            continue;
+                        };
                         if spread {
                             pair_pages(&mut ch, req.params.viewport_width_px);
                         }
@@ -276,24 +268,25 @@ pub fn spawn_render_worker(
                 let book_ref = req.book.as_ref();
                 let mut res_loader = |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
                 let mut render = |index| {
-                    renderer.render_page_with_resources(
+                    renderer.try_render_page(
                         chapter,
                         index,
                         req.palette,
-                        cached.cache_generation,
-                        req.paint_generation,
+                        (cached.cache_generation, req.paint_generation),
                         Some(&mut res_loader),
+                        &cancelled,
                     )
                 };
                 let rendered = if let (Some(map), Some(pos)) = (map, scroll) {
-                    let Some(view) = map.render(chapter, pos, req.palette, |index| {
-                        (!cancelled()).then(|| render(index))
-                    }) else {
+                    let Some(view) = map.render(chapter, pos, req.palette, &mut render) else {
                         continue;
                     };
                     view
                 } else {
-                    render(page_index)
+                    let Some(view) = render(page_index) else {
+                        continue;
+                    };
+                    view
                 };
                 if cancelled() {
                     continue;
@@ -329,54 +322,28 @@ pub fn spawn_render_worker(
                 waker.wake();
 
                 // P2 prefetch: pre-render adjacent page into L2 cache if no newer request arrived.
-                if scroll.is_none() && req.prefetch_dir != 0 && !cancelled() {
+                let skip_prefetch = || cancelled() || shared.interaction_pending();
+                if scroll.is_none() && req.prefetch_dir != 0 && !skip_prefetch() {
                     let next_page = (page_index as isize + req.prefetch_dir as isize)
                         .clamp(0, page_count.saturating_sub(1) as isize)
                         as usize;
                     if next_page != page_index {
                         let mut prefetch_loader =
                             |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
-                        let _ = renderer.render_page_with_resources(
+                        let _ = renderer.try_render_page(
                             chapter,
                             next_page,
                             req.palette,
-                            cached.cache_generation,
-                            req.paint_generation,
+                            (cached.cache_generation, req.paint_generation),
                             Some(&mut prefetch_loader),
+                            &skip_prefetch,
                         );
                     }
                 }
+                shared.finished_prefetch(req.request_id);
             }
         })
         .expect("spawn render worker");
-}
-
-fn load_or_get_doc(
-    cache: &mut Vec<CachedDoc>,
-    book_id: BookId,
-    spine_index: usize,
-    book: &dyn BookSource,
-) -> Result<Arc<ChapterDoc>, String> {
-    if let Some(pos) = cache
-        .iter()
-        .position(|c| c.book_id == book_id && c.spine_index == spine_index)
-    {
-        let entry = cache.remove(pos);
-        let doc = Arc::clone(&entry.doc);
-        cache.push(entry);
-        return Ok(doc);
-    }
-
-    let doc = Arc::new(book.load_chapter(spine_index).map_err(|e| e.to_string())?);
-    if cache.len() >= 3 {
-        cache.remove(0);
-    }
-    cache.push(CachedDoc {
-        book_id,
-        spine_index,
-        doc: Arc::clone(&doc),
-    });
-    Ok(doc)
 }
 
 fn locate(

@@ -52,7 +52,15 @@ impl LayoutEngine {
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
-        self.layout_block_range_with_images(doc, 0..doc.blocks.len(), params, image_sizer, &mut [])
+        self.layout_block_range_with_images(
+            doc,
+            0..doc.blocks.len(),
+            params,
+            image_sizer,
+            &mut [],
+            &|| false,
+        )
+        .expect("unconditional layout")
     }
 
     /// Paginate one virtual chunk, using its neighbors in the original document
@@ -73,7 +81,9 @@ impl LayoutEngine {
             params,
             image_sizer,
             &mut [],
+            &|| false,
         )
+        .expect("unconditional layout")
     }
 
     fn layout_block_range_with_images<F>(
@@ -83,7 +93,8 @@ impl LayoutEngine {
         params: &LayoutParams,
         image_sizer: &mut F,
         cached: &mut [reflow::Slot],
-    ) -> ChapterLayout
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<ChapterLayout>
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
@@ -94,7 +105,7 @@ impl LayoutEngine {
         let margin_x = params.margin_x_px();
         let margin_y = params.margin_y_px();
 
-        let items = self.shape_blocks(doc, block_range, params, image_sizer, cached);
+        let items = self.shape_blocks(doc, block_range, params, image_sizer, cached, cancelled)?;
         let total_lines = items
             .iter()
             .filter(|it| matches!(it, FlowItem::Line(_)))
@@ -102,7 +113,7 @@ impl LayoutEngine {
         let pages =
             pagination::paginate_items(items, margin_x, margin_y, content_w, content_h, scale);
 
-        ChapterLayout {
+        Some(ChapterLayout {
             spine_href: doc.spine_href.clone(),
             viewport_width_px: params.viewport_width_px,
             viewport_height_px: params.viewport_height_px,
@@ -112,7 +123,7 @@ impl LayoutEngine {
             pages,
             total_lines,
             layout_elapsed_us: started.elapsed().as_micros() as u64,
-        }
+        })
     }
 }
 

@@ -424,11 +424,15 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
         });
         assert!(
             app.cover
-                .thumbnail(&app.books[0].book, waker.clone())
+                .thumbnail(&app.books[0].book, &app.scheduler, waker.clone())
                 .is_none()
         );
         wakes.recv_timeout(TIMEOUT).unwrap();
-        assert!(app.cover.thumbnail(&app.books[0].book, waker).is_none());
+        assert!(
+            app.cover
+                .thumbnail(&app.books[0].book, &app.scheduler, waker)
+                .is_none()
+        );
 
         // Flip forward across the end of chapter 1 into chapter 2 page 0.
         let ch1_pages = app.session.page_count;
@@ -584,14 +588,14 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     ctx.frame(&mut target, &mut app);
     assert!(
         app.cover
-            .thumbnail(&app.books[0].book, Waker::new(|| {}))
+            .thumbnail(&app.books[0].book, &app.scheduler, Waker::new(|| {}))
             .is_some()
     );
 
     app.open_epub_file(&samples.join("mixed.epub"));
     assert!(
         app.cover
-            .thumbnail(&app.books[0].book, Waker::new(|| {}))
+            .thumbnail(&app.books[0].book, &app.scheduler, Waker::new(|| {}))
             .is_none()
     );
     app.navigate_toc_row(2);
@@ -803,4 +807,72 @@ fn mode_controls_and_wheel_are_scoped_to_the_reader() {
     ctx.input.keys.push(Key::Up);
     ctx.frame(&mut target, &mut app);
     assert!(app.session.scroll.unwrap().offset < 80);
+}
+
+#[test]
+#[ignore = "requires cargo xtask samples"]
+fn thousand_chapters_calibrate_only_after_the_first_page_is_presented() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/samples/spine-1000.epub");
+    let book = Arc::new(EpubBook::open(path).unwrap());
+    let opened = book.total_decompressed_bytes();
+    assert_eq!(book.spine().len(), 1000);
+    let entry = BookEntry::from_source(BookId(1), "千章", None, book.clone());
+    let estimated = entry.progress(500, 0.0);
+    assert!(estimated > 60.);
+    let mut app = SepiaApp::from_samples(vec![entry], None);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(960., 740., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(book.total_decompressed_bytes(), opened);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    assert!(app.page_bitmap.is_some());
+    assert_eq!(
+        book.total_decompressed_bytes(),
+        opened + book.spine()[0].uncompressed_bytes
+    );
+    assert_eq!(app.active_entry().accuracy, Accuracy::Estimated);
+    let anchor = app.session.current_anchor.clone();
+    let request = app
+        .session
+        .latest_request
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let (wake, wakes) = unbounded();
+    ctx.set_waker(Waker::new(move || {
+        let _ = wake.send(());
+    }));
+    let first_frame = ctx.frame(&mut target, &mut app);
+    assert!(first_frame.drawn);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    assert!(app.after_paint.is_some());
+    assert_eq!(
+        book.total_decompressed_bytes(),
+        opened + book.spine()[0].uncompressed_bytes
+    );
+    // Offscreen frames do not invoke the native event loop's App::update.
+    app.start_after_paint();
+    wakes.recv_timeout(Duration::from_secs(15)).unwrap();
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.active_entry().accuracy, Accuracy::Calculated);
+    assert_eq!(app.active_entry().progress(500, 0.), 50.);
+    assert_eq!(app.session.current_anchor, anchor);
+    assert_eq!(
+        app.session
+            .latest_request
+            .load(std::sync::atomic::Ordering::Relaxed),
+        request
+    );
+    assert_eq!(
+        book.total_decompressed_bytes(),
+        opened
+            + book
+                .spine()
+                .iter()
+                .map(|s| s.uncompressed_bytes)
+                .sum::<u64>()
+    );
+    eprintln!(
+        "first chapter {} bytes, midpoint {estimated:.2}% -> 50.00%",
+        book.spine()[0].uncompressed_bytes
+    );
 }

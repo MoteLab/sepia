@@ -36,7 +36,8 @@ impl LayoutEngine {
         params: &LayoutParams,
         image_sizer: &mut F,
         cached: &mut [crate::reflow::Slot],
-    ) -> Vec<FlowItem>
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<FlowItem>>
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
@@ -69,6 +70,9 @@ impl LayoutEngine {
         };
 
         for (local, i) in block_range.enumerate() {
+            if cancelled() {
+                return None;
+            }
             let block = &doc.blocks[i];
             match &block.kind {
                 BlockKind::ThematicBreak => {
@@ -87,7 +91,7 @@ impl LayoutEngine {
                 _ => shaper.shape_text(doc, i, image_sizer, cached.get_mut(local)),
             }
         }
-        shaper.items
+        Some(shaper.items)
     }
 }
 

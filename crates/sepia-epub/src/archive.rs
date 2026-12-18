@@ -148,18 +148,36 @@ impl EpubArchive {
     }
 
     pub fn read_xhtml(&self, path: &str) -> Result<Vec<u8>, BookError> {
+        self.read_xhtml_with_budget(path, self.limits.max_total_decompressed_bytes)
+    }
+
+    pub(crate) fn read_xhtml_with_budget(
+        &self,
+        path: &str,
+        max_total: u64,
+    ) -> Result<Vec<u8>, BookError> {
         self.read_entry_bounded(
             path,
             self.limits.max_xhtml_bytes,
             ResourceLimitKind::XhtmlBytes,
+            max_total,
         )
     }
 
     pub fn read_resource(&self, path: &str) -> Result<Vec<u8>, BookError> {
+        self.read_resource_with_budget(path, self.limits.max_total_decompressed_bytes)
+    }
+
+    pub(crate) fn read_resource_with_budget(
+        &self,
+        path: &str,
+        max_total: u64,
+    ) -> Result<Vec<u8>, BookError> {
         self.read_entry_bounded(
             path,
             self.limits.max_resource_bytes,
             ResourceLimitKind::ResourceBytes,
+            max_total,
         )
     }
 
@@ -168,6 +186,7 @@ impl EpubArchive {
         raw_path: &str,
         single_limit: u64,
         kind: ResourceLimitKind,
+        max_total: u64,
     ) -> Result<Vec<u8>, BookError> {
         let normalized = normalize_archive_root_path(raw_path)?;
         let meta = self
@@ -178,6 +197,20 @@ impl EpubArchive {
             .archive
             .lock()
             .map_err(|_| BookError::InvalidArchive("archive lock poisoned".into()))?;
+        // Check under the archive lock, including linked stylesheets. A
+        // speculative read that won't fit must not charge even one buffer.
+        let max_total = max_total.min(self.limits.max_total_decompressed_bytes);
+        let projected = self
+            .total_decompressed_bytes()
+            .saturating_add(meta.uncompressed_size);
+        if max_total < self.limits.max_total_decompressed_bytes && projected > max_total {
+            return Err(BookError::ResourceLimitExceeded {
+                kind: ResourceLimitKind::TotalDecompressedBytes,
+                limit: max_total,
+                actual: Some(projected),
+                context: normalized,
+            });
+        }
         let file = guard
             .by_index(meta.zip_index)
             .map_err(|e| BookError::InvalidArchive(format!("cannot read {normalized}: {e}")))?;
@@ -187,7 +220,7 @@ impl EpubArchive {
             single_limit,
             kind,
             &self.total_decompressed,
-            self.limits.max_total_decompressed_bytes,
+            max_total,
             &normalized,
         )
     }

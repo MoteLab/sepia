@@ -29,6 +29,23 @@ impl ReflowCache {
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
+        self.try_layout_chunk(engine, doc, chunk, params, image_sizer, &|| false)
+            .expect("unconditional layout")
+    }
+
+    /// A superseding navigation can stop work between source blocks.
+    pub fn try_layout_chunk<F>(
+        &mut self,
+        engine: &mut LayoutEngine,
+        doc: &Arc<ChapterDoc>,
+        chunk: usize,
+        params: &LayoutParams,
+        image_sizer: &mut F,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<ChapterLayout>
+    where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
         let range = chunk_range(doc, chunk);
         let identity = Arc::downgrade(doc);
         if !self.doc.ptr_eq(&identity)
@@ -45,7 +62,14 @@ impl ReflowCache {
             // A chunk can contain thousands of one-character paragraphs.
             self.blocks.resize_with(range.len().min(1024), || None);
         }
-        engine.layout_block_range_with_images(doc, range, params, image_sizer, &mut self.blocks)
+        engine.layout_block_range_with_images(
+            doc,
+            range,
+            params,
+            image_sizer,
+            &mut self.blocks,
+            cancelled,
+        )
     }
 }
 

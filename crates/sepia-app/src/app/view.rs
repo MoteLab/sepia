@@ -1,7 +1,7 @@
 use cpui::{App, Color, FileDialog, Key, Scrollbar, Theme, Ui};
 use sepia_core::{ThemeKind, TypographyConfig};
 
-use super::SepiaApp;
+use super::{Accuracy, SepiaApp};
 use crate::frame_log::Action;
 use crate::presentation::ReadingMode;
 use crate::session::PageTarget;
@@ -118,7 +118,9 @@ impl SepiaApp {
         let entry = &self.books[self.active_book_idx];
         let metadata = entry.book.metadata();
         let author = metadata.authors.join(" / ");
-        let cover = self.cover.thumbnail(&entry.book, ui.waker());
+        let cover = self
+            .cover
+            .thumbnail(&entry.book, &self.scheduler, ui.waker());
         let rows = &entry.flat_toc;
         let chapter_count = entry.book.spine().len();
         let mut clicked_row = None;
@@ -295,6 +297,7 @@ impl SepiaApp {
         if let Some(log) = &mut self.frame_log {
             log.begin(ui);
         }
+        self.poll_calculation();
         fit_initial_window(ui);
 
         if let Some([path]) = ui.file_dialog_result("open-epub") {
@@ -405,7 +408,12 @@ impl SepiaApp {
             (self.session.chunk_index as f64 + page_fraction) / self.session.chunk_count as f64;
         let book_pct = self
             .active_entry()
-            .estimated_progress(self.session.spine_index, chapter_fraction);
+            .progress(self.session.spine_index, chapter_fraction);
+        let estimate = if self.active_entry().accuracy == Accuracy::Estimated {
+            "约 "
+        } else {
+            ""
+        };
 
         ui.with_theme(controls, |ui| {
             let compact = win_w < 740.0 * ui.theme().text_scale;
@@ -500,7 +508,7 @@ impl SepiaApp {
                         }
                         if spine_len > 1 && self.session.page_count > 0 && !self.progress_error() {
                             ui.text(format_args!(
-                                "章节 {}/{} · 约 {:.1}%",
+                                "章节 {}/{} · {estimate}{:.1}%",
                                 self.session.spine_index + 1,
                                 spine_len,
                                 book_pct
@@ -567,6 +575,8 @@ impl SepiaApp {
 
         if self.session.dirty {
             self.dispatch_render();
+        } else if self.presented.is_some() {
+            self.schedule_background(ui.waker());
         }
     }
 }

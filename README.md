@@ -22,6 +22,8 @@ cargo run --locked --release -- example.epub
 
 连续滚动支持鼠标滚轮和触控板。上下键按行移动，空格和 Page Down 向下滚动一屏并保留一行，Page Up 向上滚动。到达当前分片或章节的末尾后，继续滚动会进入下一段内容。Home 和 End 定位到本章开头和末尾。
 
+多章节书籍的进度先按 EPUB 中各章的未压缩大小估算，状态栏用「约」标识。首屏绘制后，阅读器在后台逐章统计正文字符数，完成后去掉「约」。进度可能随之变化，阅读位置保持不变。章节解析失败或后台解压额度不足时保留估算值。
+
 ## 开发检查
 
 `sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。
@@ -38,6 +40,13 @@ cargo test --workspace --locked
 ## 性能基准
 
 `cargo xtask samples` 在 `target/samples` 生成测试书籍。`cargo xtask bench` 会重新生成样本并将 Release 基准结果写入 `target/epub-bench.txt`。
+
+其中 `spine-1000.epub` 包含 1000 个独立章节，前半本有额外的 HTML 注释。以下命令检查首屏是否只解压当前章，以及校准后前 500 章是否占全书的 50%。
+
+```sh
+cargo xtask samples
+cargo test --locked -p sepia-app --bin sepia thousand_chapters -- --ignored --nocapture
+```
 
 单次无窗口测试用 `cargo run --locked --release -- --bench example.epub`，测量空窗启动时改用 `--empty-window`。
 

@@ -744,3 +744,30 @@ fn wrapped_caption_fits_below_figure_on_short_page() {
             <= params.margin_y_px() + params.content_height_px()
     );
 }
+
+#[test]
+fn interrupted_reflow_resumes_without_losing_paragraphs() {
+    let doc = std::sync::Arc::new(ChapterDoc::from_plain_text(
+        "a",
+        "a",
+        "春风\n\n夏雨\n\n秋霜",
+    ));
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let mut cache = crate::ReflowCache::default();
+    let params = LayoutParams {
+        viewport_width_px: 520,
+        viewport_height_px: 640,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let checks = std::cell::Cell::new(0);
+    let interrupted = cache.try_layout_chunk(&mut engine, &doc, 0, &params, &mut |_| None, &|| {
+        checks.set(checks.get() + 1);
+        checks.get() == 2
+    });
+    assert!(interrupted.is_none());
+    assert_eq!(engine.text_passes.shaped, 1);
+    let resumed = cache.layout_chunk(&mut engine, &doc, 0, &params, &mut |_| None);
+    assert_eq!(resumed.total_lines, 3);
+    assert_eq!(engine.text_passes.shaped, 3);
+}
