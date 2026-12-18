@@ -1,0 +1,433 @@
+use super::view::{STATUSBAR_H, initial_client_size};
+use crate::epub;
+use cpui::{Key, Theme};
+use std::time::Duration;
+
+use super::*;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn initial_window_fits_scaled_work_area() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let work_width = 2240.0 / scale;
+        let work_height = 1400.0 / scale - 48.0;
+        let size = initial_client_size(work_width, work_height);
+        assert!(size.0 + 32.0 <= work_width);
+        assert!(size.1 + 64.0 <= work_height);
+        if scale <= 1.5 {
+            assert_eq!(size, DEFAULT_SIZE);
+        }
+    }
+}
+
+#[test]
+fn space_turns_a_page_after_clicking_previous_at_start() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.session.page_count = 3;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(960.0, 740.0, 1.0).unwrap();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((30.0, 740.0 - STATUSBAR_H / 2.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.page_index, 0);
+    ctx.input.keys.push(Key::Space);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.page_index, 1);
+}
+
+#[test]
+fn home_returns_keyboard_focus_to_reader() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(960.0, 740.0, 1.25).unwrap();
+    ctx.frame(&mut target, &mut app);
+    for key in [Key::Tab, Key::Enter, Key::Home, Key::Space] {
+        ctx.input.keys.push(key);
+        ctx.frame(&mut target, &mut app);
+    }
+    // Opening the drawer changes the viewport. Space waits for Home to land.
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    render(&mut app);
+    assert_eq!(app.session.page_index, 1);
+}
+
+pub(crate) fn click_button(ctx: &mut cpui::Context, label: &str) {
+    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+    let tree = ctx.accessibility();
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .unwrap();
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: None,
+    }));
+}
+
+pub(crate) fn attach_worker(app: &mut SepiaApp) -> Receiver<()> {
+    let (wake_tx, wakes) = unbounded();
+    app.start_worker(Waker::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    wakes
+}
+
+fn reader(size: (u32, u32)) -> (SepiaApp, Receiver<()>) {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    let wakes = attach_worker(&mut app);
+    app.switch_sample(3);
+    app.set_viewport(size, 1.0);
+    (app, wakes)
+}
+
+pub(crate) fn request(app: &mut SepiaApp) -> RenderResult {
+    assert!(app.session.dirty);
+    app.dispatch_render();
+    app.worker_rx
+        .as_ref()
+        .unwrap()
+        .recv_timeout(TIMEOUT)
+        .unwrap()
+}
+
+fn render(app: &mut SepiaApp) {
+    let result = request(app);
+    app.apply_result(result);
+    assert_eq!(app.stale_drops, 0);
+}
+
+#[test]
+fn worker_wakes_ui_and_reuses_layout_on_theme_change() {
+    let (mut app, wakes) = reader((900, 660));
+    render(&mut app);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    assert!(app.page_bitmap.is_some());
+    assert!(!app.last_layout_reused);
+    let previous = app.session.gens;
+    app.set_theme(ThemeKind::Night);
+    render(&mut app);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(app.session.gens.layout, previous.layout);
+    assert_eq!(app.session.gens.paint, previous.paint + 1);
+    assert!(app.last_layout_reused);
+    assert_eq!(app.last_layout_us, 0);
+    assert!(!app.last_from_cache);
+}
+
+#[test]
+fn late_results_cannot_undo_rapid_page_turns_or_resize() {
+    let (mut app, _wakes) = reader((520, 346));
+    render(&mut app);
+    assert!(app.session.page_count > 3);
+    app.turn_page(1);
+    let late_page = request(&mut app);
+    app.turn_page(1);
+    let current = request(&mut app);
+    assert_eq!(late_page.layout_generation, current.layout_generation);
+    assert_eq!(late_page.paint_generation, current.paint_generation);
+    app.apply_result(current);
+    let anchor = app.session.current_anchor.clone();
+    app.apply_result(late_page);
+    assert_eq!(app.session.page_index, 2);
+    assert_eq!(app.session.current_anchor, anchor);
+    app.turn_page(1);
+    assert_eq!(app.session.page_index, 3);
+
+    let older = request(&mut app);
+    app.turn_page(-1);
+    let before_resize = request(&mut app);
+    app.turn_page(1);
+    let newer = request(&mut app);
+    app.apply_result(newer);
+    app.apply_result(older);
+    assert_eq!(app.stale_drops, 2);
+
+    let before = app.session.current_anchor.clone();
+    let old_count = app.session.page_count;
+    app.set_viewport((960, 666), 1.0);
+    let resized = request(&mut app);
+    app.apply_result(resized);
+    app.apply_result(before_resize);
+    assert_eq!(app.stale_drops, 3);
+    assert_eq!(app.session.current_anchor, before);
+    assert!(app.session.page_count < old_count);
+}
+
+#[test]
+fn original_anchor_survives_repeated_reflow_and_theme_changes() {
+    let (mut app, _wakes) = reader((960, 666));
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    let anchor = app.session.current_anchor.clone();
+    assert!(anchor.byte_offset > 0);
+    for theme in [ThemeKind::Night, ThemeKind::Day] {
+        app.adjust_font_size(2.0);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        app.adjust_line_height(1.9);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        app.adjust_margin_x(96.0);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        app.adjust_font_size(-2.0);
+        app.adjust_line_height(1.65);
+        app.adjust_margin_x(56.0);
+        render(&mut app);
+        assert_eq!(app.session.page_index, 1);
+        app.set_viewport((520, 346), 1.0);
+        render(&mut app);
+        assert!(app.session.page_index > 1);
+        assert_eq!(app.session.current_anchor, anchor);
+        app.set_theme(theme);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        app.set_viewport((960, 666), 1.0);
+        render(&mut app);
+        assert_eq!(app.session.page_index, 1);
+        assert_eq!(app.session.current_anchor, anchor);
+    }
+    app.turn_page(-1);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor.byte_offset, 0);
+}
+
+#[test]
+fn unreadable_progress_warns_without_interrupting_reading_or_overwriting_on_drop() {
+    let path = std::env::temp_dir().join(format!("sepia_store_error_{}.json", std::process::id()));
+    let damaged = r#"{"schema_version":1,"books":{"other":"#;
+    std::fs::write(&path, damaged).unwrap();
+    let mut samples = load_samples();
+    samples[0].book_key = Some("first".into());
+    let mut app = SepiaApp::from_samples(samples, Some(JsonProgressStore::new(&path)));
+    app.restore_saved_progress_for_active();
+    assert!(app.progress_error);
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((620, 560), 1.0);
+    render(&mut app);
+    assert!(app.page_bitmap.is_some());
+    assert!(app.progress_error);
+    drop(app);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn worker_paginates_only_requested_chunk_and_crosses_both_edges() {
+    // One semantic block across 10+ chunks. Block index alone cannot locate a page.
+    let raw = "超长段落没有标点".repeat(90_000);
+    assert!(raw.len() > 2 * 1024 * 1024);
+    let book = Arc::new(PlainTextBook::single_chapter("Huge", "huge", &raw));
+    let doc = book.load_chapter(0).unwrap();
+    let count = doc.virtual_chunks.len();
+    let boundary = |i: usize| doc.blocks[doc.virtual_chunks[i].block_slice.start].base_byte_offset;
+    let entry = BookEntry::from_source(BookId(1), "Huge", None, book);
+    let mut app = SepiaApp::from_samples(vec![entry], None);
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((800, 600), 1.0);
+    render(&mut app);
+    assert_eq!(app.session.chunk_count, count);
+    assert_eq!(app.session.chunk_index, 0);
+    assert!(app.session.page_count > 1);
+
+    app.session.set_page(app.session.page_count - 1, 1);
+    app.schedule(Action::Jump);
+    render(&mut app);
+    let first_chunk_end = app.session.current_anchor.clone();
+    assert!(first_chunk_end.byte_offset < boundary(1));
+    app.turn_page(1);
+    render(&mut app);
+    assert_eq!((app.session.chunk_index, app.session.page_index), (1, 0));
+    assert_eq!(app.session.current_anchor.byte_offset, boundary(1));
+    assert!(!app.last_from_cache);
+    app.turn_page(-1);
+    render(&mut app);
+    assert_eq!(app.session.chunk_index, 0);
+    assert_eq!(app.session.current_anchor, first_chunk_end);
+
+    let anchor = doc.anchor_at(0, boundary(count - 2));
+    app.jump_to_chapter(
+        0,
+        None,
+        PageTarget::Anchor {
+            anchor: anchor.clone(),
+            preserve_exact: false,
+        },
+    );
+    app.set_viewport((620, 560), 1.0);
+    render(&mut app);
+    assert_eq!(app.session.chunk_index, count - 2);
+    assert_eq!(app.session.page_index, 0);
+    assert_eq!(app.session.current_anchor, anchor);
+
+    app.jump_to_chapter(0, None, PageTarget::LastPage);
+    render(&mut app);
+    assert_eq!(app.session.chunk_index, count - 1);
+    assert_eq!(app.session.page_index + 1, app.session.page_count);
+    assert!(app.session.current_anchor.byte_offset >= boundary(count - 1));
+}
+
+#[test]
+fn toc_drawer_and_settings_panel_render_cleanly_in_cpui() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.show_toc = true;
+    app.show_settings = true;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.0).unwrap();
+    ctx.frame(&mut target, &mut app);
+    // Pressing Escape closes both panels cleanly.
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.show_toc);
+    assert!(!app.show_settings);
+}
+
+#[test]
+fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let epub_path = tmp_dir.path().join("story.epub");
+    let progress_path = tmp_dir.path().join("progress.json");
+
+    let opf = r#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>端到端测试书</dc:title></metadata>
+      <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="c2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/>
+        <item id="c3" href="Text/ch3.xhtml" media-type="application/xhtml+xml"/>
+      </manifest>
+      <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine>
+    </package>"#;
+    let nav = r##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <nav epub:type="toc"><ol>
+        <li><span>上篇</span><ol><li><a href="Text/ch1.xhtml">第一章</a></li></ol></li>
+        <li><a href="Text/ch2.xhtml">第二章</a><ol>
+          <li><a href="Text/ch2.xhtml#emoji-sec">组合字符与表情</a></li>
+        </ol></li>
+      </ol></nav>
+    </body></html>"##;
+    let ch1 = format!(
+        "<html><body><h1>第一章</h1><p>{}</p></body></html>",
+        "第一章的测试正文句子。".repeat(35)
+    );
+    // Chapter 2 includes a long paragraph that crosses chunk boundaries plus combining marks & Emoji.
+    let long_tail = "长段落跨分片测试文本，包含 café\u{0301} 与 👨‍👩‍👧‍👦 家庭表情。".repeat(120);
+    let ch2 = format!(
+        "<html><body><h1>第二章</h1><p>{}</p><p id=\"emoji-sec\">锚点段落 café\u{0301} 👨‍👩‍👧‍👦：{long_tail}</p></body></html>",
+        "前导段落。".repeat(40)
+    );
+
+    epub::write_archive(
+        std::fs::File::create(&epub_path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/nav.xhtml", nav.as_bytes()),
+            ("OEBPS/Text/ch1.xhtml", ch1.as_bytes()),
+            ("OEBPS/Text/ch2.xhtml", ch2.as_bytes()),
+            ("OEBPS/Text/ch3.xhtml", b"<p>Third chapter</p>"),
+        ],
+    )
+    .unwrap();
+
+    // Session 1: open, flip across chapter boundary, jump via TOC fragment, flip into chunked paragraph, exit.
+    let saved_anchor = {
+        let store = JsonProgressStore::new(&progress_path);
+        let mut app = SepiaApp::from_epub_path(&epub_path, Some(store)).unwrap();
+        let _wakes = attach_worker(&mut app);
+        app.set_viewport((760, 560), 1.0);
+        render(&mut app);
+        assert_eq!(app.session.spine_index, 0);
+        assert!(app.page_bitmap.is_some());
+
+        // Flip forward across the end of chapter 1 into chapter 2 page 0.
+        let ch1_pages = app.session.page_count;
+        for _ in 1..ch1_pages {
+            app.turn_page(1);
+            render(&mut app);
+        }
+        // Second key arrives while the worker is still loading the next chapter.
+        app.turn_page(1);
+        let landing = request(&mut app);
+        app.turn_page(1);
+        assert_eq!(app.session.spine_index, 1);
+        app.apply_result(landing);
+        render(&mut app);
+        assert_eq!((app.session.spine_index, app.session.page_index), (1, 1));
+        let group = app.active_entry().flat_toc[0].clone();
+        assert!(group.is_group());
+        app.navigate_toc_row(&group);
+        assert!(!app.session.dirty);
+        assert_eq!(app.session.page_index, 1);
+
+        // A resize before the previous chapter arrives must preserve LastPage.
+        app.turn_page(-1);
+        app.turn_page(-1);
+        app.set_viewport((580, 480), 1.0);
+        render(&mut app);
+        assert_eq!(app.session.spine_index, 0);
+        assert!(app.session.page_count > 1);
+        assert_eq!(app.session.page_index, app.session.page_count - 1);
+
+        // Jump via TOC `#emoji-sec` fragment in chapter 2!
+        let frag_row = app
+            .active_entry()
+            .flat_toc
+            .iter()
+            .find(|r| r.fragment.as_deref() == Some("emoji-sec"))
+            .cloned()
+            .expect("toc fragment entry");
+        app.navigate_toc_row(&frag_row);
+        app.set_viewport((760, 560), 1.0);
+        render(&mut app);
+        assert_eq!(app.session.spine_index, 1);
+        assert_eq!(
+            app.session.current_anchor.element_id.as_deref(),
+            Some("emoji-sec")
+        );
+
+        // Turn forward two pages deep into the split paragraph (crossing chunk boundaries).
+        app.turn_page(1);
+        render(&mut app);
+        app.turn_page(1);
+        render(&mut app);
+        assert!(app.session.current_anchor.byte_offset > 0);
+        assert!(app.session.current_anchor.context.is_some());
+        app.session.current_anchor.clone()
+    }; // Drop flushes JSON progress.
+
+    // Session 2: reopen with a DIFFERENT window width -> must land on chapter 2 & exact anchor!
+    let store2 = JsonProgressStore::new(&progress_path);
+    let mut app2 = SepiaApp::from_epub_path(&epub_path, Some(store2)).unwrap();
+    let _wakes2 = attach_worker(&mut app2);
+    app2.set_viewport((540, 480), 1.25);
+    render(&mut app2);
+
+    assert_eq!(app2.session.spine_index, 1);
+    assert_eq!(
+        app2.session.current_anchor.spine_href,
+        saved_anchor.spine_href
+    );
+    assert_eq!(
+        app2.session.current_anchor.block_index,
+        saved_anchor.block_index
+    );
+    assert_eq!(
+        app2.session.current_anchor.byte_offset,
+        saved_anchor.byte_offset
+    );
+    assert_eq!(app2.session.current_anchor.context, saved_anchor.context);
+    assert!(app2.session.page_index > 0);
+}

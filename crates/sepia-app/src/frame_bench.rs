@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use cpui::{Context, Key, Offscreen, Theme};
 
-use super::{
-    JsonProgressStore, SepiaApp,
+use crate::app::{
+    SepiaApp,
     tests::{attach_worker, click_button},
 };
+use sepia_core::JsonProgressStore;
 
 #[test]
 #[ignore = "requires cargo xtask samples and SEPIA_FRAME_LOG=1"]
@@ -51,21 +52,21 @@ fn input_to_paint() {
 
     let mut turns = Vec::new();
     for _ in 0..64 {
-        let previous = app.current_anchor.clone();
+        let previous = app.session.current_anchor.clone();
         ctx.input.keys.push(Key::PageDown);
         turns.push(frame(&mut app, &mut ctx));
-        assert_ne!(app.current_anchor, previous);
+        assert_ne!(app.session.current_anchor, previous);
     }
-    assert!(app.spine_index > 0);
+    assert!(app.session.spine_index > 0);
 
-    let anchor = app.current_anchor.clone();
+    let anchor = app.session.current_anchor.clone();
     let mut font_sizes = Vec::new();
     for label in ["A+", "A-"].into_iter().cycle().take(34) {
         click_button(&mut ctx, label);
         let old_size = app.typography.font_size;
         font_sizes.push(frame(&mut app, &mut ctx));
         assert_ne!(app.typography.font_size, old_size);
-        assert_eq!(app.current_anchor, anchor);
+        assert_eq!(app.session.current_anchor, anchor);
     }
 
     for (action, samples) in [("Turn", turns), ("FontSize", font_sizes)] {

@@ -1,6 +1,7 @@
 use super::*;
-use crate::tests::{attach_worker, click_button, request};
-use crate::{PageTarget, SepiaApp, load_samples};
+use crate::app::tests::{attach_worker, click_button, request};
+use crate::app::{SepiaApp, load_samples};
+use crate::session::PageTarget;
 use cpui::{Context, Offscreen, Theme};
 
 pub(super) type Capture = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
@@ -62,21 +63,21 @@ fn frozen_clock_settles_once_even_with_full_cpui_history() {
 fn ignored_turns_do_not_allocate_inputs_and_queued_turns_keep_their_start() {
     let (mut app, _) = reader();
     app.turn_page(0);
-    app.page_count = 1;
+    app.session.page_count = 1;
     for delta in [-1, 0, 1] {
         app.turn_page(delta);
     }
-    assert!(!app.dirty);
+    assert!(!app.session.dirty);
     let log = app.frame_log.as_mut().unwrap();
     assert_eq!(log.inputs, 0);
     assert!(log.dispatch(1).is_none());
 
-    app.page_count = 0;
+    app.session.page_count = 0;
     app.frame_log.as_mut().unwrap().frame = Duration::from_millis(12);
     app.turn_page(1);
     app.frame_log.as_mut().unwrap().frame = Duration::from_millis(200);
-    app.page_count = 2;
-    let (delta, trace) = app.queued_turns.pop_front().unwrap();
+    app.session.page_count = 2;
+    let (delta, trace) = app.session.next_queued_turn().unwrap();
     app.apply_turn(delta, trace);
     let log = app.frame_log.as_ref().unwrap();
     assert_eq!(log.inputs, 1);
@@ -140,7 +141,7 @@ fn switching_books_in_a_later_layout_pass_does_not_report_a_paint() {
 fn stale_worker_errors_are_cancelled_at_the_result_stage() {
     let (mut app, capture) = reader();
     let _wakes = attach_worker(&mut app);
-    app.set_destination(42, PageTarget::START);
+    app.session.set_destination(42, PageTarget::START);
     app.schedule(Action::Jump);
     app.set_viewport((720, 486), 1.0);
     let failed = request(&mut app);
@@ -173,7 +174,7 @@ fn completed_logs_classify_navigation_without_exposing_book_data() {
     let mut ctx = Context::new(Theme::light());
     let mut surface = Offscreen::new(720.0, 560.0, 1.0).unwrap();
     ctx.profile_frames(true);
-    ctx.frame(&mut surface, &mut crate::EmptyWindow);
+    ctx.frame(&mut surface, &mut crate::app::view::EmptyWindow);
     let timing = ctx.frame_times().last().unwrap();
     let log = app.frame_log.as_mut().unwrap();
     for (id, book, spine, chunk, boundary, hit) in [
