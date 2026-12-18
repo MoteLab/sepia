@@ -1,0 +1,181 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+
+use sepia_core::{
+    BlockKind, BlockStyle, ChapterDoc, ImageBlockData, InlineSpan, TextBlock,
+    snap_to_grapheme_boundary,
+};
+use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams};
+
+fn engine() -> LayoutEngine {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let mut engine = LayoutEngine::new(Some(&dir));
+    for name in ["LXGW WenKai GB Screen", "Literata", "JetBrains Mono"] {
+        assert!(engine.has_family(name), "missing {name}");
+    }
+    engine
+}
+
+fn params() -> LayoutParams {
+    LayoutParams {
+        viewport_width_px: 1200,
+        viewport_height_px: 900,
+        scale_factor: 1.5,
+        typography: Default::default(),
+    }
+}
+
+const PHRASE: &str = "中英混排 Cafe\u{301} 👩‍💻 末尾。";
+
+fn illustrated_paragraph() -> ChapterDoc {
+    let mut paragraph = TextBlock::plain(
+        0,
+        BlockKind::Paragraph,
+        PHRASE.repeat(6400),
+        BlockStyle::default(),
+    );
+    for index in [1, 6300] {
+        paragraph.spans.push(InlineSpan::InlineImage {
+            resource_key: "icon.png".into(),
+            alt: "图标".into(),
+            byte_offset: (index * PHRASE.len()) as u32,
+        });
+    }
+    let figure = TextBlock::plain(
+        1,
+        BlockKind::Image(ImageBlockData {
+            resource_key: "figure.png".into(),
+            alt: "illustration".into(),
+            caption: Some("图一".into()),
+            is_svg: false,
+            inline_svg: None,
+        }),
+        "图一".into(),
+        BlockStyle::default(),
+    );
+    ChapterDoc::new("illustrated", "illustrated", vec![paragraph, figure])
+}
+
+fn layout(engine: &mut LayoutEngine, doc: &ChapterDoc) -> Vec<ChapterLayout> {
+    let mut size = |image: &ImageBlockData| match image.resource_key.as_str() {
+        "icon.png" => Some((24, 24)),
+        _ => Some((800, 400)),
+    };
+    (0..doc.virtual_chunks.len())
+        .map(|chunk| engine.layout_chunk_with_images(doc, chunk, &params(), &mut size))
+        .collect()
+}
+
+#[test]
+fn inline_images_preserve_graphemes_and_anchors_across_chunks() {
+    let doc = illustrated_paragraph();
+    let chunks = layout(&mut engine(), &doc);
+    assert!(chunks.len() > 1);
+    let mut offset = 0;
+    let mut images = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        for page in &chunk.pages {
+            let anchor = page.first_anchor_in_doc(&doc);
+            assert_eq!(
+                doc.chunk_for_position(anchor.block_index, anchor.byte_offset),
+                index
+            );
+            assert_eq!(chunk.page_for_anchor(&anchor), page.page_index);
+            for line in page.lines.iter().filter(|line| line.block_index == 0) {
+                assert_eq!(line.byte_start, offset);
+                assert!(line.byte_end > offset);
+                offset = line.byte_end;
+                let boundary = offset as usize % PHRASE.len();
+                assert_eq!(snap_to_grapheme_boundary(PHRASE, boundary), boundary);
+            }
+            images.extend(
+                page.images
+                    .iter()
+                    .map(|img| (img.block_index, img.byte_offset)),
+            );
+        }
+    }
+    let phrase_len = PHRASE.len() as u32;
+    assert_eq!(offset, phrase_len * 6400);
+    assert_eq!(images, [(0, phrase_len), (0, phrase_len * 6300), (1, 0)]);
+}
+
+// The hash excludes timing, font allocation IDs and other process-specific state.
+fn snapshot(doc: &ChapterDoc, chunks: &[ChapterLayout]) -> u64 {
+    let mut state = DefaultHasher::new();
+    for chunk in chunks {
+        chunk.page_count().hash(&mut state);
+        for page in &chunk.pages {
+            let anchor = page.first_anchor_in_doc(doc);
+            (anchor.block_index, anchor.byte_offset, anchor.context).hash(&mut state);
+            for line in &page.lines {
+                (line.block_index, line.byte_start, line.byte_end).hash(&mut state);
+                [
+                    line.top_px,
+                    line.baseline_px,
+                    line.line_height_px,
+                    line.x_offset_px,
+                ]
+                .map(f32::to_bits)
+                .hash(&mut state);
+                for run in &line.runs {
+                    for glyph in &run.glyphs {
+                        (glyph.id, glyph.x.to_bits(), glyph.y_offset.to_bits()).hash(&mut state);
+                    }
+                }
+            }
+            for image in &page.images {
+                (image.block_index, image.byte_offset, &image.resource_key).hash(&mut state);
+                [image.x, image.y, image.width, image.height]
+                    .map(f32::to_bits)
+                    .hash(&mut state);
+            }
+        }
+    }
+    state.finish()
+}
+
+#[test]
+#[ignore = "manual release comparison on the same host and toolchain"]
+fn layout_snapshot() {
+    let mut engine = engine();
+    for name in [
+        "chinese.txt",
+        "english.txt",
+        "mixed.txt",
+        "long-paragraph.txt",
+        "illustrated",
+    ] {
+        let doc = if name == "illustrated" {
+            illustrated_paragraph()
+        } else {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures")
+                .join(name);
+            ChapterDoc::from_plain_text(name, name, &std::fs::read_to_string(path).unwrap())
+        };
+        for _ in 0..3 {
+            layout(&mut engine, &doc);
+        }
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let chunks = layout(&mut engine, &doc);
+            times.push(
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.layout_elapsed_us)
+                    .sum::<u64>(),
+            );
+        }
+        times.sort_unstable();
+        let chunks = layout(&mut engine, &doc);
+        let lines: usize = chunks.iter().map(|chunk| chunk.total_lines).sum();
+        let pages: usize = chunks.iter().map(ChapterLayout::page_count).sum();
+        eprintln!(
+            "{name}: {pages} pages, {lines} lines, {:016x}, P50/P95 {}/{} us",
+            snapshot(&doc, &chunks),
+            times[14],
+            times[28]
+        );
+    }
+}
