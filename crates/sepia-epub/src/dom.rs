@@ -133,7 +133,10 @@ impl DomTree {
                 NodeData::Text(s) => out.push_str(s),
                 NodeData::Element { name, .. } => {
                     let tag = name.local.as_ref();
-                    if matches!(tag, "script" | "style" | "noscript" | "iframe" | "object" | "embed") {
+                    if matches!(
+                        tag,
+                        "script" | "style" | "noscript" | "iframe" | "object" | "embed"
+                    ) {
                         continue;
                     }
                     for &child in node.children.iter().rev() {
@@ -167,7 +170,10 @@ impl DomTree {
             NodeData::Text(t) => push_xml_escaped(out, t),
             NodeData::Element { name, attrs, .. } => {
                 let tag = name.local.as_ref();
-                if matches!(tag, "script" | "foreignobject" | "iframe" | "object" | "embed") {
+                if matches!(
+                    tag,
+                    "script" | "foreignobject" | "iframe" | "object" | "embed"
+                ) {
                     return;
                 }
                 out.push('<');
@@ -181,7 +187,9 @@ impl DomTree {
                     if (kl == "href" || kl.ends_with(":href"))
                         && (v.contains("://")
                             || v.trim_start().to_ascii_lowercase().starts_with("file:")
-                            || v.trim_start().to_ascii_lowercase().starts_with("javascript:"))
+                            || v.trim_start()
+                                .to_ascii_lowercase()
+                                .starts_with("javascript:"))
                     {
                         continue;
                     }
@@ -339,7 +347,11 @@ impl TreeSink for ArenaSink {
         let nodes = self.nodes.borrow();
         match &nodes[*target].data {
             NodeData::Element { name, .. } => ArenaElemName(name.clone()),
-            _ => ArenaElemName(QualName::new(None, Namespace::from(""), LocalName::from(""))),
+            _ => ArenaElemName(QualName::new(
+                None,
+                Namespace::from(""),
+                LocalName::from(""),
+            )),
         }
     }
 
@@ -564,7 +576,11 @@ impl TreeSink for ArenaSink {
 }
 
 /// Fault-tolerant HTML5 parsing into a flat arena DOM with node-count & text-size guards.
-pub fn parse_html(input: &str, limits: ResourceLimits, context: &str) -> Result<DomTree, BookError> {
+pub fn parse_html(
+    input: &str,
+    limits: ResourceLimits,
+    context: &str,
+) -> Result<DomTree, BookError> {
     let sink = ArenaSink::new(limits);
     let tree = parse_document(sink, ParseOpts::default()).one(input);
     if let Some((kind, limit, actual)) = tree.limit_exceeded {

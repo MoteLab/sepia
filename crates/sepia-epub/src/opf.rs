@@ -45,16 +45,11 @@ pub fn parse_container_xml(xml: &str) -> Result<String, BookError> {
 }
 
 /// Parses the OPF package document for both EPUB 2 and EPUB 3.
-pub fn parse_opf(
-    opf_path: &str,
-    xml: &str,
-    archive: &EpubArchive,
-) -> Result<ParsedOpf, BookError> {
+pub fn parse_opf(opf_path: &str, xml: &str, archive: &EpubArchive) -> Result<ParsedOpf, BookError> {
     let doc = Document::parse(xml)
         .map_err(|e| BookError::ParseError(format!("invalid OPF ({opf_path}): {e}")))?;
 
-    let package = doc
-        .root_element();
+    let package = doc.root_element();
     let epub_version = package.attribute("version").map(str::to_string);
 
     let mut title = String::new();

@@ -1,3 +1,10 @@
+#[cfg(test)]
+#[path = "../../../fixtures/epub.rs"]
+mod epub;
+mod epub_bench;
+#[cfg(test)]
+mod frame_bench;
+mod frame_log;
 mod worker;
 
 use std::collections::VecDeque;
@@ -19,6 +26,7 @@ use sepia_epub::EpubBook;
 use sepia_layout::{LayoutEngine, LayoutParams, discover_font_dir};
 use sepia_render::{PageRenderer, RenderCacheStats};
 
+use frame_log::{Action, FrameLog, Trace};
 use worker::{
     PageTarget, RenderRequest, RenderResult, decode_cover_thumbnail, spawn_render_worker,
 };
@@ -151,7 +159,8 @@ struct SepiaApp {
     page_index: usize,
     /// Zero until the target chunk has been paginated. Even an empty chunk has one page.
     page_count: usize,
-    queued_turns: VecDeque<isize>,
+    queued_turns: VecDeque<(isize, Trace)>,
+    frame_log: Option<FrameLog>,
     current_anchor: ReadingAnchor,
     pending_target: PageTarget,
     viewport_phys: (u32, u32),
@@ -209,6 +218,7 @@ impl SepiaApp {
             page_index: 0,
             page_count: 0,
             queued_turns: VecDeque::new(),
+            frame_log: FrameLog::from_env(),
             current_anchor: ReadingAnchor::start_of(initial_href),
             pending_target: PageTarget::START,
             viewport_phys: (0, 0),
@@ -230,7 +240,7 @@ impl SepiaApp {
             worker_rx: None,
             latest_request: Arc::new(AtomicU64::new(0)),
             pending_prefetch_dir: 1,
-            dirty: true,
+            dirty: false,
         }
     }
 
@@ -311,6 +321,14 @@ impl SepiaApp {
         }
     }
 
+    fn clear_page(&mut self, error: Option<String>) {
+        self.page_bitmap = None;
+        self.status_error = error;
+        if let Some(log) = &mut self.frame_log {
+            log.clear_accepted();
+        }
+    }
+
     fn open_epub_file(&mut self, path: &Path) {
         self.persist_progress();
         match EpubBook::open(path) {
@@ -332,17 +350,16 @@ impl SepiaApp {
                 self.spine_index = 0;
                 self.chapter_title = title;
                 self.reset_pagination();
-                self.page_bitmap = None;
-                self.status_error = None;
+                self.clear_page(None);
                 self.current_anchor = ReadingAnchor::start_of(initial_href);
                 self.pending_target = PageTarget::START;
                 self.restore_saved_progress_for_active();
                 self.gens.bump_layout();
                 self.pending_prefetch_dir = 1;
-                self.dirty = true;
+                self.schedule(Action::Open);
             }
             Err(e) => {
-                self.status_error = Some(format!("打开 EPUB 失败：{e}"));
+                self.clear_page(Some(format!("打开 EPUB 失败：{e}")));
             }
         }
     }
@@ -355,6 +372,17 @@ impl SepiaApp {
         self.worker_rx = Some(res_rx);
     }
 
+    fn schedule(&mut self, action: Action) {
+        self.schedule_input(action, None);
+    }
+
+    fn schedule_input(&mut self, action: Action, queued: Trace) {
+        if let Some(log) = &mut self.frame_log {
+            log.schedule(action, queued);
+        }
+        self.dirty = true;
+    }
+
     fn dispatch_render(&mut self) {
         let Some(tx) = &self.worker_tx else {
             return;
@@ -364,8 +392,13 @@ impl SepiaApp {
             return;
         }
         let entry = &self.books[self.active_book_idx];
+        let request_id = self.latest_request.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = tx.send(RenderRequest {
-            request_id: self.latest_request.fetch_add(1, Ordering::Relaxed) + 1,
+            request_id,
+            trace: self
+                .frame_log
+                .as_mut()
+                .and_then(|log| log.dispatch(request_id)),
             book_id: entry.id,
             book: Arc::clone(&entry.book),
             spine_index: self.spine_index,
@@ -384,7 +417,7 @@ impl SepiaApp {
         self.dirty = false;
     }
 
-    fn apply_result(&mut self, res: RenderResult) {
+    fn apply_result(&mut self, mut res: RenderResult) {
         let expected_href = self
             .active_entry()
             .book
@@ -422,13 +455,19 @@ impl SepiaApp {
         }
 
         if let Some(err) = res.error {
+            if let Some(trace) = &mut res.trace {
+                trace.failed();
+            }
             // Treat the error screen as a single page so the user can leave the chapter.
             self.reset_pagination();
             self.page_count = 1;
-            self.status_error = Some(format!("章节加载失败：{err}"));
+            self.clear_page(Some(format!("章节加载失败：{err}")));
             return;
         }
 
+        if let Some(log) = &mut self.frame_log {
+            log.accept(&mut res);
+        }
         self.status_error = None;
         self.chunk_index = res.chunk_index;
         self.chunk_count = res.chunk_count;
@@ -449,13 +488,17 @@ impl SepiaApp {
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
+        let persist_start = self.frame_log.as_ref().map(|_| Instant::now());
         self.persist_progress();
+        if let (Some(log), Some(start)) = (&mut self.frame_log, persist_start) {
+            log.record_persist(start.elapsed());
+        }
 
         // Stop replay at the next unknown boundary and resume when its layout arrives.
         while self.page_count > 0
-            && let Some(delta) = self.queued_turns.pop_front()
+            && let Some((delta, trace)) = self.queued_turns.pop_front()
         {
-            self.turn_page(delta);
+            self.apply_turn(delta, trace);
         }
     }
 
@@ -467,7 +510,7 @@ impl SepiaApp {
         self.active_book_idx = index;
         self.spine_index = 0;
         self.reset_pagination();
-        self.page_bitmap = None;
+        self.clear_page(None);
         let href = self
             .active_entry()
             .book
@@ -480,7 +523,7 @@ impl SepiaApp {
         self.pending_target = PageTarget::START;
         self.gens.bump_layout();
         self.pending_prefetch_dir = 1;
-        self.dirty = true;
+        self.schedule(Action::Open);
     }
 
     fn set_theme(&mut self, theme: ThemeKind) {
@@ -491,15 +534,15 @@ impl SepiaApp {
         // Theme change ONLY bumps paint_generation — layout is reused verbatim.
         self.gens.bump_paint();
         self.pending_prefetch_dir = 0;
-        self.dirty = true;
+        self.schedule(Action::Theme);
     }
 
-    fn request_reflow(&mut self) {
+    fn request_reflow(&mut self, action: Action) {
         self.gens.bump_layout();
         // apply_result already set an exact anchor for a settled page. Until then
         // keep the original destination, including fragment and last-page jumps.
         self.page_count = 0;
-        self.dirty = true;
+        self.schedule(action);
     }
 
     fn adjust_font_size(&mut self, delta: f32) {
@@ -508,7 +551,7 @@ impl SepiaApp {
             return;
         }
         self.typography.font_size = next;
-        self.request_reflow();
+        self.request_reflow(Action::FontSize);
     }
 
     fn adjust_line_height(&mut self, next: f32) {
@@ -518,7 +561,7 @@ impl SepiaApp {
             return;
         }
         self.typography.line_height_ratio = clamped;
-        self.request_reflow();
+        self.request_reflow(Action::Reflow);
     }
 
     fn adjust_margin_x(&mut self, next: f32) {
@@ -527,7 +570,7 @@ impl SepiaApp {
             return;
         }
         self.typography.margin_x = clamped;
-        self.request_reflow();
+        self.request_reflow(Action::Reflow);
     }
 
     fn adjust_margin_y(&mut self, next: f32) {
@@ -536,7 +579,7 @@ impl SepiaApp {
             return;
         }
         self.typography.margin_y = clamped;
-        self.request_reflow();
+        self.request_reflow(Action::Reflow);
     }
 
     fn jump_to_chapter(
@@ -560,10 +603,11 @@ impl SepiaApp {
             },
             None => target,
         };
-        self.request_destination(spine_index, target);
+        self.set_destination(spine_index, target);
+        self.schedule(Action::Jump);
     }
 
-    fn request_destination(&mut self, spine_index: usize, target: PageTarget) {
+    fn set_destination(&mut self, spine_index: usize, target: PageTarget) {
         if self.spine_index != spine_index {
             self.spine_index = spine_index;
             self.gens.bump_layout();
@@ -575,7 +619,6 @@ impl SepiaApp {
             _ => 1,
         };
         self.pending_target = target;
-        self.dirty = true;
     }
 
     fn navigate_toc_row(&mut self, row: &FlatTocRow) {
@@ -595,15 +638,24 @@ impl SepiaApp {
     }
 
     fn turn_page(&mut self, delta: isize) {
-        if self.page_count == 0 {
-            self.queued_turns.push_back(delta);
+        if delta == 0 {
             return;
         }
+        if self.page_count == 0 {
+            // Preserve the input time while waiting for the next page boundary.
+            let trace = self.frame_log.as_mut().map(|log| log.input(Action::Turn));
+            self.queued_turns.push_back((delta, trace));
+            return;
+        }
+        self.apply_turn(delta, None);
+    }
+
+    fn apply_turn(&mut self, delta: isize, trace: Trace) {
         if delta > 0 {
             if self.page_index + 1 < self.page_count {
-                self.go_to_page(self.page_index + 1, 1);
+                self.set_page(self.page_index + 1, 1);
             } else if self.chunk_index + 1 < self.chunk_count {
-                self.request_destination(
+                self.set_destination(
                     self.spine_index,
                     PageTarget::Index {
                         chunk: self.chunk_index + 1,
@@ -611,30 +663,29 @@ impl SepiaApp {
                     },
                 );
             } else if self.spine_index + 1 < self.active_entry().book.spine().len() {
-                self.request_destination(self.spine_index + 1, PageTarget::START);
+                self.set_destination(self.spine_index + 1, PageTarget::START);
+            } else {
+                return;
             }
-        } else if delta < 0 {
-            if self.page_index > 0 {
-                self.go_to_page(self.page_index - 1, -1);
-            } else if self.chunk_index > 0 {
-                self.request_destination(
-                    self.spine_index,
-                    PageTarget::ChunkEnd(self.chunk_index - 1),
-                );
-            } else if self.spine_index > 0 {
-                self.request_destination(self.spine_index - 1, PageTarget::LastPage);
-            }
+        } else if self.page_index > 0 {
+            self.set_page(self.page_index - 1, -1);
+        } else if self.chunk_index > 0 {
+            self.set_destination(self.spine_index, PageTarget::ChunkEnd(self.chunk_index - 1));
+        } else if self.spine_index > 0 {
+            self.set_destination(self.spine_index - 1, PageTarget::LastPage);
+        } else {
+            return;
         }
+        self.schedule_input(Action::Turn, trace);
     }
 
-    fn go_to_page(&mut self, target: usize, prefetch_dir: i8) {
+    fn set_page(&mut self, target: usize, prefetch_dir: i8) {
         self.page_index = target;
         self.pending_target = PageTarget::Index {
             chunk: self.chunk_index,
             page: target,
         };
         self.pending_prefetch_dir = prefetch_dir;
-        self.dirty = true;
     }
 
     fn set_viewport(&mut self, size: (u32, u32), scale: f32) {
@@ -645,10 +696,12 @@ impl SepiaApp {
         self.viewport_phys = size;
         self.scale_factor = scale;
         if had_viewport {
-            self.request_reflow();
+            self.request_reflow(Action::Reflow);
         } else {
             self.gens.bump_layout();
-            self.dirty = true;
+            if !self.dirty {
+                self.schedule(Action::Open);
+            }
         }
     }
 
@@ -873,11 +926,11 @@ impl SepiaApp {
 
         if reset_clicked {
             self.typography = TypographyConfig::default();
-            self.request_reflow();
+            self.request_reflow(Action::Reflow);
         } else {
             if (font_size - self.typography.font_size).abs() >= 0.5 {
                 self.typography.font_size = font_size.round();
-                self.request_reflow();
+                self.request_reflow(Action::FontSize);
             }
             if (line_height - self.typography.line_height_ratio).abs() >= 0.01 {
                 self.adjust_line_height(line_height);
@@ -923,6 +976,9 @@ impl App for SepiaApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(log) = &mut self.frame_log {
+            log.begin(ui);
+        }
         fit_initial_window(ui);
 
         if let Some([path]) = ui.file_dialog_result("open-epub") {
@@ -953,7 +1009,10 @@ impl App for SepiaApp {
         if let Some(key) = navigation.into_iter().find(|&key| ui.key_pressed(key)) {
             ui.clear_focus();
             match key {
-                Key::Home if self.page_count > 0 && self.chunk_index == 0 => self.go_to_page(0, 1),
+                Key::Home if self.page_count > 0 && self.chunk_index == 0 => {
+                    self.set_page(0, 1);
+                    self.schedule(Action::Jump);
+                }
                 Key::Home => self.jump_to_chapter(self.spine_index, None, PageTarget::START),
                 Key::End => self.jump_to_chapter(self.spine_index, None, PageTarget::LastPage),
                 Key::WordLeft => {
@@ -1055,6 +1114,9 @@ impl App for SepiaApp {
                                         .size(vp_w_logical, vp_h_logical)
                                         .alt("Sepia reading page")
                                         .response();
+                                    if let Some(log) = &mut self.frame_log {
+                                        log.draw_page(ui);
+                                    }
                                     if resp.clicked()
                                         && let Some((px, _)) = ui.pointer()
                                     {
@@ -1252,37 +1314,10 @@ fn run_benchmark(epub_path: Option<&Path>) {
         let t_open = Instant::now();
         let book = EpubBook::open(path).expect("open epub for bench");
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-        let t_ch = Instant::now();
-        let doc = book.load_chapter(0).expect("load chapter 0");
-        let parse_ms = t_ch.elapsed().as_secs_f64() * 1000.0;
-        let params = LayoutParams {
-            viewport_width_px: 1200,
-            viewport_height_px: 900,
-            scale_factor: 1.5,
-            typography: TypographyConfig::default(),
-        };
-        let decoder = renderer.set_book(BookId(1), &book);
-        let mut sizer = |img: &sepia_core::ImageBlockData| {
-            if img.is_svg
-                && let Some(inline) = img.inline_svg.as_deref()
-            {
-                return decoder.probe_dimensions(inline.as_bytes(), true).ok();
-            }
-            book.load_resource(&img.resource_key)
-                .ok()
-                .and_then(|r| decoder.probe_dimensions(&r.bytes, img.is_svg).ok())
-        };
-        let ch = layout_engine.layout_chunk_with_images(&doc, 0, &params, &mut sizer);
-        let mut loader = |key: &str| book.load_resource(key).ok().map(|r| r.bytes);
-        let page = renderer.render_page_with_resources(
-            &ch,
-            0,
-            ThemeKind::Sepia.palette(),
-            1,
-            1,
-            Some(&mut loader),
-        );
-        let page_label = if doc.virtual_chunks.len() > 1 {
+        let first = epub_bench::first_page(&book, &mut layout_engine, &mut renderer)
+            .expect("load chapter 0");
+        let parse_ms = first.parse_us as f64 / 1000.0;
+        let page_label = if first.chunks > 1 {
             "first_chunk_pages"
         } else {
             "pages"
@@ -1292,9 +1327,9 @@ fn run_benchmark(epub_path: Option<&Path>) {
             book.metadata().title,
             book.spine().len(),
             book.toc().len(),
-            ch.layout_elapsed_us as f64 / 1000.0,
-            page.render_elapsed_us as f64 / 1000.0,
-            ch.page_count()
+            first.layout_us as f64 / 1000.0,
+            first.render_us as f64 / 1000.0,
+            first.pages
         );
         return;
     }
@@ -1412,7 +1447,7 @@ fn main() -> Result<(), cpui::Error> {
             Err(err) => {
                 eprintln!("打开 EPUB 失败 ({}): {err}", path.display());
                 let mut app = SepiaApp::from_samples(load_samples(), progress_store);
-                app.status_error = Some(format!("无法打开 {}：{err}", path.display()));
+                app.clear_page(Some(format!("无法打开 {}：{err}", path.display())));
                 ("Sepia v0.1".to_string(), app)
             }
         }
@@ -1432,7 +1467,6 @@ fn main() -> Result<(), cpui::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::time::Duration;
 
     use super::*;
@@ -1490,7 +1524,24 @@ mod tests {
         assert_eq!(app.page_index, 1);
     }
 
-    fn attach_worker(app: &mut SepiaApp) -> Receiver<()> {
+    pub(super) fn click_button(ctx: &mut cpui::Context, label: &str) {
+        use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+        let tree = ctx.accessibility();
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .unwrap();
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        }));
+    }
+
+    pub(super) fn attach_worker(app: &mut SepiaApp) -> Receiver<()> {
         let (wake_tx, wakes) = unbounded();
         app.start_worker(Waker::new(move || {
             let _ = wake_tx.send(());
@@ -1506,7 +1557,7 @@ mod tests {
         (app, wakes)
     }
 
-    fn request(app: &mut SepiaApp) -> RenderResult {
+    pub(super) fn request(app: &mut SepiaApp) -> RenderResult {
         assert!(app.dirty);
         app.dispatch_render();
         app.worker_rx
@@ -1659,7 +1710,8 @@ mod tests {
         assert_eq!(app.chunk_index, 0);
         assert!(app.page_count > 1);
 
-        app.go_to_page(app.page_count - 1, 1);
+        app.set_page(app.page_count - 1, 1);
+        app.schedule(Action::Jump);
         render(&mut app);
         let first_chunk_end = app.current_anchor.clone();
         assert!(first_chunk_end.byte_offset < boundary(1));
@@ -1674,8 +1726,9 @@ mod tests {
         assert_eq!(app.current_anchor, first_chunk_end);
 
         let anchor = doc.anchor_at(0, boundary(count - 2));
-        app.request_destination(
+        app.jump_to_chapter(
             0,
+            None,
             PageTarget::Anchor {
                 anchor: anchor.clone(),
                 preserve_exact: false,
@@ -1692,17 +1745,6 @@ mod tests {
         assert_eq!(app.chunk_index, count - 1);
         assert_eq!(app.page_index + 1, app.page_count);
         assert!(app.current_anchor.byte_offset >= boundary(count - 1));
-    }
-
-    fn write_test_epub(path: &Path, files: &[(&str, &[u8])]) {
-        let file = std::fs::File::create(path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default();
-        for (name, data) in files {
-            zw.start_file(*name, opts).unwrap();
-            zw.write_all(data).unwrap();
-        }
-        zw.finish().unwrap();
     }
 
     #[test]
@@ -1722,13 +1764,10 @@ mod tests {
 
     #[test]
     fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
-        let tmp_dir = std::env::temp_dir().join(format!("sepia_e2e_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let epub_path = tmp_dir.join("story.epub");
-        let progress_path = tmp_dir.join("progress.json");
-        let _ = std::fs::remove_file(&progress_path);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let epub_path = tmp_dir.path().join("story.epub");
+        let progress_path = tmp_dir.path().join("progress.json");
 
-        let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
         let opf = r#"<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/2007/opf">
           <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>端到端测试书</dc:title></metadata>
           <manifest>
@@ -1758,17 +1797,18 @@ mod tests {
             "前导段落。".repeat(40)
         );
 
-        write_test_epub(
-            &epub_path,
+        epub::write_archive(
+            std::fs::File::create(&epub_path).unwrap(),
             &[
-                ("META-INF/container.xml", container.as_bytes()),
+                ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
                 ("OEBPS/content.opf", opf.as_bytes()),
                 ("OEBPS/nav.xhtml", nav.as_bytes()),
                 ("OEBPS/Text/ch1.xhtml", ch1.as_bytes()),
                 ("OEBPS/Text/ch2.xhtml", ch2.as_bytes()),
                 ("OEBPS/Text/ch3.xhtml", b"<p>Third chapter</p>"),
             ],
-        );
+        )
+        .unwrap();
 
         // Session 1: open, flip across chapter boundary, jump via TOC fragment, flip into chunked paragraph, exit.
         let saved_anchor = {
@@ -1846,7 +1886,5 @@ mod tests {
         assert_eq!(app2.current_anchor.byte_offset, saved_anchor.byte_offset);
         assert_eq!(app2.current_anchor.context, saved_anchor.context);
         assert!(app2.page_index > 0);
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

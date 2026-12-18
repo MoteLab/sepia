@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Cursor, Seek, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -11,39 +11,17 @@ use sepia_core::{
 use sepia_epub::{EpubBook, ResourceLimits};
 use sepia_layout::{LayoutEngine, LayoutParams, discover_font_dir};
 use sepia_render::{ImageError, PageRenderer, decode_raster_downscaled, probe_image_dimensions};
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
+
+#[path = "../../../fixtures/epub.rs"]
+mod epub;
+#[path = "../../../fixtures/images.rs"]
+mod images;
+use epub::{CONTAINER, write_archive};
+use images::{VECTOR_SVG, make_png};
 
 fn write_epub(path: &Path, files: &[(&str, &[u8])]) {
     let file = File::create(path).expect("create epub");
-    write_archive(file, files);
-}
-
-fn write_archive<W: Write + Seek>(writer: W, files: &[(&str, &[u8])]) -> W {
-    let mut zw = ZipWriter::new(writer);
-    let opts = SimpleFileOptions::default();
-    for (name, data) in files {
-        zw.start_file(*name, opts).unwrap();
-        zw.write_all(data).unwrap();
-    }
-    zw.finish().unwrap()
-}
-
-fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        let row = rgba.repeat(w as usize);
-        let mut buf = Vec::with_capacity((w * h * 4) as usize);
-        for _ in 0..h {
-            buf.extend_from_slice(&row);
-        }
-        writer.write_image_data(&buf).unwrap();
-    }
-    out
+    write_archive(file, files).unwrap();
 }
 
 #[cfg(feature = "svg")]
@@ -63,7 +41,7 @@ fn svg_with_embedded_png(png: &[u8]) -> String {
 #[cfg(feature = "svg")]
 #[test]
 fn svg_with_large_embedded_bitmap_enters_the_shared_decode_gate() {
-    let png = make_png(1000, 1000, [128, 0, 0, 255]);
+    let png = make_png(1000, 1000, [128, 0, 0, 255]).unwrap();
     let svg = svg_with_embedded_png(&png);
     let thumb = sepia_render::decode_svg_clamped(svg.as_bytes(), "", 10, 10, 10, 10, None).unwrap();
     assert!(thumb.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
@@ -77,13 +55,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-const CONTAINER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#;
-
 /// SEPIA-13, SEPIA-15, SEPIA-16, SEPIA-18:
 /// Verifies both EPUB 2 (NCX + SVG bitmap cover wrapper + Chinese filename) and EPUB 3
 /// (NAV + cover-image + vector SVG + malformed HTML + CSS semantic subset) open lazily,
@@ -91,8 +62,8 @@ const CONTAINER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 #[test]
 fn sepia13_15_16_18_epub2_and_epub3_full_pipeline_and_cover_rendering() {
     let dir = temp_dir("epub23");
-    let cover_png = make_png(320, 480, [160, 95, 55, 255]);
-    let illust_png = make_png(600, 400, [48, 120, 96, 255]);
+    let cover_png = make_png(320, 480, [160, 95, 55, 255]).unwrap();
+    let illust_png = make_png(600, 400, [48, 120, 96, 255]).unwrap();
 
     // 1. EPUB 2 with Chinese path on disk, percent-encoded Chinese internal href, NCX & SVG cover wrapper.
     let epub2_path = dir.join("中文书名_EPUB2.epub");
@@ -246,7 +217,6 @@ fn sepia13_15_16_18_epub2_and_epub3_full_pipeline_and_cover_rendering() {
   <li><a href="../text/ch1.xhtml#start">开始</a></li>
   <li><a href="../text/ch1.xhtml#table-part">表格与图示</a></li>
 </ol></nav></body></html>"##;
-    let vector_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400"><rect width="300" height="400" fill="#2d5a4c"/><circle cx="150" cy="180" r="80" fill="#e6cfa8"/></svg>"##;
     let css3 = r#"
       body { color: #123456; background-color: #ffffff; font-family: "Times New Roman"; }
       h1 { text-align: center; }
@@ -279,7 +249,7 @@ fn sepia13_15_16_18_epub2_and_epub3_full_pipeline_and_cover_rendering() {
             ("META-INF/container.xml", CONTAINER.as_bytes()),
             ("OEBPS/content.opf", opf3.as_bytes()),
             ("OEBPS/nav/toc.xhtml", nav3.as_bytes()),
-            ("OEBPS/media/cover.svg", vector_svg.as_bytes()),
+            ("OEBPS/media/cover.svg", VECTOR_SVG.as_bytes()),
             ("OEBPS/media/fig.png", &illust_png),
             ("OEBPS/css/book.css", css3.as_bytes()),
             ("OEBPS/text/ch1.xhtml", ch1_3.as_bytes()),
@@ -410,7 +380,7 @@ fn reused_renderer_isolates_books_and_honors_custom_pixel_limit() {
     let red = [200, 30, 30, 255];
     let blue = [30, 30, 200, 255];
     for (id, color, limit) in [(1, red, 400), (2, blue, 400), (3, blue, 399)] {
-        let png = make_png(20, 20, color);
+        let png = make_png(20, 20, color).unwrap();
         let archive = write_archive(
             Cursor::new(Vec::new()),
             &[
@@ -419,7 +389,8 @@ fn reused_renderer_isolates_books_and_honors_custom_pixel_limit() {
                 ("OEBPS/c1.xhtml", body),
                 ("OEBPS/cover.png", &png),
             ],
-        );
+        )
+        .unwrap();
         let book = EpubBook::from_bytes(
             archive.into_inner(),
             ResourceLimits {
@@ -547,7 +518,7 @@ fn sepia14_exact_limit_plus_one_boundaries_and_security_guards() {
     ));
 
     // Raster downscale limit check.
-    let small_png = make_png(200, 100, [10, 20, 30, 255]);
+    let small_png = make_png(200, 100, [10, 20, 30, 255]).unwrap();
     let down = decode_raster_downscaled(&small_png, 50, 50, 800, 600).unwrap();
     assert_eq!((down.width, down.height), (50, 25));
 

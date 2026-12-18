@@ -174,7 +174,10 @@ mod tests {
         let second_chunk_first_block = &doc.blocks[doc.virtual_chunks[1].block_slice.start];
         let anchor = doc.anchor_at(0, second_chunk_first_block.base_byte_offset);
         assert_eq!(anchor.block_index, 0);
-        assert_eq!(anchor.byte_offset, second_chunk_first_block.base_byte_offset);
+        assert_eq!(
+            anchor.byte_offset,
+            second_chunk_first_block.base_byte_offset
+        );
         assert!(anchor.context.is_some());
         assert_eq!(doc.resolve_anchor(&anchor), (0, anchor.byte_offset));
     }
@@ -227,10 +230,8 @@ mod tests {
         assert_eq!(anchor.element_id.as_deref(), Some("p-emoji"));
         assert!(anchor.context.as_deref().unwrap().starts_with("👨‍👩‍👧‍👦"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "sepia_progress_test_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("sepia_progress_test_{}.json", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let store = JsonProgressStore::new(&tmp);
         store
@@ -239,14 +240,22 @@ mod tests {
         let loaded = store.get("/books/demo.epub").expect("load json").unwrap();
         assert_eq!(loaded.anchor, anchor);
         assert_eq!(loaded.document_model_version, DOCUMENT_MODEL_VERSION);
-        assert_eq!(loaded.text_normalization_version, TEXT_NORMALIZATION_VERSION);
+        assert_eq!(
+            loaded.text_normalization_version,
+            TEXT_NORMALIZATION_VERSION
+        );
         assert_eq!(doc.resolve_anchor(&loaded.anchor), (3, emoji_start as u32));
         let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
     fn anchor_recovers_via_element_id_and_context_when_block_index_shifts() {
-        let b0 = TextBlock::plain(0, BlockKind::Heading(1), "第一章".into(), BlockStyle::default());
+        let b0 = TextBlock::plain(
+            0,
+            BlockKind::Heading(1),
+            "第一章".into(),
+            BlockStyle::default(),
+        );
         let mut b1 = TextBlock::plain(
             1,
             BlockKind::Paragraph,

@@ -318,7 +318,13 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
                 }
             }
             Token::Comma => {
-                flush_selector(&mut list, &mut parts, &mut combinators, &mut cur, &mut invalid);
+                flush_selector(
+                    &mut list,
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut invalid,
+                );
                 pending_ws = false;
                 pending_child = false;
             }
@@ -334,20 +340,46 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
                 invalid = true;
             }
             Token::Delim('*') if !invalid => {
-                commit_pending_combinator(&mut parts, &mut combinators, &mut cur, &mut pending_ws, &mut pending_child);
+                commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_ws,
+                    &mut pending_child,
+                );
                 cur.universal = true;
             }
             Token::Ident(name) if !invalid => {
-                commit_pending_combinator(&mut parts, &mut combinators, &mut cur, &mut pending_ws, &mut pending_child);
+                commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_ws,
+                    &mut pending_child,
+                );
                 cur.tag = Some(name.to_ascii_lowercase());
             }
             Token::IDHash(id) | Token::Hash(id) if !invalid => {
-                commit_pending_combinator(&mut parts, &mut combinators, &mut cur, &mut pending_ws, &mut pending_child);
+                commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_ws,
+                    &mut pending_child,
+                );
                 cur.id = Some(id.to_string());
             }
             Token::Delim('.') if !invalid => {
-                commit_pending_combinator(&mut parts, &mut combinators, &mut cur, &mut pending_ws, &mut pending_child);
-                if let Ok(Token::Ident(cls)) = input.next_including_whitespace_and_comments().cloned() {
+                commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_ws,
+                    &mut pending_child,
+                );
+                if let Ok(Token::Ident(cls)) =
+                    input.next_including_whitespace_and_comments().cloned()
+                {
                     cur.classes.push(cls.to_string());
                 } else {
                     invalid = true;
@@ -359,7 +391,13 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
         }
     }
 
-    flush_selector(&mut list, &mut parts, &mut combinators, &mut cur, &mut invalid);
+    flush_selector(
+        &mut list,
+        &mut parts,
+        &mut combinators,
+        &mut cur,
+        &mut invalid,
+    );
     list
 }
 
@@ -564,7 +602,13 @@ impl<'i> DeclarationParser<'i> for DeclItemParser {
                                 saw_none_or_zero = true;
                             } else if matches!(
                                 low.as_str(),
-                                "solid" | "dashed" | "dotted" | "double" | "thin" | "medium" | "thick"
+                                "solid"
+                                    | "dashed"
+                                    | "dotted"
+                                    | "double"
+                                    | "thin"
+                                    | "medium"
+                                    | "thick"
                             ) {
                                 saw_positive = true;
                             }

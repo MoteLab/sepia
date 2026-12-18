@@ -9,6 +9,8 @@ use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
 use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, discover_font_dir};
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
+use crate::frame_log::Trace;
+
 #[derive(Debug, Clone)]
 pub enum PageTarget {
     Index {
@@ -31,6 +33,7 @@ impl PageTarget {
 
 pub struct RenderRequest {
     pub request_id: u64,
+    pub trace: Trace,
     pub book_id: BookId,
     pub book: Arc<dyn BookSource>,
     pub spine_index: usize,
@@ -44,6 +47,7 @@ pub struct RenderRequest {
 
 pub struct RenderResult {
     pub request_id: u64,
+    pub trace: Trace,
     pub book_id: BookId,
     pub spine_index: usize,
     pub chapter_title: String,
@@ -135,6 +139,9 @@ pub fn spawn_render_worker(
                     continue;
                 }
 
+                if let Some(trace) = &mut req.trace {
+                    trace.worker_started();
+                }
                 let doc = match load_or_get_doc(
                     &mut doc_cache,
                     req.book_id,
@@ -143,8 +150,12 @@ pub fn spawn_render_worker(
                 ) {
                     Ok(doc) => doc,
                     Err(err_msg) => {
+                        if let Some(trace) = &mut req.trace {
+                            trace.worker_finished();
+                        }
                         let _ = res_tx.send(RenderResult {
                             request_id: req.request_id,
+                            trace: req.trace,
                             book_id: req.book_id,
                             spine_index: req.spine_index,
                             chapter_title: String::new(),
@@ -284,8 +295,12 @@ pub fn spawn_render_worker(
                     continue;
                 }
 
+                if let Some(trace) = &mut req.trace {
+                    trace.worker_finished();
+                }
                 let _ = res_tx.send(RenderResult {
                     request_id: req.request_id,
+                    trace: req.trace,
                     book_id: req.book_id,
                     spine_index: req.spine_index,
                     chapter_title: doc.title.clone(),
