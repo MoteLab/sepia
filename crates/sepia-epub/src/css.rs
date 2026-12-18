@@ -5,6 +5,7 @@ use cssparser::{
 };
 use sepia_core::{BlockSpacing, TextAlign};
 
+use crate::ResourceLimits;
 use crate::dom::{DomTree, NodeId};
 
 /// Curated semantic CSS properties absorbed for reader-controlled typography (§4.2).
@@ -121,41 +122,44 @@ struct ComplexSelector {
 
 impl ComplexSelector {
     fn matches(&self, dom: &DomTree, node_id: NodeId) -> bool {
-        if self.parts.is_empty() {
+        let Some(last) = self.parts.len().checked_sub(1) else {
             return false;
+        };
+        let Some((mut top, mut first)) = self.match_child_chain(dom, node_id, last) else {
+            return false;
+        };
+
+        // The nearest complete child chain leaves every higher ancestor available
+        // for the remaining selector, so each (node, part) is checked at most once.
+        let max_ancestors = ResourceLimits::default().max_dom_depth + 1; // Include <html> above <body>.
+        while first > 0 {
+            let mut ancestors =
+                std::iter::successors(dom.node(top).parent, |&id| dom.node(id).parent)
+                    .take(max_ancestors);
+            let Some(matched) = ancestors.find_map(|id| self.match_child_chain(dom, id, first - 1))
+            else {
+                return false;
+            };
+            (top, first) = matched;
         }
-        self.matches_part(dom, node_id, self.parts.len() - 1)
+        true
     }
 
-    fn matches_part(&self, dom: &DomTree, node_id: NodeId, part_idx: usize) -> bool {
-        if !self.parts[part_idx].matches(dom, node_id) {
-            return false;
-        }
-        if part_idx == 0 {
-            return true;
-        }
-        let comb = self.combinators[part_idx - 1];
-        match comb {
-            Combinator::Child => dom
-                .node(node_id)
-                .parent
-                .is_some_and(|parent| self.matches_part(dom, parent, part_idx - 1)),
-            Combinator::Descendant => {
-                let mut cur = dom.node(node_id).parent;
-                let mut steps = 0usize;
-                while let Some(anc) = cur {
-                    if self.matches_part(dom, anc, part_idx - 1) {
-                        return true;
-                    }
-                    cur = dom.node(anc).parent;
-                    steps += 1;
-                    if steps > 256 {
-                        break;
-                    }
-                }
-                false
+    /// Match the entire run joined by `>` before searching across a descendant gap.
+    fn match_child_chain(
+        &self,
+        dom: &DomTree,
+        mut id: NodeId,
+        mut index: usize,
+    ) -> Option<(NodeId, usize)> {
+        while self.parts[index].matches(dom, id) {
+            if index == 0 || self.combinators[index - 1] == Combinator::Descendant {
+                return Some((id, index));
             }
+            id = dom.node(id).parent?;
+            index -= 1;
         }
+        None
     }
 }
 
@@ -709,4 +713,35 @@ fn classify_spacing(em: f32) -> BlockSpacing {
 
 fn consume_rest(input: &mut Parser<'_>) {
     while input.next().is_ok() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::parse_html;
+
+    #[test]
+    fn descendant_matching_retries_only_incomplete_child_chains() {
+        let dom = parse_html(
+            "<section><div><div><div><p>Text</p></div></div></div></section>",
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let p = dom
+            .nodes
+            .iter()
+            .position(|n| n.tag_name() == Some("p"))
+            .unwrap();
+        let mut sheet = StyleSheet::default();
+        sheet.parse_append(
+            "body section > div p { font-weight: bold }
+             section > div > p { font-style: italic }
+             .missing div div p { display: none }",
+        );
+        let props = sheet.compute_node_props(&dom, p);
+        assert_eq!(props.bold, Some(true));
+        assert_eq!(props.italic, None);
+        assert_eq!(props.display_none, None);
+    }
 }
