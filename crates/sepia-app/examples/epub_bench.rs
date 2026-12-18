@@ -1,5 +1,6 @@
 #[path = "../src/epub_bench.rs"]
 mod epub_bench;
+mod support;
 
 use std::env;
 use std::error::Error;
@@ -58,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let percentile = |p: usize| times[(RUNS * p).div_ceil(100) - 1][index];
         println!("{stage}_us p50={} p95={}", percentile(50), percentile(95));
     }
-    if let Some(kib) = peak_rss_kib() {
+    if let Some(kib) = support::peak_rss_kib() {
         println!("peak_rss_kib={kib}");
     } else {
         println!("peak_rss_kib=unavailable");
@@ -68,28 +69,4 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn count_toc(items: &[TocItem]) -> usize {
     items.iter().map(|item| 1 + count_toc(&item.children)).sum()
-}
-
-#[cfg(windows)]
-fn peak_rss_kib() -> Option<u64> {
-    let query = format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id());
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
-        .output()
-        .ok()?;
-    let bytes: u64 = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(bytes / 1024)
-}
-
-#[cfg(not(windows))]
-fn peak_rss_kib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))?;
-    value.split_whitespace().next()?.parse().ok()
 }
