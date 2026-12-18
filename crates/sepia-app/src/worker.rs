@@ -10,26 +10,7 @@ use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, discover_font_dir}
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
 use crate::frame_log::Trace;
-
-#[derive(Debug, Clone)]
-pub enum PageTarget {
-    Index {
-        chunk: usize,
-        page: usize,
-    },
-    ChunkEnd(usize),
-    LastPage,
-    /// Preserves an existing anchor across reflow (`preserve_exact == true`),
-    /// or jumps to a TOC/link `#fragment` (`preserve_exact == false`).
-    Anchor {
-        anchor: ReadingAnchor,
-        preserve_exact: bool,
-    },
-}
-
-impl PageTarget {
-    pub const START: Self = Self::Index { chunk: 0, page: 0 };
-}
+use crate::session::PageTarget;
 
 pub struct RenderRequest {
     pub request_id: u64,
