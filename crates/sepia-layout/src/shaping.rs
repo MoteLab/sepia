@@ -121,7 +121,8 @@ impl Shaper<'_> {
         let caption_h: f32 = caption_lines.as_ref().map_or(0.0, |ls| {
             ls.iter().map(|l| l.line_height_px).sum::<f32>() + 8.0 * scale
         });
-        let max_img_h = (content_h - caption_h - 4.0 * scale).max(80.0);
+        // On short pages reserve space for a wrapped caption before sizing the figure.
+        let max_img_h = (content_h - caption_h - 4.0 * scale).max(16.0);
         let (disp_w, disp_h) = fit_image_box(image_sizer(img), content_w, max_img_h, scale);
         let img_x = margin_x + ((content_w - disp_w) * 0.5).max(0.0);
         let has_caption = caption_lines.as_ref().is_some_and(|ls| !ls.is_empty());

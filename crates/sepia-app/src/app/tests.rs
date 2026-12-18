@@ -506,6 +506,22 @@ fn e2e_epub_toc_cross_chapter_and_json_progress_reopen() {
     );
     assert_eq!(app2.session.current_anchor.context, saved_anchor.context);
     assert!(app2.session.page_index > 0);
+    app2.set_mode(ReadingMode::Scroll);
+    render(&mut app2);
+    assert_eq!(app2.session.current_anchor, saved_anchor);
+    app2.scroll_by(100_000.0);
+    render(&mut app2);
+    let bottom = app2.session.scroll.unwrap();
+    assert_eq!(bottom.offset, bottom.limit);
+    let end = app2.session.current_anchor.clone();
+    app2.scroll_by(48.0);
+    render(&mut app2);
+    assert_eq!(app2.session.spine_index, 2);
+    app2.scroll_by(-48.0);
+    render(&mut app2);
+    assert_eq!(app2.session.spine_index, 1);
+    assert_eq!(app2.session.current_anchor, end);
+    assert_eq!(app2.session.scroll, Some(bottom));
 }
 
 #[test]
@@ -660,4 +676,131 @@ fn switching_books_flushes_only_adopted_anchors_and_close_offers_retry() {
     assert!(app.close_requested(Window::MAIN));
     assert_eq!(store.get("b").unwrap().unwrap().anchor, latest);
     assert_eq!(store.get("a").unwrap().unwrap().anchor, first);
+}
+
+#[test]
+fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
+    let (mut app, _wakes) = reader((400, 430));
+    let left = request(&mut app);
+    let first = left.rgba.clone();
+    let count = left.page_count;
+    app.apply_result(left);
+    app.turn_page(1);
+    let right = request(&mut app);
+    let second = right.rgba.clone();
+    let anchor = right.anchor.clone();
+    app.apply_result(right);
+
+    app.set_viewport((801, 430), 1.0);
+    app.set_mode(ReadingMode::Spread);
+    let spread = request(&mut app);
+    assert_eq!(spread.width, 801);
+    assert_eq!(spread.page_count, count.div_ceil(2));
+    assert_eq!(spread.page_index, 0);
+    assert_eq!(spread.anchor, anchor);
+    for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+        let range = y * 1600..(y + 1) * 1600;
+        assert_eq!(&row[..1600], &first[range.clone()], "left row {y}");
+        assert_eq!(&row[1604..], &second[range], "right row {y}");
+    }
+    app.apply_result(spread);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor, anchor);
+    app.set_viewport((400, 430), 1.0);
+    app.set_mode(ReadingMode::Single);
+    let back = request(&mut app);
+    assert_eq!(back.anchor, anchor);
+    assert_eq!(back.page_index, 1);
+    assert_eq!(back.rgba, second);
+}
+
+#[test]
+fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
+    let (mut app, _wakes) = reader((820, 360));
+    render(&mut app);
+    app.set_mode(ReadingMode::Scroll);
+    let start = request(&mut app);
+    assert!(start.layout_reused);
+    let pixels = start.rgba.clone();
+    app.apply_result(start);
+    app.scroll_by(75.0);
+    let moved = request(&mut app);
+    assert_eq!(moved.scroll.unwrap().offset, 75);
+    assert!(moved.layout_reused);
+    let stride = 820 * 4;
+    // The first visible column is now 75px farther into the same text.
+    assert_eq!(
+        &pixels[119 * stride..274 * stride],
+        &moved.rgba[44 * stride..199 * stride]
+    );
+    app.apply_result(moved);
+    let original = app.session.current_anchor.clone();
+    app.set_theme(ThemeKind::Night);
+    render(&mut app);
+    assert_eq!(app.session.scroll.unwrap().offset, 75);
+    assert_eq!(app.session.current_anchor, original);
+
+    app.scroll_by(230.0);
+    let stale = request(&mut app);
+    app.scroll_by(48.0);
+    let latest = request(&mut app);
+    assert_eq!(latest.scroll.unwrap().offset, 353);
+    assert!(latest.page_index > 0);
+    assert_ne!(latest.anchor, original);
+    let anchor = latest.anchor.clone();
+    app.apply_result(latest);
+    app.apply_result(stale);
+    assert_eq!(app.stale_drops, 1);
+    for mode in [
+        ReadingMode::Spread,
+        ReadingMode::Single,
+        ReadingMode::Scroll,
+    ] {
+        app.set_mode(mode);
+        let result = request(&mut app);
+        assert_eq!(result.anchor, anchor);
+        app.apply_result(result);
+    }
+    app.scroll_by(40.0);
+    app.adjust_font_size(2.0);
+    let resized = request(&mut app);
+    assert_eq!(resized.anchor, anchor);
+    assert!(resized.scroll.is_some());
+}
+
+#[test]
+fn mode_controls_and_wheel_are_scoped_to_the_reader() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.switch_sample(3);
+    app.show_settings = true;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(1040.0, 720.0, 1.25).unwrap();
+    ctx.frame(&mut target, &mut app);
+    click_button(&mut ctx, "双页");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.mode, ReadingMode::Spread);
+    click_button(&mut ctx, "连续滚动");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.mode, ReadingMode::Scroll);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    ctx.input.pointer = Some((940.0, 310.0));
+    ctx.input.scroll = 64.0;
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.scroll.unwrap().offset, 0);
+    ctx.input.pointer = Some((300.0, 310.0));
+    ctx.input.scroll = 64.0;
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.scroll.unwrap().offset, 80);
+    let moved = app
+        .worker_rx
+        .as_ref()
+        .unwrap()
+        .recv_timeout(TIMEOUT)
+        .unwrap();
+    app.apply_result(moved);
+    ctx.input.keys.push(Key::Up);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.session.scroll.unwrap().offset < 80);
 }

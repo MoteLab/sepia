@@ -1,0 +1,238 @@
+//! Reading modes operate on the worker's paginated lines, in physical pixels.
+use std::sync::Arc;
+use std::time::Instant;
+
+use sepia_core::{ChapterDoc, ReadingAnchor, ThemePalette};
+use sepia_layout::{ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout};
+use sepia_render::RenderedPage;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadingMode {
+    #[default]
+    Single,
+    Spread,
+    Scroll,
+}
+
+impl ReadingMode {
+    pub const CHOICES: [(Self, &'static str); 3] = [
+        (Self::Single, "单页"),
+        (Self::Spread, "双页"),
+        (Self::Scroll, "连续滚动"),
+    ];
+
+    // A narrow drawer or window can temporarily leave too little room for two columns.
+    pub fn effective(self, width: u32, scale: f32) -> Self {
+        if self == Self::Spread && (width as f32) < 600.0 * scale {
+            Self::Single
+        } else {
+            self
+        }
+    }
+
+    pub fn column_params(self, viewport: &LayoutParams) -> LayoutParams {
+        let mut params = viewport.clone();
+        if self == Self::Spread {
+            params.viewport_width_px /= 2;
+        }
+        // Keep the minimum text area used by LayoutParams inside the bitmap.
+        let scale = params.scale_factor.max(0.5);
+        let max_margin = |size: u32| (size.saturating_sub(120) / 2) as f32 / scale;
+        params.typography.margin_x = params
+            .typography
+            .margin_x
+            .min(max_margin(params.viewport_width_px));
+        params.typography.margin_y = params
+            .typography
+            .margin_y
+            .min(max_margin(params.viewport_height_px));
+        params
+    }
+}
+
+/// Pair pages in reading order without copying their glyphs or scaling their bitmaps.
+/// The right half of an odd final spread is intentionally empty.
+pub fn pair_pages(chapter: &mut ChapterLayout, viewport_width: u32) {
+    let column = chapter.viewport_width_px as f32;
+    let dx = viewport_width as f32 - column;
+    chapter.viewport_width_px = viewport_width;
+    let mut pages = std::mem::take(&mut chapter.pages).into_iter();
+    while let Some(mut left) = pages.next() {
+        left.page_index = chapter.pages.len();
+        if let Some(mut right) = pages.next() {
+            for line in &mut right.lines {
+                line.x_offset_px += dx;
+            }
+            for image in &mut right.images {
+                image.x += dx;
+            }
+            for deco in &mut right.decorations {
+                deco.x += dx;
+            }
+            left.lines.append(&mut right.lines);
+            left.images.append(&mut right.images);
+            left.decorations.append(&mut right.decorations);
+        }
+        left.decorations.push(PageDecoration {
+            x: column,
+            y: chapter.margin_y_px,
+            width: 1.0,
+            height: (chapter.viewport_height_px as f32 - 2.0 * chapter.margin_y_px).max(1.0),
+            kind: FillKind::Rule,
+        });
+        chapter.pages.push(left);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollPosition {
+    pub offset: u32,
+    pub limit: u32,
+    pub step: u32,
+}
+
+/// Offsets of the page bodies in a continuous strip, plus its end. Discard
+/// unused page bottoms and repeated margins, keeping the outside margins fixed.
+pub struct ScrollMap {
+    starts: Vec<u32>,
+    margin: u32,
+    visible: u32,
+    step: u32,
+}
+
+impl ScrollMap {
+    pub fn new(chapter: &ChapterLayout) -> Self {
+        let margin = chapter.margin_y_px as u32;
+        let visible = chapter.viewport_height_px.saturating_sub(2 * margin).max(1);
+        let mut starts = Vec::with_capacity(chapter.pages.len() + 1);
+        let mut y = 0u32;
+        for page in &chapter.pages {
+            starts.push(y);
+            let bottom = page
+                .lines
+                .last()
+                .map_or(0.0, |l| l.top_px + l.line_height_px);
+            let bottom = page
+                .images
+                .iter()
+                .map(|i| i.y + i.height)
+                .chain(page.decorations.iter().map(|d| d.y + d.height))
+                .fold(bottom, f32::max);
+            let height = (bottom.ceil() as u32)
+                .saturating_sub(margin)
+                .clamp(1, visible);
+            y = y.saturating_add(height);
+        }
+        starts.push(y);
+        let overlap = chapter
+            .pages
+            .iter()
+            .find_map(|p| p.lines.first())
+            .map_or(0, |line| line.line_height_px.ceil() as u32);
+        Self {
+            starts,
+            margin,
+            visible,
+            step: visible - overlap.min(visible / 3),
+        }
+    }
+
+    pub fn position(&self, y: u32) -> ScrollPosition {
+        let limit = self.starts.last().unwrap().saturating_sub(self.visible);
+        ScrollPosition {
+            offset: y.min(limit),
+            limit,
+            step: self.step,
+        }
+    }
+
+    fn page_at(&self, y: u32) -> usize {
+        self.starts
+            .partition_point(|&top| top <= y)
+            .saturating_sub(1)
+            .min(self.starts.len() - 2)
+    }
+
+    pub fn at_anchor(&self, page: &PageLayout, anchor: &ReadingAnchor) -> ScrollPosition {
+        let key = (anchor.block_index, anchor.byte_offset, anchor.inline_offset);
+        let line = page
+            .lines
+            .iter()
+            .rev()
+            .find(|l| (l.block_index, l.byte_start, l.inline_offset) <= key);
+        let image = page
+            .images
+            .iter()
+            .find(|i| i.block_index == anchor.block_index && i.byte_offset == anchor.byte_offset);
+        let top = match (line, image) {
+            (Some(l), _) if l.block_index == anchor.block_index => l.top_px,
+            (_, Some(img)) => img.y,
+            (Some(l), _) => l.top_px,
+            _ => self.margin as f32,
+        };
+        self.position(self.starts[page.page_index] + (top as u32).saturating_sub(self.margin))
+    }
+
+    pub fn anchor(
+        &self,
+        chapter: &ChapterLayout,
+        doc: &ChapterDoc,
+        pos: ScrollPosition,
+    ) -> (usize, ReadingAnchor) {
+        let index = self.page_at(pos.offset);
+        let page = &chapter.pages[index];
+        let y = (pos.offset - self.starts[index] + self.margin) as f32;
+        let line = page.lines.iter().find(|l| l.top_px + l.line_height_px > y);
+        let image = page.images.iter().find(|i| i.y + i.height > y);
+        let anchor = match (line, image) {
+            (Some(l), img) if img.is_none_or(|img| img.block_index >= l.block_index) => {
+                let mut a = doc.anchor_at(l.block_index, l.byte_start);
+                a.inline_offset = l.inline_offset;
+                a
+            }
+            (_, Some(img)) => doc.anchor_at(img.block_index, img.byte_offset),
+            _ => page.first_anchor_in_doc(doc),
+        };
+        (index, anchor)
+    }
+
+    /// The renderer caches full pages. A wheel event copies only visible rows,
+    /// never allocating an image as tall as the entire book or chapter.
+    pub fn render(
+        &self,
+        chapter: &ChapterLayout,
+        pos: ScrollPosition,
+        palette: ThemePalette,
+        mut page: impl FnMut(usize) -> Option<RenderedPage>,
+    ) -> Option<RenderedPage> {
+        let start = Instant::now();
+        let width = chapter.viewport_width_px;
+        let height = chapter.viewport_height_px;
+        let stride = width as usize * 4;
+        let mut pixels = Vec::with_capacity(stride * height as usize);
+        pixels.extend(palette.bg.repeat(width as usize * self.margin as usize));
+        let mut from_cache = true;
+        let end = pos.offset.saturating_add(self.visible);
+        for index in self.page_at(pos.offset)..self.starts.len() - 1 {
+            let top = self.starts[index];
+            if top >= end {
+                break;
+            }
+            let tile = page(index)?;
+            from_cache &= tile.from_cache;
+            let first = top.max(pos.offset);
+            let src = (first - top + self.margin) as usize * stride;
+            let len = (self.starts[index + 1].min(end) - first) as usize * stride;
+            pixels.extend_from_slice(&tile.rgba[src..src + len]);
+        }
+        let remaining = (stride * height as usize - pixels.len()) / 4;
+        pixels.extend(palette.bg.repeat(remaining));
+        Some(RenderedPage {
+            width,
+            height,
+            rgba: Arc::from(pixels),
+            render_elapsed_us: start.elapsed().as_micros() as u64,
+            from_cache,
+        })
+    }
+}

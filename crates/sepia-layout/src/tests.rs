@@ -670,3 +670,77 @@ fn overlong_punctuation_can_wrap_without_splitting_pairs() {
         }
     }
 }
+
+#[test]
+fn heading_stays_with_two_body_lines_unless_a_break_is_explicit() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 400,
+        viewport_height_px: 280,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let mut doc = ChapterDoc::from_plain_text(
+        "ch",
+        "ch",
+        "上文一\n上文二\n\n第二章\n\n正文一\n正文二\n正文三",
+    );
+    doc.blocks[1].kind = BlockKind::Heading(1);
+    let layout = engine.layout_chapter(&doc, &params);
+    assert_eq!(layout.pages[0].lines.len(), 2);
+    let lines = &layout.pages[1].lines;
+    assert!(lines[0].is_heading);
+    assert_eq!((lines[1].block_index, lines[2].block_index), (2, 2));
+
+    doc.blocks[2].style.page_break_before = true;
+    let layout = engine.layout_chapter(&doc, &params);
+    assert!(layout.pages[0].lines.last().unwrap().is_heading);
+    assert_eq!(layout.pages[1].lines[0].block_index, 2);
+}
+
+#[test]
+fn wrapped_caption_fits_below_figure_on_short_page() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 300,
+        viewport_height_px: 208,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let caption = "一幅非常特别的插图，图注需要两行";
+    let figure = TextBlock::plain(
+        1,
+        BlockKind::Image(ImageBlockData {
+            resource_key: "plate.png".into(),
+            alt: String::new(),
+            caption: Some(caption.into()),
+            is_svg: false,
+            inline_svg: None,
+        }),
+        caption.into(),
+        BlockStyle::default(),
+    );
+    let doc = ChapterDoc::new(
+        "fig",
+        "fig",
+        vec![
+            TextBlock::plain(
+                0,
+                BlockKind::Paragraph,
+                "前文".into(),
+                BlockStyle::default(),
+            ),
+            figure,
+        ],
+    );
+    let layout = engine.layout_chapter_with_images(&doc, &params, &mut |_| Some((600, 800)));
+    assert_eq!(layout.page_count(), 2);
+    let page = &layout.pages[1];
+    assert_eq!(page.images.len(), 1);
+    assert_eq!(page.lines.len(), 2);
+    assert!(page.images[0].y + page.images[0].height <= page.lines[0].top_px);
+    assert!(
+        page.lines[1].top_px + page.lines[1].line_height_px
+            <= params.margin_y_px() + params.content_height_px()
+    );
+}

@@ -3,6 +3,7 @@ use sepia_core::{ThemeKind, TypographyConfig};
 
 use super::SepiaApp;
 use crate::frame_log::Action;
+use crate::presentation::ReadingMode;
 use crate::session::PageTarget;
 
 const TOOLBAR_H: f32 = 44.0;
@@ -192,14 +193,26 @@ impl SepiaApp {
         let mut margin_y = self.typography.margin_y;
         let mut reset_clicked = false;
         let mut next_theme = self.theme;
+        let mut next_mode = self.mode;
 
-        ui.column()
+        ui.scroll()
             .w(SETTINGS_PANEL_W)
             .h(height)
             .p(14)
             .gap(12)
             .bg(panel_bg)
             .children(|ui| {
+                ui.text("阅读模式").font_bold();
+                ui.row().w_fill().gap(4).children(|ui| {
+                    for (mode, label) in ReadingMode::CHOICES {
+                        if reader_button(ui, label, mode == next_mode) {
+                            next_mode = mode;
+                        }
+                    }
+                });
+                if next_mode.effective(self.viewport_phys.0, self.scale_factor) != next_mode {
+                    ui.text("可用宽度不足，暂以单页显示").text_sm().muted();
+                }
                 ui.text("排版设置").font_bold();
 
                 ui.column().w_fill().gap(4).children(|ui| {
@@ -273,6 +286,7 @@ impl SepiaApp {
                 self.adjust_margin_y(margin_y);
             }
         }
+        self.set_mode(next_mode);
         if next_theme != self.theme {
             self.set_theme(next_theme);
         }
@@ -331,6 +345,10 @@ impl SepiaApp {
                         self.jump_to_chapter(self.session.spine_index + 1, None, PageTarget::START);
                     }
                 }
+                Key::Up | Key::Down if self.session.scroll.is_some() => {
+                    let line = self.typography.font_size * self.typography.line_height_ratio;
+                    self.scroll_by(if key == Key::Up { -line } else { line });
+                }
                 Key::Left | Key::PageUp | Key::Up => self.turn_page(-1),
                 _ => self.turn_page(1),
             }
@@ -352,6 +370,15 @@ impl SepiaApp {
         );
 
         self.set_viewport(vp_phys, scale);
+        let mode = self.mode.effective(vp_phys.0, scale);
+        if mode == ReadingMode::Scroll
+            && ui.input().scroll != 0.0
+            && let Some((x, y)) = ui.pointer()
+            && (toc_w..win_w - settings_w).contains(&x)
+            && (TOOLBAR_H..win_h - STATUSBAR_H).contains(&y)
+        {
+            self.scroll_by(ui.input().scroll);
+        }
 
         let palette = self.theme.palette();
         let page_bg = rgba_to_color(palette.bg);
@@ -369,8 +396,11 @@ impl SepiaApp {
         .with_accent(rgba_to_color(palette.accent));
 
         let spine_len = self.active_entry().book.spine().len();
-        let page_fraction =
-            (self.session.page_index + 1) as f64 / self.session.page_count.max(1) as f64;
+        let page_fraction = match self.session.scroll {
+            Some(pos) if pos.limit > 0 => f64::from(pos.offset) / f64::from(pos.limit),
+            Some(_) => 1.0,
+            None => (self.session.page_index + 1) as f64 / self.session.page_count.max(1) as f64,
+        };
         let chapter_fraction =
             (self.session.chunk_index as f64 + page_fraction) / self.session.chunk_count as f64;
         let book_pct = self
@@ -420,7 +450,8 @@ impl SepiaApp {
                                         && let Some((px, _)) = ui.pointer()
                                     {
                                         let r = resp.rect();
-                                        if px < r.x + r.w * 0.32 {
+                                        let split = if mode == ReadingMode::Spread { 0.5 } else { 0.32 };
+                                        if px < r.x + r.w * split {
                                             self.turn_page(-1);
                                         } else {
                                             self.turn_page(1);
@@ -458,7 +489,11 @@ impl SepiaApp {
                                     self.session.chunk_count
                                 )).muted();
                             }
-                            ui.text(format_args!("第 {} / {} 页", self.session.page_index + 1, self.session.page_count));
+                            match mode {
+                                ReadingMode::Scroll => ui.text(format_args!("滚动 {:.1}%", page_fraction * 100.0)),
+                                ReadingMode::Spread => ui.text(format_args!("双页 {} / {}", self.session.page_index + 1, self.session.page_count)),
+                                ReadingMode::Single => ui.text(format_args!("第 {} / {} 页", self.session.page_index + 1, self.session.page_count)),
+                            };
                         }
                         if reader_button(ui, "▶", false) {
                             self.turn_page(1);

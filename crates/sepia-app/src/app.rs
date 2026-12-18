@@ -21,6 +21,7 @@ use sepia_render::RenderCacheStats;
 
 use crate::cli::CliArgs;
 use crate::frame_log::{Action, FrameLog, Trace};
+use crate::presentation::ReadingMode;
 use crate::session::{PageTarget, ReadingSession};
 use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
 use cover::CoverLoader;
@@ -109,6 +110,7 @@ pub(crate) struct SepiaApp {
 
     pub(crate) typography: TypographyConfig,
     theme: ThemeKind,
+    mode: ReadingMode,
     pub(crate) session: ReadingSession,
     chapter_title: String,
     pub(crate) frame_log: Option<FrameLog>,
@@ -152,6 +154,7 @@ impl SepiaApp {
             is_sample_mode: true,
             typography: TypographyConfig::default(),
             theme: ThemeKind::Sepia,
+            mode: ReadingMode::default(),
             chapter_title: initial_title,
             frame_log: FrameLog::from_env(),
             viewport_phys: (0, 0),
@@ -332,6 +335,8 @@ impl SepiaApp {
                 typography: self.typography.clone(),
             },
             palette: self.theme.palette(),
+            mode: self.mode.effective(w, self.scale_factor),
+            scroll: self.session.scroll,
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         });
@@ -408,7 +413,24 @@ impl SepiaApp {
         self.schedule(Action::Theme);
     }
 
+    fn set_mode(&mut self, mode: ReadingMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.request_reflow(Action::Reflow);
+        }
+    }
+
+    fn scroll_by(&mut self, logical_pixels: f32) {
+        if self
+            .session
+            .scroll_by((logical_pixels * self.scale_factor).round() as i64)
+        {
+            self.schedule(Action::Turn);
+        }
+    }
+
     fn request_reflow(&mut self, action: Action) {
+        self.session.reset_scroll();
         self.session.gens.bump_layout();
         // apply_result already set an exact anchor for a settled page. Until then
         // keep the original destination, including fragment and last-page jumps.

@@ -9,6 +9,7 @@ mod epub_bench;
 mod frame_bench;
 mod frame_log;
 mod panic_log;
+mod presentation;
 mod session;
 mod worker;
 
