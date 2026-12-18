@@ -82,12 +82,14 @@ impl ReadingSession {
     }
 
     pub fn restore(&mut self, spine_index: usize, anchor: ReadingAnchor) {
-        self.spine_index = spine_index;
         self.current_anchor = anchor.clone();
-        self.pending_target = PageTarget::Anchor {
-            anchor,
-            preserve_exact: false,
-        };
+        self.jump(
+            spine_index,
+            PageTarget::Anchor {
+                anchor,
+                preserve_exact: false,
+            },
+        );
     }
 
     fn reset_pagination(&mut self) {

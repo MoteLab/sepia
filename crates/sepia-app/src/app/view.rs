@@ -460,15 +460,19 @@ impl SepiaApp {
                         if self.session.page_count == 0 {
                             ui.text("排版中…").muted();
                         } else {
-                            if self.session.chunk_count > 1 {
-                                ui.text(format_args!("分片 {}/{}", self.session.chunk_index + 1, self.session.chunk_count)).muted();
+                            if self.session.chunk_count > 1 && !self.progress_error() {
+                                ui.text(format_args!(
+                                    "分片 {}/{}",
+                                    self.session.chunk_index + 1,
+                                    self.session.chunk_count
+                                )).muted();
                             }
                             ui.text(format_args!("第 {} / {} 页", self.session.page_index + 1, self.session.page_count));
                         }
                         if reader_button(ui, "▶", false) {
                             self.turn_page(1);
                         }
-                        if spine_len > 1 && self.session.page_count > 0 {
+                        if spine_len > 1 && self.session.page_count > 0 && !self.progress_error() {
                             ui.text(format_args!(
                                 "章节 {}/{} · 约 {:.1}%",
                                 self.session.spine_index + 1,
@@ -480,8 +484,19 @@ impl SepiaApp {
 
                         ui.spacer();
 
-                        if self.progress_error {
-                            ui.text("阅读进度未保存").muted();
+                        if self.progress_error() {
+                            let message = if self.restore_failed {
+                                "无法读取进度"
+                            } else {
+                                "阅读进度未保存"
+                            };
+                            ui.text(message).muted();
+                            if reader_button(ui, "重试", false) {
+                                self.retry_progress();
+                            }
+                            if self.close_failed && reader_button(ui, "仍然退出", false) {
+                                ui.close_window();
+                            }
                             return;
                         }
                         if win_w < 920.0 * ui.theme().text_scale {
