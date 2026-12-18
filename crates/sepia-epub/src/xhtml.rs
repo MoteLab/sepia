@@ -406,52 +406,56 @@ impl<'a> ChapterConverter<'a> {
         ctx: InheritedContext,
         css: CssProps,
     ) {
-        let mut inline_nodes = Vec::new();
-        let mut nested_lists = Vec::new();
-        for &c in &self.dom.node(li_id).children {
-            match self.dom.node(c).tag_name() {
-                Some("ul" | "ol") => nested_lists.push(c),
-                _ => inline_nodes.push(c),
-            }
+        let children = &self.dom.node(li_id).children;
+        let split = children
+            .iter()
+            .position(|&id| self.dom.node(id).tag_name().is_some_and(is_block_tag))
+            .unwrap_or(children.len());
+        let start = self.blocks.len();
+        if split > 0 {
+            self.emit_inline_nodes(&children[..split], BlockKind::Paragraph, css, ctx);
         }
-        let kind = BlockKind::ListItem {
-            ordered: ctx.ordered_list,
-            index,
-            depth: ctx.list_depth.saturating_sub(1),
-        };
-        self.emit_inline_nodes(&inline_nodes, kind, css, ctx);
-        self.walk_children(&nested_lists, ctx);
+        self.walk_children(&children[split..], ctx);
+
+        // Keep the marker on the leading paragraph only, never on a nested list.
+        if let Some(first) = self.blocks.get_mut(start)
+            && first.kind == BlockKind::Paragraph
+        {
+            first.kind = BlockKind::ListItem {
+                ordered: ctx.ordered_list,
+                index,
+                depth: ctx.list_depth.saturating_sub(1),
+            };
+            first.style.first_line_indent = false;
+        }
     }
 
     fn handle_figure(&mut self, figure_id: NodeId, css: CssProps, ctx: InheritedContext) {
         let mut media: Option<(NodeId, &'static str)> = None;
         let mut caption: Option<String> = None;
 
-        let mut stack = vec![(figure_id, 0usize)];
-        while let Some((id, d)) = stack.pop() {
-            if id != figure_id {
-                match self.dom.node(id).tag_name() {
-                    Some("img") if media.is_none() => media = Some((id, "img")),
-                    Some("svg") if media.is_none() => {
-                        media = Some((id, "svg"));
-                        continue;
+        // Layout places an attached caption below its image. Keep leading captions in order.
+        for &id in &self.dom.node(figure_id).children {
+            let node = self.dom.node(id);
+            match node.tag_name() {
+                Some("img") if media.is_none() => media = Some((id, "img")),
+                Some("svg") if media.is_none() => media = Some((id, "svg")),
+                Some("figcaption") if media.is_some() && caption.is_none() => {
+                    if node
+                        .children
+                        .iter()
+                        .any(|&c| self.dom.node(c).tag_name().is_some())
+                    {
+                        return self.walk_container(figure_id, ctx);
                     }
-                    Some("figcaption") => {
-                        let cap = collapse_inline_ws(&self.dom.collect_text(id, 16))
-                            .trim()
-                            .to_string();
-                        if !cap.is_empty() {
-                            caption = Some(cap);
-                        }
-                        continue;
+                    let text = collapse_inline_ws(&self.dom.collect_text(id, 16));
+                    if !text.trim().is_empty() {
+                        caption = Some(text.trim().to_string());
                     }
-                    _ => {}
                 }
-            }
-            if d < 12 {
-                for &c in self.dom.node(id).children.iter().rev() {
-                    stack.push((c, d + 1));
-                }
+                None if matches!(&node.data, NodeData::Comment) => {}
+                None if matches!(&node.data, NodeData::Text(t) if t.trim().is_empty()) => {}
+                _ => return self.walk_container(figure_id, ctx),
             }
         }
 
@@ -1054,6 +1058,7 @@ fn is_block_tag(tag: &str) -> bool {
             | "dt"
             | "dd"
             | "figure"
+            | "figcaption"
             | "hr"
             | "table"
     )
