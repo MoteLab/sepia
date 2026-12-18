@@ -1,0 +1,13 @@
+[package]
+name = "sepia-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sepia-core.workspace = true
+sepia-layout.workspace = true
+swash.workspace = true
+
+[dev-dependencies]
+png.workspace = true

@@ -1,0 +1,15 @@
+Chapter 1: On Quiet Typography
+
+Good typography is invisible until it fails. When you sit down with a well-set book, the eye glides across each line without noticing the quiet geometry holding the page together: generous margins, steady rhythm, balanced word spacing, and a typeface whose counters remain open even at modest sizes.
+
+"A reader should never have to fight the container," she remarked, tapping the edge of the notebook. "Whether the text is set in Literata, Georgia, or a warm serif tuned for screens, every line break should feel intentional—never cramped, never stranded."
+
+Consider the ordinary hazards of English prose: long compound words such as internationalization or counter-revolutionaries, hyphenated phrases, nested quotations ('like this inner remark'), em-dashes—which should not leave awkward gaps—and ellipses... All of them test how gracefully a layout engine measures runs, handles line breaking, and paginates paragraphs without splitting a single line in half across a page boundary.
+
+Chapter 2: Rhythm, Contrast, and Patience
+
+On desktop monitors ranging from standard 100% scaling to crisp 200% HiDPI panels, pixel alignment matters just as much as font design. A bitmap blitted at a fractional scale quickly turns crisp stems muddy. Aligning layout metrics to physical pixels and caching rasterized glyphs keeps frame times low while preserving the quiet clarity of printed paper.
+
+When the reader resizes the window or bumps the font size from 18px to 22px, the book must not lose its place. By anchoring position to stable UTF-8 byte offsets within normalized semantic blocks, the viewport can reflow on demand and return immediately to the exact sentence where the reader paused.
+
+And when nothing is changing—no page turns, no resizes, no searches—a truly lightweight reader does nothing at all. Zero polling, zero idle redraws, and a calm surface waiting for the next keystroke.

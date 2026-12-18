@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sepia-core",
+    "crates/sepia-layout",
+    "crates/sepia-render",
+    "crates/sepia-app",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sepia-core = { path = "crates/sepia-core" }
+sepia-layout = { path = "crates/sepia-layout" }
+sepia-render = { path = "crates/sepia-render" }
+
+cpui = "0.4"
+parley = { version = "0.14", features = ["complex-scripts"] }
+fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
+swash = "0.2"
+crossbeam-channel = "0.5"
+unicode-segmentation = "1.12"
+png = "0.17"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
