@@ -18,12 +18,10 @@ fn input_to_paint() {
         .prefix("frame-bench-")
         .tempdir_in(&target)
         .unwrap();
-    let progress = run.path().join("progress.json");
-    let mut app = SepiaApp::from_epub_path(
-        &target.join("samples/mixed.epub"),
-        Some(JsonProgressStore::new(progress)),
-    )
-    .unwrap();
+    let progress = JsonProgressStore::new(run.path().join("progress.json"));
+    let mut app =
+        SepiaApp::from_epub_path(&target.join("samples/mixed.epub"), Some(progress.clone()))
+            .unwrap();
     assert!(app.frame_log.is_some(), "set SEPIA_FRAME_LOG=1");
     let wakes = attach_worker(&mut app);
     let mut ctx = Context::new(Theme::light());
@@ -35,7 +33,7 @@ fn input_to_paint() {
         let page = app.worker_rx.as_ref().unwrap().try_recv().unwrap();
         app.apply_result(page);
         assert_eq!(app.stale_drops, 0);
-        assert!(!app.progress_error && app.page_bitmap.is_some());
+        assert!(!app.progress_error() && app.page_bitmap.is_some());
         let painted = ctx.frame(&mut surface, app);
         assert!(painted.drawn && painted.repaint);
         // Collect the completed paint via the one follow-up frame requested by FrameLog.
@@ -68,6 +66,11 @@ fn input_to_paint() {
         assert_ne!(app.typography.font_size, old_size);
         assert_eq!(app.session.current_anchor, anchor);
     }
+
+    drop(app);
+    let saved = progress.load_all().unwrap();
+    assert_eq!(saved.books.len(), 1);
+    assert_eq!(saved.books.values().next().unwrap().anchor, anchor);
 
     for (action, samples) in [("Turn", turns), ("FontSize", font_sizes)] {
         let mut measured = samples.into_iter().skip(4).collect::<Vec<_>>();

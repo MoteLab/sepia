@@ -1,4 +1,5 @@
 mod cover;
+mod progress;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod view;
@@ -23,6 +24,7 @@ use crate::frame_log::{Action, FrameLog, Trace};
 use crate::session::{PageTarget, ReadingSession};
 use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
 use cover::CoverLoader;
+use progress::ProgressWriter;
 use view::{DEFAULT_SIZE, EmptyWindow, MIN_SIZE};
 
 struct FlatTocRow {
@@ -127,9 +129,9 @@ pub(crate) struct SepiaApp {
     last_stats: RenderCacheStats,
     pub(crate) stale_drops: u64,
 
-    progress_store: Option<JsonProgressStore>,
-    last_saved_anchor: Option<(String, ReadingAnchor)>,
-    pub(crate) progress_error: bool,
+    progress: Option<ProgressWriter>,
+    restore_failed: bool,
+    close_failed: bool,
 
     worker_tx: Option<Sender<RenderRequest>>,
     pub(crate) worker_rx: Option<Receiver<RenderResult>>,
@@ -165,9 +167,9 @@ impl SepiaApp {
             last_from_cache: false,
             last_stats: RenderCacheStats::default(),
             stale_drops: 0,
-            progress_store,
-            last_saved_anchor: None,
-            progress_error: false,
+            progress: progress_store.map(ProgressWriter::new),
+            restore_failed: false,
+            close_failed: false,
             worker_tx: None,
             worker_rx: None,
         }
@@ -192,50 +194,56 @@ impl SepiaApp {
     }
 
     fn restore_saved_progress_for_active(&mut self) {
-        let Some(key) = self.active_entry().book_key.clone() else {
+        self.restore_failed = false;
+        let Some(writer) = &mut self.progress else {
             return;
         };
-        let Some(store) = &self.progress_store else {
+        let entry = &self.books[self.active_book_idx];
+        let Some(key) = &entry.book_key else {
+            writer.flush();
             return;
         };
-        let progress = store.get(&key);
-        self.progress_error = progress.is_err();
-        let Ok(Some(saved)) = progress else {
+        let Ok(saved) = writer.restore(key) else {
+            // Don't overwrite an unreadable position with a fallback first page.
+            self.restore_failed = true;
             return;
         };
-        if let Some(spine_idx) = self
-            .active_entry()
-            .book
-            .spine_index_for_href(&saved.anchor.spine_href)
+        if let Some(anchor) = saved
+            && let Some(index) = entry.book.spine_index_for_href(&anchor.spine_href)
         {
-            self.session.restore(spine_idx, saved.anchor.clone());
-            self.last_saved_anchor = Some((key, saved.anchor));
+            self.session.restore(index, anchor);
+        }
+    }
+
+    fn retry_progress(&mut self) {
+        if self.restore_failed {
+            self.restore_saved_progress_for_active();
+            if !self.restore_failed {
+                self.schedule(Action::Open);
+            }
+        } else if let Some(writer) = &self.progress {
+            writer.retry();
         }
     }
 
     fn persist_progress(&mut self) {
-        let Some(store) = &self.progress_store else {
-            return;
-        };
-        let Some(book_key) = self.active_entry().book_key.clone() else {
-            return;
-        };
-        if self.session.current_anchor.spine_href.is_empty() {
+        if self.restore_failed {
             return;
         }
-        if let Some((prev_key, prev_anchor)) = &self.last_saved_anchor
-            && prev_key == &book_key
-            && prev_anchor == &self.session.current_anchor
+        let entry = &self.books[self.active_book_idx];
+        if let Some(writer) = &mut self.progress
+            && let Some(key) = &entry.book_key
         {
-            return;
+            writer.submit(
+                key,
+                &entry.book.metadata().title,
+                &self.session.current_anchor,
+            );
         }
-        let title = self.active_entry().book.metadata().title.clone();
-        let result =
-            store.save_anchor(book_key.clone(), title, self.session.current_anchor.clone());
-        self.progress_error = result.is_err();
-        if result.is_ok() {
-            self.last_saved_anchor = Some((book_key, self.session.current_anchor.clone()));
-        }
+    }
+
+    pub(crate) fn progress_error(&self) -> bool {
+        self.restore_failed || self.progress.as_ref().is_some_and(ProgressWriter::failed)
     }
 
     fn clear_page(&mut self, error: Option<String>) {
@@ -247,7 +255,6 @@ impl SepiaApp {
     }
 
     pub(crate) fn open_epub_file(&mut self, path: &Path) {
-        self.persist_progress();
         match EpubBook::open(path) {
             Ok(epub) => {
                 let id = BookId(self.next_book_id);
@@ -267,6 +274,9 @@ impl SepiaApp {
     }
 
     fn start_worker(&mut self, waker: Waker) {
+        if let Some(writer) = &mut self.progress {
+            writer.waker = Some(waker.clone());
+        }
         let (cmd_tx, cmd_rx) = unbounded();
         let (res_tx, res_rx) = unbounded();
         spawn_render_worker(
@@ -284,6 +294,10 @@ impl SepiaApp {
     }
 
     fn schedule_input(&mut self, action: Action, queued: Trace) {
+        // Explicit navigation supersedes the fallback used after a failed restore.
+        if matches!(action, Action::Turn | Action::Jump) {
+            self.restore_failed = false;
+        }
         if let Some(log) = &mut self.frame_log {
             log.schedule(action, queued);
         }
@@ -368,12 +382,12 @@ impl SepiaApp {
         if index == self.active_book_idx || index >= self.books.len() {
             return;
         }
-        self.persist_progress();
         self.active_book_idx = index;
         self.activate_book();
     }
 
     fn activate_book(&mut self) {
+        self.close_failed = false;
         self.cover.reset();
         self.clear_page(None);
         let book = &self.books[self.active_book_idx].book;
@@ -517,30 +531,24 @@ impl SepiaApp {
     }
 }
 
-impl Drop for SepiaApp {
-    fn drop(&mut self) {
-        self.persist_progress();
-    }
-}
-
 impl App for SepiaApp {
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.persist_progress();
-        true
+        self.close_failed = self.progress.as_ref().is_some_and(|writer| !writer.flush());
+        !self.close_failed
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
+        // A page that finished while close_requested was flushing never reached the reader.
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
         if self.worker_tx.is_none() {
             self.start_worker(app.waker());
         }
 
         while let Some(res) = self.worker_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.apply_result(res);
-        }
-
-        if app.windows().is_empty() {
-            self.persist_progress();
-            app.quit();
         }
     }
 

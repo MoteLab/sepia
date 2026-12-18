@@ -213,12 +213,12 @@ fn unreadable_progress_warns_without_interrupting_reading_or_overwriting_on_drop
     samples[0].book_key = Some("first".into());
     let mut app = SepiaApp::from_samples(samples, Some(JsonProgressStore::new(&path)));
     app.restore_saved_progress_for_active();
-    assert!(app.progress_error);
+    assert!(app.progress_error());
     let _wakes = attach_worker(&mut app);
     app.set_viewport((620, 560), 1.0);
     render(&mut app);
     assert!(app.page_bitmap.is_some());
-    assert!(app.progress_error);
+    assert!(app.progress_error());
     drop(app);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
     std::fs::remove_file(path).unwrap();
@@ -518,4 +518,83 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     app.navigate_toc_row(2);
     render(&mut app);
     assert_eq!(app.session.spine_index, 2);
+}
+
+#[test]
+fn failed_restore_does_not_replace_existing_progress_with_the_first_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonProgressStore::new(dir.path().join("progress.json"));
+    let mut samples = load_samples();
+    let mut book = samples.swap_remove(3);
+    book.book_key = Some("first".to_owned());
+    let mut app = SepiaApp::from_samples(vec![book], Some(store.clone()));
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.0);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    let expected = app.session.current_anchor.clone();
+    assert!(app.close_requested(Window::MAIN));
+    let original = dir.path().join("original.json");
+    std::fs::rename(store.path(), &original).unwrap();
+    std::fs::write(store.path(), "damaged").unwrap();
+
+    app.activate_book();
+    app.retry_progress();
+    assert!(app.progress_error());
+    std::fs::rename(original, store.path()).unwrap();
+    render(&mut app);
+    assert_eq!(app.session.page_index, 0);
+    app.retry_progress();
+    render(&mut app);
+    assert!(!app.progress_error());
+    assert_eq!(app.session.current_anchor, expected);
+    assert_eq!(store.get("first").unwrap().unwrap().anchor, expected);
+}
+
+#[test]
+fn switching_books_flushes_only_adopted_anchors_and_close_offers_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonProgressStore::new(dir.path().join("progress.json"));
+    let mut samples = load_samples();
+    samples[0].book_key = Some("a".into());
+    samples[3].book_key = Some("b".into());
+    let mut app = SepiaApp::from_samples(samples, Some(store.clone()));
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.0);
+    render(&mut app);
+    let first = app.session.current_anchor.clone();
+    app.turn_page(1);
+    let late = request(&mut app);
+    app.switch_sample(3);
+    app.apply_result(late);
+    assert_eq!(app.stale_drops, 1);
+    assert_eq!(store.get("a").unwrap().unwrap().anchor, first);
+    app.stale_drops = 0;
+    render(&mut app);
+    for _ in 0..3 {
+        app.turn_page(1);
+        render(&mut app);
+    }
+    let second = app.session.current_anchor.clone();
+    app.switch_sample(0);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor, first);
+    app.switch_sample(3);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor, second);
+
+    let original = dir.path().join("previous.json");
+    std::fs::rename(store.path(), &original).unwrap();
+    std::fs::write(store.path(), "damaged").unwrap();
+    app.turn_page(-1);
+    render(&mut app);
+    let latest = app.session.current_anchor.clone();
+    assert!(!app.close_requested(Window::MAIN));
+    assert!(app.progress_error());
+    assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "damaged");
+    std::fs::rename(original, store.path()).unwrap();
+    assert!(app.close_requested(Window::MAIN));
+    assert_eq!(store.get("b").unwrap().unwrap().anchor, latest);
+    assert_eq!(store.get("a").unwrap().unwrap().anchor, first);
 }
