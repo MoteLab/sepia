@@ -2472,6 +2472,7 @@ dependencies = [
  "sepia-epub",
  "sepia-layout",
  "sepia-render",
+ "tempfile",
  "zip",
 ]
 
@@ -3715,6 +3716,16 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "zip",
+]
 
 [[package]]
 name = "yazi"
