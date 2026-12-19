@@ -167,6 +167,12 @@ impl Library {
                 ],
                 |row| row.get(0),
             )?;
+            // The shelf opens by path. If that path now contains a different
+            // edition, keep its previous state without a second misleading tile.
+            tx.execute(
+                "UPDATE books SET on_shelf=0 WHERE path=? AND id<>? AND on_shelf=1",
+                params![file.path, id],
+            )?;
             tx.commit()?;
             Ok(LibraryId(id))
         })

@@ -9,6 +9,7 @@ CREATE TABLE books (
     full_hash BLOB UNIQUE,
     CHECK ((quick_hash IS NULL) = (full_hash IS NULL))
 );
+CREATE INDEX books_path ON books(path);
 CREATE INDEX books_quick ON books(quick_hash);
 -- Only imported progress lacks a verified identity. A path can subsequently
 -- refer to any number of different editions, each retaining its own state.
@@ -31,7 +32,7 @@ CREATE TABLE reading_state (
 );
 
 CREATE TABLE bookmarks (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     spine_href TEXT NOT NULL,
     block_index INTEGER NOT NULL,

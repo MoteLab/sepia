@@ -1889,9 +1889,11 @@ fn independent_preference_edits_merge_without_touching_legacy_or_window_state() 
 }
 
 fn write_library_book(path: &Path) {
+    let cover = images::make_png(360, 512, [24, 64, 88, 255]).unwrap();
     let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
         <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>海边手记</dc:title><dc:creator>陈小溪</dc:creator></metadata>
         <manifest>
+            <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
             <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
             <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
         </manifest>
@@ -1906,6 +1908,7 @@ fn write_library_book(path: &Path) {
         &[
             ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
             ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
             ("OEBPS/a.xhtml", b"<html><body><p>Intro</p></body></html>"),
             ("OEBPS/b.xhtml", body.as_bytes()),
         ],
@@ -1992,6 +1995,35 @@ fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_js
 }
 
 #[test]
+fn empty_shelf_opens_sample_without_registering_it_as_a_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.library_dir = Some(dir.path().to_owned());
+    app.shelf = Some(view::Shelf::default());
+    attach_worker(&mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "打开 EPUB").is_some());
+    click_control(&mut ctx, "试读样本");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert!(app.is_sample_mode);
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert!(app.page_bitmap.is_some());
+    assert!(app.library.as_ref().unwrap().flush());
+    assert!(
+        sepia_storage::Library::open(dir.path())
+            .unwrap()
+            .shelf()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
     let dir = tempfile::tempdir().unwrap();
@@ -2006,6 +2038,11 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     ctx.frame(&mut surface, &mut app);
     assert!(app.library.as_ref().unwrap().flush());
     ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    let db = sepia_storage::Library::open(dir.path()).unwrap();
+    let thumbnail = db.thumbnail(db.shelf().unwrap()[0].id).unwrap().unwrap();
+    assert_eq!((thumbnail.width, thumbnail.height), (180, 256));
+    assert_eq!(thumbnail.rgba.len(), 180 * 256 * 4);
     let tree = ctx.accessibility();
     let (id, _) = tree
         .nodes

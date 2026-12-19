@@ -101,6 +101,9 @@ fn renamed_book_keeps_progress_but_same_edges_do_not_share_state_or_weights() {
     );
     let other = register(&mut db, &moved);
     assert_ne!(id, other);
+    let shelf = db.shelf().unwrap();
+    assert_eq!(shelf.len(), 1);
+    assert_eq!(shelf[0].id, other);
     assert!(db.position(other).unwrap().is_none());
     assert!(db.weights(other, 3).unwrap().is_none());
     assert!(db.preview(&Probe::open(&moved).unwrap()).unwrap().is_none());
@@ -200,5 +203,34 @@ fn removing_shelf_entry_preserves_source_bookmarks_and_progress() {
     assert_eq!(marks[0].anchor, a);
     db.delete_bookmark(id, marks[0].id).unwrap();
     assert!(db.bookmarks(id).unwrap().is_empty());
+    // A second window may still display the deleted row.
+    db.bookmark(id, &a, "重新收藏", "新摘录").unwrap();
+    db.delete_bookmark(id, marks[0].id).unwrap();
+    assert_eq!(db.bookmarks(id).unwrap()[0].chapter, "重新收藏");
     assert_eq!(db.position(id).unwrap().unwrap().anchor, a);
+}
+
+#[test]
+fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
+    use std::collections::BTreeMap;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original: BTreeMap<String, i32> = (0..8).map(|i| (format!("field{i}"), 0)).collect();
+    fs::write(&path, "other_version = 27\n").unwrap();
+    let gate = Barrier::new(original.len());
+    std::thread::scope(|s| {
+        for field in original.keys() {
+            s.spawn(|| {
+                let mut edit = original.clone();
+                edit.insert(field.clone(), 1);
+                gate.wait();
+                config::save(&path, &original, &edit).unwrap();
+            });
+        }
+    });
+    let all: BTreeMap<String, i32> = config::read(&path).unwrap();
+    for key in original.keys() {
+        assert_eq!(all[key], 1);
+    }
+    assert_eq!(all["other_version"], 27);
 }

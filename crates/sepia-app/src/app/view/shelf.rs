@@ -12,6 +12,7 @@ use crate::app::library::Client;
 pub(crate) struct Shelf {
     books: Vec<ShelfBook>,
     loading: Option<Receiver<Vec<ShelfBook>>>,
+    removing: bool,
     query: String,
     sort: usize,
     filtered: Vec<usize>,
@@ -21,6 +22,7 @@ pub(crate) struct Shelf {
 
 impl Shelf {
     pub(in crate::app) fn refresh(&mut self, client: &Client, remove: Option<LibraryId>) {
+        self.removing = remove.is_some();
         self.loading = Some(client.shelf(remove));
     }
 
@@ -49,13 +51,16 @@ impl Shelf {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ui: &mut Ui<'_>) {
         if let Some(rx) = &self.loading
             && let Ok(books) = rx.try_recv()
         {
             self.books = books;
             self.loading = None;
             self.filter();
+            if std::mem::take(&mut self.removing) {
+                ui.toast("已从书架移除，原文件和阅读记录已保留");
+            }
         }
         self.pending.retain(|&id, rx| {
             if let Ok(cover) = rx.try_recv() {
@@ -150,7 +155,7 @@ impl Shelf {
         self.covers.retain(|id, _| visible.contains(id));
         if let Some(id) = remove {
             self.refresh(client, Some(id));
-            ui.toast("已从书架移除，原文件和阅读记录已保留");
+            return None;
         }
         open
     }
@@ -241,7 +246,7 @@ impl SepiaApp {
     pub(super) fn shelf_window(&mut self, ui: &mut Ui<'_>) {
         let Some(shelf) = &mut self.shelf else { return };
         let Some(client) = &self.library else { return };
-        shelf.poll();
+        shelf.poll(ui);
         let width = ui.window_size().0;
         let pad = if width < 620. { 16. } else { 36. };
         let mut open = None;
@@ -351,6 +356,9 @@ impl SepiaApp {
         }
         if let Some(path) = open {
             self.open_epub_file(&path);
+        }
+        if self.shelf.is_none() || self.notice.is_some() {
+            ui.waker().wake();
         }
         ui.set_title(self.window_title());
     }
