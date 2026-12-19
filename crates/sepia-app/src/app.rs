@@ -1,19 +1,22 @@
 mod cover;
 mod progress;
+mod settings;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) mod toc;
 pub(crate) mod view;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Frame, Options, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use directories::ProjectDirs;
 use sepia_core::{
     BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, ThemeKind, TocItem,
-    TypographyConfig, book_key_for_path,
+    book_key_for_path,
 };
 use sepia_epub::EpubBook;
 use sepia_layout::LayoutParams;
@@ -27,7 +30,10 @@ use crate::session::{PageTarget, ReadingSession};
 use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
 use cover::CoverLoader;
 use progress::ProgressWriter;
+use settings::{Settings, SettingsFile};
+use view::SettingsView;
 use view::{DEFAULT_SIZE, EmptyWindow, MIN_SIZE};
+use window::{TITLE, Windows};
 
 struct FlatTocRow {
     depth: u8,
@@ -38,11 +44,6 @@ struct FlatTocRow {
 }
 
 impl FlatTocRow {
-    fn selected(&self, session: &ReadingSession) -> bool {
-        self.spine_index == Some(session.spine_index)
-            && (self.fragment.is_none() || self.fragment == session.current_anchor.element_id)
-    }
-
     fn is_group(&self) -> bool {
         self.spine_index.is_none() && self.href.trim().is_empty() && self.fragment.is_none()
     }
@@ -74,6 +75,7 @@ pub(crate) struct BookEntry {
     book_key: Option<String>,
     pub(crate) book: Arc<dyn BookSource>,
     flat_toc: Vec<FlatTocRow>,
+    toc_by_spine: Arc<[toc::ChapterToc]>,
     prefix: Vec<u64>,
     accuracy: Accuracy,
     painted: bool,
@@ -88,6 +90,7 @@ impl BookEntry {
     ) -> Self {
         let mut flat_toc = Vec::new();
         flatten_toc(book.toc(), 0, &mut flat_toc);
+        let toc_by_spine = toc::index(&flat_toc, book.spine().len());
         let chapter_weights = book.estimated_chapter_weights();
         // In a single chapter its weight cancels out of every fraction.
         let accuracy = if chapter_weights.len() < 2 {
@@ -101,6 +104,7 @@ impl BookEntry {
             book_key,
             book,
             flat_toc,
+            toc_by_spine,
             prefix: Self::prefix_sums(chapter_weights),
             accuracy,
             painted: false,
@@ -137,9 +141,10 @@ pub(crate) struct SepiaApp {
     next_book_id: u64,
     is_sample_mode: bool,
 
-    pub(crate) typography: TypographyConfig,
-    theme: ThemeKind,
-    mode: ReadingMode,
+    pub(crate) settings: Settings,
+    settings_file: Option<SettingsFile>,
+    windows: Windows,
+    notice: Option<&'static str>,
     pub(crate) session: ReadingSession,
     chapter_title: String,
     pub(crate) frame_log: Option<FrameLog>,
@@ -151,11 +156,13 @@ pub(crate) struct SepiaApp {
     after_paint: Option<Plan>,
     cover: CoverLoader,
     show_toc: bool,
-    show_settings: bool,
+    settings_view: SettingsView,
     pub(crate) status_error: Option<String>,
 
     /// Cached CPUI Bitmap reused verbatim across idle frames.
     pub(crate) page_bitmap: Option<Bitmap>,
+    page_revision: u64,
+    page_clip_left: f32,
     last_layout_us: u64,
     last_render_us: u64,
     last_layout_reused: bool,
@@ -184,9 +191,10 @@ impl SepiaApp {
             active_book_idx: 0,
             next_book_id,
             is_sample_mode: true,
-            typography: TypographyConfig::default(),
-            theme: ThemeKind::Sepia,
-            mode: ReadingMode::default(),
+            settings: Settings::default(),
+            settings_file: None,
+            windows: Windows::default(),
+            notice: None,
             chapter_title: initial_title,
             frame_log: FrameLog::from_env(),
             viewport_phys: (0, 0),
@@ -196,9 +204,11 @@ impl SepiaApp {
             after_paint: None,
             cover: CoverLoader::default(),
             show_toc: false,
-            show_settings: false,
+            settings_view: SettingsView::default(),
             status_error: None,
             page_bitmap: None,
+            page_revision: 0,
+            page_clip_left: 0.0,
             last_layout_us: 0,
             last_render_us: 0,
             last_layout_reused: false,
@@ -363,6 +373,7 @@ impl SepiaApp {
                 .and_then(|log| log.dispatch(request_id)),
             book_id: entry.id,
             book: Arc::clone(&entry.book),
+            toc_by_spine: Arc::clone(&entry.toc_by_spine),
             spine_index: self.session.spine_index,
             layout_generation: self.session.gens.layout,
             paint_generation: self.session.gens.paint,
@@ -370,11 +381,14 @@ impl SepiaApp {
                 viewport_width_px: w,
                 viewport_height_px: h,
                 scale_factor: self.scale_factor,
-                typography: self.typography.clone(),
+                typography: self
+                    .settings
+                    .page_typography(self.show_toc, (w, h), self.scale_factor),
             },
-            palette: self.theme.palette(),
-            mode: self.mode.effective(w, self.scale_factor),
+            palette: self.settings.theme.palette(),
+            mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
+            scroll_anchor_delta: self.session.scroll_anchor_delta(),
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         });
@@ -400,7 +414,11 @@ impl SepiaApp {
             log.accept(&mut res);
         }
         self.status_error = None;
-        self.session.adopt(&res);
+        let mode = self
+            .settings
+            .mode
+            .effective(self.viewport_phys.0, self.scale_factor);
+        self.session.adopt(&res, mode);
         self.presented = Some(res.request_id);
         if !res.chapter_title.is_empty() {
             self.chapter_title = res.chapter_title;
@@ -411,6 +429,7 @@ impl SepiaApp {
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
+        self.page_revision = res.request_id;
         let persist_start = self.frame_log.as_ref().map(|_| Instant::now());
         self.persist_progress();
         if let (Some(log), Some(start)) = (&mut self.frame_log, persist_start) {
@@ -492,10 +511,10 @@ impl SepiaApp {
     }
 
     fn set_theme(&mut self, theme: ThemeKind) {
-        if self.theme == theme {
+        if self.settings.theme == theme {
             return;
         }
-        self.theme = theme;
+        self.settings.theme = theme;
         // Theme change ONLY bumps paint_generation — layout is reused verbatim.
         self.session.gens.bump_paint();
         self.session.pending_prefetch_dir = 0;
@@ -503,8 +522,8 @@ impl SepiaApp {
     }
 
     fn set_mode(&mut self, mode: ReadingMode) {
-        if self.mode != mode {
-            self.mode = mode;
+        if self.settings.mode != mode {
+            self.settings.mode = mode;
             self.request_reflow(Action::Reflow);
         }
     }
@@ -528,39 +547,39 @@ impl SepiaApp {
     }
 
     fn adjust_font_size(&mut self, delta: f32) {
-        let next = (self.typography.font_size + delta).clamp(12.0, 36.0);
-        if (next - self.typography.font_size).abs() < 0.01 {
+        let next = (self.settings.typography.font_size + delta).clamp(12.0, 36.0);
+        if (next - self.settings.typography.font_size).abs() < 0.01 {
             return;
         }
-        self.typography.font_size = next;
+        self.settings.typography.font_size = next;
         self.request_reflow(Action::FontSize);
     }
 
     fn adjust_line_height(&mut self, next: f32) {
         let clamped = (next * 20.0).round() / 20.0;
         let clamped = clamped.clamp(1.2, 2.2);
-        if (clamped - self.typography.line_height_ratio).abs() < 0.005 {
+        if (clamped - self.settings.typography.line_height_ratio).abs() < 0.005 {
             return;
         }
-        self.typography.line_height_ratio = clamped;
+        self.settings.typography.line_height_ratio = clamped;
         self.request_reflow(Action::Reflow);
     }
 
     fn adjust_margin_x(&mut self, next: f32) {
         let clamped = next.clamp(16.0, 160.0).round();
-        if (clamped - self.typography.margin_x).abs() < 0.5 {
+        if (clamped - self.settings.typography.margin_x).abs() < 0.5 {
             return;
         }
-        self.typography.margin_x = clamped;
+        self.settings.typography.margin_x = clamped;
         self.request_reflow(Action::Reflow);
     }
 
     fn adjust_margin_y(&mut self, next: f32) {
         let clamped = next.clamp(16.0, 100.0).round();
-        if (clamped - self.typography.margin_y).abs() < 0.5 {
+        if (clamped - self.settings.typography.margin_y).abs() < 0.5 {
             return;
         }
-        self.typography.margin_y = clamped;
+        self.settings.typography.margin_y = clamped;
         self.request_reflow(Action::Reflow);
     }
 
@@ -643,17 +662,23 @@ impl SepiaApp {
 }
 
 impl App for SepiaApp {
-    fn close_requested(&mut self, _window: Window) -> bool {
+    fn close_requested(&mut self, window: Window) -> bool {
+        self.save_settings();
+        if self.windows.is_settings(window) {
+            self.settings_view.dismiss();
+            return true;
+        }
         self.close_failed = self.progress.as_ref().is_some_and(|writer| !writer.flush());
         !self.close_failed
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         // A page that finished while close_requested was flushing never reached the reader.
-        if app.windows().is_empty() {
+        if !self.windows.reader_open(app) {
             app.quit();
             return;
         }
+        self.finish_window_change(app);
         self.start_after_paint();
         if self.worker_tx.is_none() {
             self.start_worker(app.waker());
@@ -667,6 +692,20 @@ impl App for SepiaApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.draw(ui);
     }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag == view::PAGE
+            && let Some(page) = &self.page_bitmap
+        {
+            // The drawer covers the page up to this edge. Its own damage
+            // exposes the strip we need to repaint as it slides back.
+            let left = rect.x.max(self.page_clip_left);
+            let clip = Rect::new(left, rect.y, rect.right() - left, rect.h);
+            // The worker already rasterized at device resolution.
+            let (w, h) = page.size();
+            frame.pixels((rect.x, rect.y), w, h, page.rgba(), clip);
+        }
+    }
 }
 
 fn default_progress_store() -> Option<JsonProgressStore> {
@@ -679,7 +718,7 @@ pub(crate) fn load_samples() -> Vec<BookEntry> {
     let specs = [
         (BookId(1), "中文", "chinese.txt", "秋夜读书"),
         (BookId(2), "English", "english.txt", "On Quiet Typography"),
-        (BookId(3), "中英混排", "mixed.txt", "Sepia v0.1 混排测试"),
+        (BookId(3), "中英混排", "mixed.txt", "Sepia 混排测试"),
         (
             BookId(4),
             "超长段落",
@@ -726,36 +765,28 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
         .or_else(default_progress_store);
 
     if cli.empty_window {
-        let options = Options::new("Sepia v0.1 — 空窗基线")
+        let options = Options::new(format!("{TITLE} — 空窗基线"))
             .size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
             .min_size(MIN_SIZE.0, MIN_SIZE.1)
             .centered();
         return cpui::run(options, EmptyWindow);
     }
 
-    let (title, app) = if let Some(path) = cli.epub_path.as_deref() {
+    let mut app = if let Some(path) = cli.epub_path.as_deref() {
         match SepiaApp::from_epub_path(path, progress_store.clone()) {
-            Ok(app) => {
-                let win_title = format!("Sepia — {}", app.active_entry().book.metadata().title);
-                (win_title, app)
-            }
+            Ok(app) => app,
             Err(err) => {
                 eprintln!("打开 EPUB 失败 ({}): {err}", path.display());
                 let mut app = SepiaApp::from_samples(load_samples(), progress_store);
                 app.clear_page(Some(format!("无法打开 {}：{err}", path.display())));
-                ("Sepia v0.1".to_string(), app)
+                app
             }
         }
     } else {
-        (
-            "Sepia v0.1 — 轻量桌面 EPUB 阅读器".to_string(),
-            SepiaApp::from_samples(load_samples(), progress_store),
-        )
+        SepiaApp::from_samples(load_samples(), progress_store)
     };
-
-    let options = Options::new(title)
-        .size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-        .min_size(MIN_SIZE.0, MIN_SIZE.1)
-        .centered();
-    cpui::run(options, app)
+    if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
+        app.load_settings(dirs.config_dir().join("settings.json"));
+    }
+    cpui::run(app.window_options(), app)
 }

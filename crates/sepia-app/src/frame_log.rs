@@ -180,6 +180,16 @@ impl FrameLog {
             }
         }
         self.frame = ui.elapsed();
+        // The settings window has its own frame clock. A change made there
+        // may have arrived long after the previous reader frame.
+        if let Some(trace) = &mut self.pending
+            && matches!(
+                trace.action,
+                Action::Theme | Action::FontSize | Action::Reflow
+            )
+        {
+            trace.input_frame = self.frame.saturating_sub(trace.input.elapsed());
+        }
     }
 
     pub fn input(&mut self, action: Action) -> Box<RequestTiming> {

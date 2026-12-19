@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::tests::{attach_worker, click_button, request};
+use crate::app::tests::{attach_worker, click_control, request};
 use crate::app::{SepiaApp, load_samples};
 use crate::session::PageTarget;
 use cpui::{Context, Offscreen, Theme};
@@ -126,7 +126,7 @@ fn switching_books_in_a_later_layout_pass_does_not_report_a_paint() {
 
     // CPUI processes the key first and the accessibility click in a later pass.
     ctx.input.keys.push(cpui::Key::Escape);
-    click_button(&mut ctx, "English");
+    click_control(&mut ctx, "English");
     ctx.frame(&mut surface, &mut app);
     assert_eq!(app.active_book_idx, 1);
     assert!(app.page_bitmap.is_none());

@@ -1,17 +1,39 @@
-use cpui::{App, Color, FileDialog, Key, Scrollbar, Theme, Ui};
-use sepia_core::{ThemeKind, TypographyConfig};
+mod contents;
+mod settings;
+mod theme_tile;
 
-use super::{Accuracy, SepiaApp};
+pub(super) use settings::SettingsView;
+
+use cpui::{
+    App, Button, Color, Element, Font, FontWeight, Gradient, IconName, Key, Motion, Place, Rect,
+    Theme, Ui,
+};
+use sepia_core::ThemeKind;
+
+use super::{Accuracy, SepiaApp, settings::TocLayout};
 use crate::frame_log::Action;
 use crate::presentation::ReadingMode;
 use crate::session::PageTarget;
 
-const TOOLBAR_H: f32 = 44.0;
-pub(crate) const STATUSBAR_H: f32 = 30.0;
-const TOC_DRAWER_W: f32 = 272.0;
-const SETTINGS_PANEL_W: f32 = 252.0;
+const INSET: f32 = 6.0;
+pub(super) const PAGE: u32 = 1;
+const TOOLBAR_H: f32 = 40.0;
+pub(crate) const STATUSBAR_H: f32 = 26.0;
 pub(crate) const DEFAULT_SIZE: (f32, f32) = (1040.0, 760.0);
 pub(crate) const MIN_SIZE: (f32, f32) = (520.0, 420.0);
+
+/// Snap the remaining distance to device pixels. At fractional DPI this
+/// preserves the final glyph positions for the entire slide.
+fn transition(ui: &mut Ui<'_>, key: &'static str, show: bool, length: f32) -> f32 {
+    let fraction = ui.animate_with(key, f32::from(show), Motion::new(0.2).ease_in_out());
+    let scale = ui.scale_factor();
+    let remaining = ((1.0 - fraction) * length * scale).round();
+    if remaining >= (length * scale).round() {
+        0.0
+    } else {
+        length - remaining / scale
+    }
+}
 
 pub(crate) fn initial_client_size(work_width: f32, work_height: f32) -> (f32, f32) {
     (
@@ -24,7 +46,7 @@ pub(crate) fn initial_client_size(work_width: f32, work_height: f32) -> (f32, f3
     )
 }
 
-fn fit_initial_window(ui: &mut Ui<'_>) {
+pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
     if !ui.local_mut("first_frame", || true, std::mem::take) || ui.window_maximized() {
         return;
     }
@@ -44,272 +66,51 @@ fn fit_initial_window(ui: &mut Ui<'_>) {
 }
 
 impl SepiaApp {
-    fn toolbar(&mut self, ui: &mut Ui<'_>, compact: bool) {
-        if reader_button(ui, "目录", self.show_toc) {
-            self.show_toc = !self.show_toc;
-        }
-        if reader_button(ui, "打开", false) {
-            ui.show_file_dialog(
-                "open-epub",
-                FileDialog::open_file()
-                    .title("打开 EPUB 电子书")
-                    .filter("EPUB 电子书", &["epub"]),
-            );
-        }
-
-        if self.is_sample_mode {
-            if compact {
-                let items: Vec<(usize, String)> = self
-                    .books
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| (i, b.label.clone()))
-                    .collect();
-                let refs: Vec<(usize, &str)> =
-                    items.iter().map(|(i, s)| (*i, s.as_str())).collect();
-                let mut index = self.active_book_idx;
-                if ui.select(&mut index, &refs).small().changed() {
-                    release_pointer_focus(ui);
-                    self.switch_sample(index);
-                }
-            } else {
-                for idx in 0..self.books.len() {
-                    let label = self.books[idx].label.clone();
-                    if reader_button(ui, &label, idx == self.active_book_idx) {
-                        self.switch_sample(idx);
-                    }
-                }
-            }
-        } else {
-            let book_title = self.active_entry().book.metadata().title.clone();
-            ui.text(book_title).font_bold().truncate();
-            if !compact
-                && !self.chapter_title.is_empty()
-                && self.chapter_title != self.active_entry().book.metadata().title
-            {
-                ui.text("·").muted();
-                ui.text(&self.chapter_title).muted().truncate();
-            }
-        }
-
-        ui.spacer();
-        if reader_button(ui, "A-", false) {
-            self.adjust_font_size(-2.0);
-        }
-        ui.text(format_args!("{:.0}px", self.typography.font_size));
-        if reader_button(ui, "A+", false) {
-            self.adjust_font_size(2.0);
-        }
-
-        if !compact {
-            for theme in ThemeKind::ALL {
-                if reader_button(ui, theme.label(), theme == self.theme) {
-                    self.set_theme(theme);
-                }
-            }
-        }
-
-        if reader_button(ui, "排版", self.show_settings) {
-            self.show_settings = !self.show_settings;
-        }
-    }
-
-    fn toc_drawer(&mut self, ui: &mut Ui<'_>, panel_bg: Color, height: f32) {
-        let entry = &self.books[self.active_book_idx];
-        let metadata = entry.book.metadata();
-        let author = metadata.authors.join(" / ");
-        let cover = self
-            .cover
-            .thumbnail(&entry.book, &self.scheduler, ui.waker());
-        let rows = &entry.flat_toc;
-        let chapter_count = entry.book.spine().len();
-        let mut clicked_row = None;
-
-        ui.column()
-            .w(TOC_DRAWER_W)
-            .h(height)
-            .p(12)
-            .gap(10)
-            .bg(panel_bg)
-            .children(|ui| {
-                // Book header with optional cover thumbnail.
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if let Some(bmp) = cover {
-                        let (cw, ch) = bmp.size();
-                        let scale = (56.0 / cw.max(1) as f32).min(80.0 / ch.max(1) as f32);
-                        let dw = (cw as f32 * scale).max(28.0);
-                        let dh = (ch as f32 * scale).max(40.0);
-                        ui.image(bmp).size(dw, dh).alt("书籍封面");
-                    }
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text(&metadata.title).font_bold().truncate();
-                        if !author.is_empty() {
-                            ui.text(&author).text_sm().muted().truncate();
-                        }
-                        ui.text(format_args!("共 {chapter_count} 章"))
-                            .text_sm()
-                            .muted();
-                    });
-                });
-
-                ui.sidebar_label("目录");
-
-                let row_height = 30.0 * ui.theme().text_scale;
-                ui.key(entry.id.0, |ui| {
-                    ui.list(rows.len())
-                        .row_height(row_height)
-                        .fill()
-                        .scrollbar(Scrollbar::Auto)
-                        .show(|ui, index| {
-                            let row = &rows[index];
-                            let indent = f32::from(row.depth) * 14.0;
-                            ui.row().w_fill().pl(indent).items_center().children(|ui| {
-                                if row.is_group() {
-                                    ui.text(&row.title).font_bold().truncate();
-                                    return;
-                                }
-                                let btn = ui.button(&row.title).small().w_fill();
-                                let clicked = if row.selected(&self.session) {
-                                    btn.primary().clicked()
-                                } else {
-                                    btn.ghost().clicked()
-                                };
-                                if clicked {
-                                    release_pointer_focus(ui);
-                                    clicked_row = Some(index);
-                                }
-                            });
-                        });
-                });
-            });
-
-        if let Some(row) = clicked_row {
-            self.navigate_toc_row(row);
-        }
-    }
-
-    fn settings_panel(&mut self, ui: &mut Ui<'_>, panel_bg: Color, height: f32) {
-        let mut font_size = self.typography.font_size;
-        let mut line_height = self.typography.line_height_ratio;
-        let mut margin_x = self.typography.margin_x;
-        let mut margin_y = self.typography.margin_y;
-        let mut reset_clicked = false;
-        let mut next_theme = self.theme;
-        let mut next_mode = self.mode;
-
-        ui.scroll()
-            .w(SETTINGS_PANEL_W)
-            .h(height)
-            .p(14)
-            .gap(12)
-            .bg(panel_bg)
-            .children(|ui| {
-                ui.text("阅读模式").font_bold();
-                ui.row().w_fill().gap(4).children(|ui| {
-                    for (mode, label) in ReadingMode::CHOICES {
-                        if reader_button(ui, label, mode == next_mode) {
-                            next_mode = mode;
-                        }
-                    }
-                });
-                if next_mode.effective(self.viewport_phys.0, self.scale_factor) != next_mode {
-                    ui.text("可用宽度不足，暂以单页显示").text_sm().muted();
-                }
-                ui.text("排版设置").font_bold();
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.row().w_fill().children(|ui| {
-                        ui.text("字号").text_sm();
-                        ui.spacer();
-                        ui.text(format_args!("{font_size:.0} px")).text_sm().muted();
-                    });
-                    ui.slider(&mut font_size, 12.0..=36.0).step(1.0);
-                });
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.row().w_fill().children(|ui| {
-                        ui.text("行距").text_sm();
-                        ui.spacer();
-                        ui.text(format_args!("{line_height:.2}")).text_sm().muted();
-                    });
-                    ui.slider(&mut line_height, 1.2..=2.2).step(0.05);
-                });
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.row().w_fill().children(|ui| {
-                        ui.text("左右页边距").text_sm();
-                        ui.spacer();
-                        ui.text(format_args!("{margin_x:.0} px")).text_sm().muted();
-                    });
-                    ui.slider(&mut margin_x, 16.0..=160.0).step(8.0);
-                });
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.row().w_fill().children(|ui| {
-                        ui.text("上下页边距").text_sm();
-                        ui.spacer();
-                        ui.text(format_args!("{margin_y:.0} px")).text_sm().muted();
-                    });
-                    ui.slider(&mut margin_y, 16.0..=100.0).step(8.0);
-                });
-
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("阅读主题").text_sm();
-                    ui.row().w_fill().gap(4).children(|ui| {
-                        for theme in ThemeKind::ALL {
-                            if reader_button(ui, theme.label(), theme == next_theme) {
-                                next_theme = theme;
-                            }
-                        }
-                    });
-                });
-
-                ui.spacer();
-                if reader_button(ui, "恢复默认排版", false) {
-                    reset_clicked = true;
-                }
-            });
-
-        if reset_clicked {
-            self.typography = TypographyConfig::default();
-            self.request_reflow(Action::Reflow);
-        } else {
-            if (font_size - self.typography.font_size).abs() >= 0.5 {
-                self.typography.font_size = font_size.round();
-                self.request_reflow(Action::FontSize);
-            }
-            if (line_height - self.typography.line_height_ratio).abs() >= 0.01 {
-                self.adjust_line_height(line_height);
-            }
-            if (margin_x - self.typography.margin_x).abs() >= 0.5 {
-                self.adjust_margin_x(margin_x);
-            }
-            if (margin_y - self.typography.margin_y).abs() >= 0.5 {
-                self.adjust_margin_y(margin_y);
-            }
-        }
-        self.set_mode(next_mode);
-        if next_theme != self.theme {
-            self.set_theme(next_theme);
-        }
-    }
     pub(super) fn draw(&mut self, ui: &mut Ui<'_>) {
+        self.windows.observe(ui);
+        // CPUI routes wheel notches using the global theme before building the UI.
+        ui.set_theme(reader_theme(self.settings.theme, self.settings.motion));
+        if let Some(message) = self.notice.take() {
+            ui.toast(message).warning();
+        }
+        if self.windows.is_settings(ui.window()) {
+            let previous = self.session.gens;
+            self.settings_window(ui);
+            // Holding a stepper repeats on a timer, without a new input event
+            // that would otherwise wake the reader's window.
+            if self.session.gens != previous {
+                ui.waker().wake();
+            }
+            return;
+        }
         if let Some(log) = &mut self.frame_log {
             log.begin(ui);
         }
         self.poll_calculation();
-        fit_initial_window(ui);
-
         if let Some([path]) = ui.file_dialog_result("open-epub") {
-            let chosen = path.clone();
-            self.open_epub_file(&chosen);
+            self.open_epub_file(path);
+            ui.set_title(self.window_title());
         }
-
         if ui.key_pressed(Key::Escape) {
             self.show_toc = false;
-            self.show_settings = false;
         }
+        self.reader_keys(ui);
+        self.reader_window(ui);
+        // A toolbar action in this pass can replace the book after the
+        // page was declared. Only time a bitmap that still reaches paint.
+        if self.page_bitmap.is_some()
+            && let Some(log) = &mut self.frame_log
+        {
+            log.draw_page(ui);
+        }
+        if self.session.dirty {
+            self.dispatch_render();
+        } else if self.presented.is_some() {
+            self.schedule_background(ui.waker());
+        }
+    }
 
+    fn reader_keys(&mut self, ui: &mut Ui<'_>) {
         // Once navigation resumes, Space belongs to the page even if the last
         // toolbar action was made using Tab and Enter.
         let navigation = [
@@ -349,249 +150,618 @@ impl SepiaApp {
                     }
                 }
                 Key::Up | Key::Down if self.session.scroll.is_some() => {
-                    let line = self.typography.font_size * self.typography.line_height_ratio;
+                    let line = self.settings.typography.font_size
+                        * self.settings.typography.line_height_ratio;
                     self.scroll_by(if key == Key::Up { -line } else { line });
                 }
                 Key::Left | Key::PageUp | Key::Up => self.turn_page(-1),
                 _ => self.turn_page(1),
             }
         }
+    }
 
-        let (win_w, win_h) = ui.window_size();
-        let scale = ui.scale_factor();
-        let toc_w = if self.show_toc { TOC_DRAWER_W } else { 0.0 };
-        let settings_w = if self.show_settings {
-            SETTINGS_PANEL_W
+    fn reader_window(&mut self, ui: &mut Ui<'_>) {
+        let (width, height) = ui.window_size();
+        let theme = ui.theme();
+        let toolbar_h = TOOLBAR_H.max(theme.control_height + 8.0);
+        // Progress recovery actions must remain available even with the bar hidden.
+        let status = self.settings.status_bar || self.progress_error();
+        // The status bar occupies the bottom margin. Hiding it extends the
+        // paper background without resizing or repaginating the reading surface.
+        let footer_h = STATUSBAR_H.max(theme.control_height_sm + 2.0);
+        let travel = footer_h - INSET;
+        let extension = transition(ui, "status-bar", !status, travel);
+        let opacity = 1.0 - extension / travel;
+        let gear = Rect::new(
+            width - 34.0,
+            height - footer_h - INSET * (1.0 - opacity),
+            26.0,
+            footer_h,
+        );
+        let page_top = INSET + toolbar_h;
+        let page_h = (height - page_top - footer_h).max(1.0);
+        let panel_h = toolbar_h + page_h;
+        let buttons_w = self.contents_toggle(ui, toolbar_h);
+        let inner_w = (width - 2.0 * INSET).max(1.0);
+        let sidebar_w = contents::panel_width(inner_w);
+        let visible = transition(ui, "contents", self.show_toc, sidebar_w + INSET);
+        self.page_clip_left = INSET + visible;
+        // Use the destination width once per toggle. The animation only
+        // moves the cards and never sends intermediate widths to the worker.
+        let reserved = if self.show_toc && self.settings.toc_layout == TocLayout::Reflow {
+            sidebar_w + INSET
         } else {
             0.0
         };
-        let vp_w_logical = (win_w - toc_w - settings_w).max(240.0);
-        let vp_h_logical = (win_h - TOOLBAR_H - STATUSBAR_H).max(160.0);
-        let vp_phys = (
-            (vp_w_logical * scale).round().max(1.0) as u32,
-            (vp_h_logical * scale).round().max(1.0) as u32,
-        );
-
-        self.set_viewport(vp_phys, scale);
-        let mode = self.mode.effective(vp_phys.0, scale);
-        if mode == ReadingMode::Scroll
-            && ui.input().scroll != 0.0
-            && let Some((x, y)) = ui.pointer()
-            && (toc_w..win_w - settings_w).contains(&x)
-            && (TOOLBAR_H..win_h - STATUSBAR_H).contains(&y)
-        {
-            self.scroll_by(ui.input().scroll);
-        }
-
-        let palette = self.theme.palette();
-        let page_bg = rgba_to_color(palette.bg);
-        let bar_bg = rgba_to_color(palette.bar);
-        let panel_bg = rgba_to_color(palette.panel);
-        let controls = Theme {
-            foreground: rgba_to_color(palette.fg),
-            muted_foreground: rgba_to_color(palette.muted),
-            ..if self.theme == ThemeKind::Night {
-                Theme::dark()
-            } else {
-                Theme::light()
-            }
-        }
-        .with_accent(rgba_to_color(palette.accent));
-
-        let spine_len = self.active_entry().book.spine().len();
-        let page_fraction = match self.session.scroll {
-            Some(pos) if pos.limit > 0 => f64::from(pos.offset) / f64::from(pos.limit),
-            Some(_) => 1.0,
-            None => (self.session.page_index + 1) as f64 / self.session.page_count.max(1) as f64,
+        let page_w = (inner_w - reserved).max(1.0);
+        let scale = ui.scale_factor();
+        // CPUI rounds each edge independently. Rounding the length instead
+        // can resample a whole page for a one-pixel difference at fractional DPI.
+        let span = |start: f32, length: f32| {
+            (((start + length) * scale).round() - (start * scale).round()).max(1.0) as u32
         };
-        let chapter_fraction =
-            (self.session.chunk_index as f64 + page_fraction) / self.session.chunk_count as f64;
-        let book_pct = self
-            .active_entry()
-            .progress(self.session.spine_index, chapter_fraction);
-        let estimate = if self.active_entry().accuracy == Accuracy::Estimated {
-            "约 "
-        } else {
-            ""
+        let pixels = (span(INSET + reserved, page_w), span(page_top, page_h));
+        self.set_viewport(pixels, scale);
+        let mode = self.settings.mode.effective(pixels.0, scale);
+        let radius = theme.radius_lg;
+        ui.column().fill().bg(theme.background).children(|ui| {
+            // Extend only the bottom edge of the paper behind the fading bar.
+            // The page, its clip and the background under it stay stationary.
+            ui.column()
+                .absolute()
+                .left(INSET)
+                .top(height - footer_h - radius)
+                .size(inner_w, radius + extension)
+                .rounded_b(radius)
+                .when(extension > 0.0, |row| row.bg_surface())
+                .children(|_| {});
+            // Declare the page before variable-length controls and the drawer.
+            // CPUI compares successive paint lists in tree order.
+            ui.column()
+                .absolute()
+                .left(INSET)
+                .top(INSET)
+                .size(inner_w, panel_h)
+                .rounded_lg()
+                .bg_surface()
+                .overflow_hidden()
+                .children(|ui| {
+                    ui.column()
+                        .absolute()
+                        .top(toolbar_h)
+                        .left(0)
+                        .size(inner_w, page_h)
+                        .children(|ui| self.reading_page(ui, mode, reserved, visible, gear));
+                    ui.row()
+                        .absolute()
+                        .left(0)
+                        .top(0)
+                        .size(inner_w, toolbar_h)
+                        .when(!self.settings.system_title_bar, |row| row.drag_window())
+                        .children(|_| {});
+                });
+            // Disable interactions during exit without CPUI dimming the icons
+            // on top of the transition's own opacity.
+            let sliding = Theme {
+                disabled_opacity: 1.0,
+                ..theme
+            };
+            ui.with_theme(sliding, |ui| {
+                self.contents_panel(ui, sidebar_w, visible, panel_h, toolbar_h, extension);
+                // Tab follows declaration order. Keep Open and the chapters
+                // directly after the toggle, ahead of the window buttons.
+                let start = buttons_w.max(visible + 8.0);
+                ui.key("toolbar", |ui| self.toolbar(ui, inner_w, start, toolbar_h));
+                // Keep the optional controls after the list so removing them
+                // cannot reset its scroll position or invalidate every row.
+                if opacity > 0.0 {
+                    let bar = Rect::new(
+                        INSET,
+                        height - footer_h + extension,
+                        gear.x - 2.0 * INSET,
+                        footer_h,
+                    );
+                    ui.key("status", |ui| {
+                        self.status_bar(ui, mode, bar, opacity, status)
+                    });
+                }
+            });
+            ui.key("settings", |ui| self.settings_button(ui, gear));
+        });
+    }
+
+    // Keep the toggle fixed so a transition can be reversed in place.
+    fn contents_toggle(&mut self, ui: &mut Ui<'_>, toolbar_h: f32) -> f32 {
+        let theme = ui.theme();
+        let y = INSET + (toolbar_h - theme.control_height) / 2.0;
+        let icons = Theme {
+            foreground: theme.muted_foreground,
+            ..theme
         };
-
-        ui.with_theme(controls, |ui| {
-            let compact = win_w < 740.0 * ui.theme().text_scale;
-            ui.column().w_fill().h_fill().bg(page_bg).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(TOOLBAR_H)
-                    .px(12)
-                    .gap(6)
-                    .bg(bar_bg)
-                    .items_center()
-                    .children(|ui| self.toolbar(ui, compact));
-
-                ui.row()
-                    .w_fill()
-                    .h(vp_h_logical)
-                    .bg(page_bg)
-                    .children(|ui| {
-                        if self.show_toc {
-                            self.toc_drawer(ui, panel_bg, vp_h_logical);
-                        }
-
-                        // Main reading viewport (1:1 physical pixel bitmap)
-                        ui.column()
-                            .w(vp_w_logical)
-                            .h(vp_h_logical)
-                            .bg(page_bg)
-                            .center()
-                            .children(|ui| {
-                                if let Some(err) = self.status_error.clone() {
-                                    ui.text(err).muted();
-                                } else if let Some(bitmap) = self.page_bitmap.clone() {
-                                    let resp = ui
-                                        .image(&bitmap)
-                                        .size(vp_w_logical, vp_h_logical)
-                                        .alt("Sepia reading page")
-                                        .response();
-                                    if let Some(log) = &mut self.frame_log {
-                                        log.draw_page(ui);
-                                    }
-                                    if resp.clicked()
-                                        && let Some((px, _)) = ui.pointer()
-                                    {
-                                        let r = resp.rect();
-                                        let split = if mode == ReadingMode::Spread { 0.5 } else { 0.32 };
-                                        if px < r.x + r.w * split {
-                                            self.turn_page(-1);
-                                        } else {
-                                            self.turn_page(1);
-                                        }
-                                    }
-                                } else {
-                                    ui.text("正在排版渲染中…").muted();
-                                }
-                            });
-
-                        if self.show_settings {
-                            self.settings_panel(ui, panel_bg, vp_h_logical);
-                        }
-                    });
-
-                // Bottom status bar
-                ui.row()
-                    .w_fill()
-                    .h(STATUSBAR_H)
-                    .px(14)
-                    .gap(10)
-                    .bg(bar_bg)
-                    .items_center()
-                    .children(|ui| {
-                        if reader_button(ui, "◀", false) {
-                            self.turn_page(-1);
-                        }
-                        if self.session.page_count == 0 {
-                            ui.text("排版中…").muted();
-                        } else {
-                            if self.session.chunk_count > 1 && !self.progress_error() {
-                                ui.text(format_args!(
-                                    "分片 {}/{}",
-                                    self.session.chunk_index + 1,
-                                    self.session.chunk_count
-                                )).muted();
-                            }
-                            match mode {
-                                ReadingMode::Scroll => ui.text(format_args!("滚动 {:.1}%", page_fraction * 100.0)),
-                                ReadingMode::Spread => ui.text(format_args!("双页 {} / {}", self.session.page_index + 1, self.session.page_count)),
-                                ReadingMode::Single => ui.text(format_args!("第 {} / {} 页", self.session.page_index + 1, self.session.page_count)),
-                            };
-                        }
-                        if reader_button(ui, "▶", false) {
-                            self.turn_page(1);
-                        }
-                        if spine_len > 1 && self.session.page_count > 0 && !self.progress_error() {
-                            ui.text(format_args!(
-                                "章节 {}/{} · {estimate}{:.1}%",
-                                self.session.spine_index + 1,
-                                spine_len,
-                                book_pct
-                            ))
-                            .muted();
-                        }
-
-                        ui.spacer();
-
-                        if self.progress_error() {
-                            let message = if self.restore_failed {
-                                "无法读取进度"
-                            } else {
-                                "阅读进度未保存"
-                            };
-                            ui.text(message).muted();
-                            if reader_button(ui, "重试", false) {
-                                self.retry_progress();
-                            }
-                            if self.close_failed && reader_button(ui, "仍然退出", false) {
-                                ui.close_window();
-                            }
-                            return;
-                        }
-                        if win_w < 920.0 * ui.theme().text_scale {
-                            ui.text(format_args!(
-                                "B{}:@{} | DPI {:.0}%",
-                                self.session.current_anchor.block_index,
-                                self.session.current_anchor.byte_offset,
-                                self.scale_factor * 100.0
-                            ))
-                            .muted();
-                            return;
-                        }
-
-                        let layout_tag = if self.last_layout_reused {
-                            "复用排版".to_string()
-                        } else {
-                            format!("排版 {:.1}ms", self.last_layout_us as f64 / 1000.0)
-                        };
-                        let render_tag = if self.last_from_cache {
-                            "页缓存命中".to_string()
-                        } else {
-                            format!("光栅 {:.1}ms", self.last_render_us as f64 / 1000.0)
-                        };
-
-                        ui.text(format_args!(
-                            "B{}:@{} | DPI {:.0}% ({}x{}) | {} | {} | 图 {:.1}MB 字 {:.0}KB 页 {:.1}MB",
-                            self.session.current_anchor.block_index,
-                            self.session.current_anchor.byte_offset,
-                            self.scale_factor * 100.0,
-                            self.viewport_phys.0,
-                            self.viewport_phys.1,
-                            layout_tag,
-                            render_tag,
-                            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
-                            self.last_stats.glyph_bytes as f64 / 1024.0,
-                            self.last_stats.page_bytes as f64 / (1024.0 * 1024.0),
-                        ))
-                        .muted();
-                    });
+        ui.overlay(Place::At(INSET + 8.0, y)).children(|ui| {
+            ui.with_theme(icons, |ui| {
+                let state = if self.show_toc {
+                    IconName::Sidebar
+                } else {
+                    IconName::SidebarCollapsed
+                };
+                if icon_control(ui, "目录", state).clicked() {
+                    release_pointer_focus(ui);
+                    self.show_toc = !self.show_toc;
+                }
             });
         });
+        8.0 + theme.control_height + 4.0
+    }
 
-        if self.session.dirty {
-            self.dispatch_render();
-        } else if self.presented.is_some() {
-            self.schedule_background(ui.waker());
+    fn toolbar(&mut self, ui: &mut Ui<'_>, total: f32, start: f32, height: f32) {
+        let focused = ui.window_focused();
+        let inset = if self.settings.system_title_bar {
+            6.0
+        } else {
+            3.0 * ui.theme().control_height + 14.0
+        };
+        let width = total - start;
+        let available = (width - inset).max(0.0);
+        let theme = ui.theme();
+        // Limit damage to the moving text, leaving the rest of the draggable
+        // header and window controls in place. Keep long titles ellipsized.
+        let label_width = if self.is_sample_mode {
+            520.0 * theme.text_scale
+        } else {
+            let font = Font::ui(theme.font_size);
+            let fonts = ui.font_system();
+            let title = &self.active_entry().book.metadata().title;
+            let mut natural = fonts
+                .measure(font.weight(FontWeight::SEMIBOLD), title)
+                .ceil()
+                + 16.0;
+            if self.chapter_title != *title && !self.chapter_title.is_empty() {
+                natural += 20.0 + fonts.measure(font, &self.chapter_title).ceil();
+            }
+            natural.min(40.0 * theme.font_size)
+        };
+        ui.row()
+            .absolute()
+            .left(INSET + start)
+            .top(INSET)
+            .h(height)
+            .gap(4)
+            .w(available.min(label_width))
+            .overflow_hidden()
+            .when(!focused, |row| row.opacity(0.7))
+            .children(|ui| self.book_title(ui, width));
+        if !self.settings.system_title_bar {
+            ui.row()
+                .absolute()
+                .right(INSET + 6.0)
+                .top(INSET)
+                .h(height)
+                .when(!focused, |row| row.opacity(0.7))
+                .children(|ui| window_buttons(ui, "关闭"));
         }
+    }
+
+    fn book_title(&mut self, ui: &mut Ui<'_>, width: f32) {
+        let scale = ui.theme().text_scale;
+        let compact = width < 540.0 * scale;
+        if self.is_sample_mode && width > 240.0 * scale {
+            let mut index = self.active_book_idx;
+            let changed = if compact {
+                let choices: Vec<_> = self
+                    .books
+                    .iter()
+                    .enumerate()
+                    .map(|(i, book)| (i, book.label.as_str()))
+                    .collect();
+                ui.select(&mut index, &choices)
+                    .small()
+                    .aria_label("内置样本")
+                    .changed()
+            } else {
+                ui.segmented(&mut index)
+                    .small()
+                    .aria_label("内置样本")
+                    .children(|group| {
+                        for (i, book) in self.books.iter().enumerate() {
+                            group.item(i, &book.label);
+                        }
+                    })
+            };
+            if changed {
+                release_pointer_focus(ui);
+                self.switch_sample(index);
+            }
+        }
+        if width >= 170.0 * scale && (!self.is_sample_mode || width >= 410.0 * scale) {
+            ui.row().w_fill().px(8).gap(4).children(|ui| {
+                let title = &self.active_entry().book.metadata().title;
+                let chapter =
+                    !compact && !self.chapter_title.is_empty() && self.chapter_title != *title;
+                ui.text(title)
+                    .font_semibold()
+                    .truncate()
+                    .when(!chapter, |label| label.w_fill());
+                if chapter {
+                    let muted = ui.theme().muted_foreground;
+                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
+                    ui.text(&self.chapter_title).muted().truncate();
+                }
+            });
+        }
+    }
+
+    fn reading_page(
+        &mut self,
+        ui: &mut Ui<'_>,
+        mode: ReadingMode,
+        reserved: f32,
+        visible: f32,
+        gear: Rect,
+    ) {
+        // Move the page only when its replacement is ready. The drawer
+        // animates independently, without copying a full screen every frame.
+        let pixels = self
+            .page_bitmap
+            .as_ref()
+            .map_or(self.viewport_phys, |page| page.size());
+        let left = ui.local_mut(
+            "page-left",
+            || reserved,
+            |last| {
+                if pixels == self.viewport_phys {
+                    *last = reserved;
+                }
+                *last
+            },
+        );
+        // The old page can outlive a DPI or zoom change. Its pixels still
+        // occupy the same physical span at the new logical scale.
+        let width = pixels.0 as f32 / self.scale_factor;
+        let height = pixels.1 as f32 / self.scale_factor;
+        let overlay = self.settings.toc_layout == TocLayout::Overlay;
+        let (_, page) = ui
+            .column()
+            .fill()
+            .overflow_hidden()
+            .children_with_response(|ui| {
+                ui.column()
+                    .absolute()
+                    .left(left)
+                    .top(0)
+                    .size(width, height)
+                    .center()
+                    .children(|ui| {
+                        if let Some(error) = &self.status_error {
+                            ui.text(error).muted();
+                        } else if self.page_bitmap.is_some() {
+                            ui.custom_area(PAGE, width, height)
+                                .revision(self.page_revision)
+                                .pointer_events_none()
+                                .aria_role(cpui::accesskit::Role::Image)
+                                .aria_label("Sepia reading page");
+                        } else {
+                            ui.text("正在排版渲染中…").muted();
+                        }
+                    });
+                let paper = ui.theme().surface;
+                ui.column()
+                    .absolute()
+                    .left(visible)
+                    .top(0)
+                    .bottom(0)
+                    .w(44)
+                    .when(overlay && visible > 0.0, |edge| {
+                        edge.bg_gradient(Gradient::linear(90.0, paper, paper.alpha(0.0)))
+                    })
+                    .children(|_| {});
+            });
+        let mut exposed = page.rect();
+        exposed.x += visible;
+        exposed.w -= visible;
+        if page.clicked() && self.show_toc && overlay {
+            self.show_toc = false;
+        } else if page.clicked()
+            && self.page_bitmap.is_some()
+            && let Some((x, _)) = ui.pointer()
+        {
+            let split = if mode == ReadingMode::Spread {
+                0.5
+            } else {
+                0.32
+            };
+            let previous = x < exposed.x + exposed.w * split;
+            self.turn_page(if previous { -1 } else { 1 });
+        }
+        if mode == ReadingMode::Scroll && ui.input().scroll != 0.0 {
+            // A finger drag has a pointer position but no hovered widget.
+            let touch = ui.input().touch_scroll
+                && ui
+                    .pointer()
+                    .is_some_and(|(x, y)| exposed.contains(x, y) && !gear.contains(x, y));
+            if page.hovered() || touch {
+                self.scroll_by(ui.input().scroll);
+            }
+        }
+    }
+
+    fn status_bar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        mode: ReadingMode,
+        bar: Rect,
+        opacity: f32,
+        enabled: bool,
+    ) {
+        let width = ui.window_size().0;
+        let compact = width < 560.0 * ui.theme().text_scale;
+        // A full-width row would join the drawer's damage at the bottom
+        // corner and force a full-window repaint on its first and last frame.
+        ui.row()
+            .absolute()
+            .left(bar.x)
+            .top(bar.y)
+            .h(bar.h)
+            .max_w(bar.w)
+            .pl(4)
+            .gap(6)
+            .opacity(opacity)
+            .disabled(!enabled)
+            .children(|ui| self.page_progress(ui, mode, compact));
+        if !compact && !self.progress_error() {
+            ui.row()
+                .absolute()
+                .right(width - bar.right())
+                .top(bar.y)
+                .h(bar.h)
+                .opacity(opacity)
+                .disabled(!enabled)
+                .children(|ui| self.diagnostics(ui));
+        }
+    }
+
+    fn page_progress(&mut self, ui: &mut Ui<'_>, mode: ReadingMode, compact: bool) {
+        if self.progress_error() {
+            let message = if self.restore_failed {
+                "无法读取进度"
+            } else {
+                "阅读进度未保存"
+            };
+            ui.text(message).text_sm().muted().truncate();
+            if ui.button("重试").small().clicked() {
+                self.retry_progress();
+            }
+            if self.close_failed && ui.button("仍然退出").small().ghost().clicked() {
+                self.save_settings();
+                ui.close_window();
+            }
+            return;
+        }
+        if icon_button(ui, "上一页", IconName::ChevronLeft) {
+            self.turn_page(-1);
+        }
+        let session = self.session.displayed_pagination(mode);
+        let fraction = match session.scroll {
+            Some(pos) if pos.limit > 0 => f64::from(pos.offset) / f64::from(pos.limit),
+            Some(_) => 1.0,
+            None => (session.page_index + 1) as f64 / session.page_count.max(1) as f64,
+        };
+        if session.page_count == 0 {
+            ui.text("排版中…").text_sm().muted();
+        } else {
+            if session.chunk_count > 1 && !compact {
+                ui.text(format_args!(
+                    "分片 {}/{}",
+                    session.chunk_index + 1,
+                    session.chunk_count
+                ))
+                .text_sm()
+                .muted();
+            }
+            match session.mode {
+                ReadingMode::Scroll => ui.text(format_args!("滚动 {:.1}%", fraction * 100.0)),
+                ReadingMode::Spread => ui.text(format_args!(
+                    "双页 {} / {}",
+                    session.page_index + 1,
+                    session.page_count
+                )),
+                ReadingMode::Single => ui.text(format_args!(
+                    "第 {} / {} 页",
+                    session.page_index + 1,
+                    session.page_count
+                )),
+            }
+            .text_sm()
+            .tabular_nums(true);
+        }
+        let next = icon_button(ui, "下一页", IconName::ChevronRight);
+        let entry = self.active_entry();
+        let total = entry.book.spine().len();
+        if total > 1 && session.page_count > 0 {
+            let chapter_fraction =
+                (session.chunk_index as f64 + fraction) / session.chunk_count as f64;
+            let progress = entry.progress(session.spine_index, chapter_fraction);
+            let estimate = if entry.accuracy == Accuracy::Estimated {
+                "约 "
+            } else {
+                ""
+            };
+            if !compact {
+                ui.text(format_args!("章节 {}/{}", session.spine_index + 1, total))
+                    .text_sm()
+                    .muted();
+            }
+            ui.text(format_args!("{estimate}{progress:.1}%"))
+                .text_sm()
+                .muted();
+        }
+        if next {
+            self.turn_page(1);
+        }
+    }
+
+    fn diagnostics(&self, ui: &mut Ui<'_>) {
+        let layout = if self.last_layout_reused {
+            "复用排版".to_string()
+        } else {
+            format!("排版 {:.1}ms", self.last_layout_us as f64 / 1000.0)
+        };
+        let render = if self.last_from_cache {
+            "页缓存命中".to_string()
+        } else {
+            format!("光栅 {:.1}ms", self.last_render_us as f64 / 1000.0)
+        };
+        let dpi = self.scale_factor / ui.zoom() * 100.0;
+        let muted = ui.theme().muted_foreground;
+        ui.icon(IconName::Info).size(15).text_color(muted).tooltip(format_args!(
+            "B{}:@{}  ·  DPI {:.0}%  ·  {}×{}\n{}  ·  {}\n图 {:.1} MB  ·  字 {:.0} KB  ·  页 {:.1} MB",
+            self.session.current_anchor.block_index,
+            self.session.current_anchor.byte_offset,
+            dpi,
+            self.viewport_phys.0, self.viewport_phys.1, layout, render,
+            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            self.last_stats.glyph_bytes as f64 / 1024.0,
+            self.last_stats.page_bytes as f64 / (1024.0 * 1024.0),
+        ));
     }
 }
 
-fn reader_button(ui: &mut Ui<'_>, label: &str, selected: bool) -> bool {
-    let button = ui.button(label).small();
-    let clicked = if selected {
-        button.primary().clicked()
-    } else {
-        button.ghost().clicked()
+fn window_buttons(ui: &mut Ui<'_>, close_label: &str) {
+    let theme = ui.theme();
+    let controls = Theme {
+        foreground: theme.muted_foreground,
+        ..theme
     };
+    ui.with_theme(controls, |ui| {
+        ui.row().gap(2).children(|ui| {
+            if window_button(ui, "最小化", IconName::Minus) {
+                ui.minimize_window();
+            }
+            let maximized = ui.window_maximized();
+            let (title, icon) = if maximized {
+                ("还原", IconName::WindowRestore)
+            } else {
+                ("最大化", IconName::WindowMaximize)
+            };
+            if window_button(ui, title, icon) {
+                ui.set_window_maximized(!maximized);
+            }
+            if close_button(ui, close_label) {
+                ui.request_close();
+            }
+        })
+    });
+}
+
+fn close_button(ui: &mut Ui<'_>, label: &str) -> bool {
+    let theme = ui.theme();
+    let side = theme.control_height;
+    let button = ui
+        .canvas(side, side)
+        .rounded(theme.radius)
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(cpui::accesskit::Role::Button)
+        .aria_label(label)
+        .paint(|p| {
+            let ink = if p.response().hovered() || p.response().pressed() {
+                let fill = if p.response().pressed() {
+                    theme.danger_active
+                } else {
+                    theme.danger
+                };
+                p.rounded(cpui::Rect::new(0.0, 0.0, side, side), theme.radius, fill);
+                Color::hex(0xffffff)
+            } else {
+                theme.muted_foreground
+            };
+            let size = theme.font_size + 2.0;
+            let start = (side - size) / 2.0;
+            p.icon(
+                IconName::Close,
+                cpui::Rect::new(start, start, size, size),
+                ink,
+            );
+        });
+    ui.tooltip_with(&button, label)
+        .delay(std::time::Duration::from_millis(500));
+    button.clicked()
+        || ui.key_pressed_on(&button, Key::Enter)
+        || ui.key_pressed_on(&button, Key::Space)
+}
+
+fn icon_control<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    label: &str,
+    icon: IconName,
+) -> Element<'u, 'a, Button> {
+    ui.button(label)
+        .icon(icon)
+        .icon_only()
+        .tooltip(label)
+        .ghost()
+}
+
+fn window_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
+    let maximize = matches!(icon, IconName::WindowMaximize | IconName::WindowRestore);
+    let clicked = icon_control(ui, label, icon)
+        .when(maximize, |button| button.maximize_button())
+        .clicked();
     if clicked {
         release_pointer_focus(ui);
     }
     clicked
+}
+
+fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
+    let clicked = icon_control(ui, label, icon).small().clicked();
+    if clicked {
+        release_pointer_focus(ui);
+    }
+    clicked
+}
+
+fn reader_theme(kind: ThemeKind, motion: bool) -> Theme {
+    let palette = kind.palette();
+    let base = if kind == ThemeKind::Night {
+        Theme::dark()
+    } else {
+        Theme::light()
+    };
+    let dark = base.is_dark();
+    let ink = Color::hex(if dark { 0xffffff } else { 0x000000 });
+    let (foreground, muted_foreground) = if kind == ThemeKind::Sepia {
+        (Color::hex(0x2a2824), Color::hex(0x5f5a52))
+    } else {
+        (rgba_to_color(palette.fg), rgba_to_color(palette.muted))
+    };
+    let surface = rgba_to_color(palette.bg);
+    let panel = rgba_to_color(palette.panel);
+    Theme {
+        background: rgba_to_color(palette.bar),
+        foreground,
+        surface,
+        muted_foreground,
+        border: ink.alpha(if dark { 0.06 } else { 0.07 }),
+        border_strong: panel.mix(ink, if dark { 0.16 } else { 0.14 }),
+        muted: surface.mix(ink, if dark { 0.12 } else { 0.07 }),
+        secondary: panel,
+        secondary_foreground: foreground,
+        danger: if dark {
+            base.danger
+        } else {
+            Color::hex(0xbb3434)
+        },
+        motion: if motion { base.motion } else { 0.0 },
+        font_size: 13.0,
+        font_size_sm: 12.0,
+        control_height: 28.0,
+        control_height_sm: 24.0,
+        radius: 6.0,
+        radius_sm: 6.0,
+        radius_lg: 10.0,
+        ..base
+    }
+    .with_accent(Color::hex(if dark { 0x86afff } else { 0x2a62c8 }))
 }
 
 fn release_pointer_focus(ui: &mut Ui<'_>) {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sepia_core::{BookId, BookSource, Generations, ReadingAnchor};
 
 use crate::frame_log::Trace;
-use crate::presentation::ScrollPosition;
+use crate::presentation::{ReadingMode, ScrollPosition};
 use crate::worker::RenderResult;
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,17 @@ impl PageTarget {
     pub const START: Self = Self::Index { chunk: 0, page: 0 };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pagination {
+    pub mode: ReadingMode,
+    pub spine_index: usize,
+    pub chunk_index: usize,
+    pub chunk_count: usize,
+    pub page_index: usize,
+    pub page_count: usize,
+    pub scroll: Option<ScrollPosition>,
+}
+
 pub struct ReadingSession {
     pub gens: Generations,
     pub spine_index: usize,
@@ -48,6 +59,7 @@ pub struct ReadingSession {
     pub latest_request: Arc<AtomicU64>,
     pub dirty: bool,
     spine_len: usize,
+    last_pagination: Option<Pagination>,
     queued_turns: VecDeque<(isize, Trace)>,
 }
 
@@ -67,6 +79,7 @@ impl ReadingSession {
             latest_request: Arc::new(AtomicU64::new(0)),
             dirty: false,
             spine_len: 0,
+            last_pagination: None,
             queued_turns: VecDeque::new(),
         };
         session.open(book);
@@ -100,12 +113,44 @@ impl ReadingSession {
     }
 
     fn reset_pagination(&mut self) {
+        self.last_pagination = None;
         self.scroll = None;
         self.chunk_index = 0;
         self.chunk_count = 1;
         self.page_index = 0;
         self.page_count = 0;
         self.queued_turns.clear();
+    }
+
+    fn pagination(&self, mode: ReadingMode) -> Pagination {
+        Pagination {
+            mode,
+            spine_index: self.spine_index,
+            chunk_index: self.chunk_index,
+            chunk_count: self.chunk_count,
+            page_index: self.page_index,
+            page_count: self.page_count,
+            scroll: self.scroll,
+        }
+    }
+
+    // Keep the status bar in sync with the visible bitmap during reflow.
+    // Navigation still waits for a new page count and valid scroll bounds.
+    pub fn displayed_pagination(&self, mode: ReadingMode) -> Pagination {
+        if self.page_count == 0
+            && let Some(last) = self.last_pagination
+        {
+            return last;
+        }
+        self.pagination(mode)
+    }
+
+    /// On a reflow the absolute offset is stale, but the line's position
+    /// relative to the top of the screen is still useful.
+    pub fn scroll_anchor_delta(&self) -> i64 {
+        self.last_pagination
+            .and_then(|page| page.scroll)
+            .map_or(0, |pos| pos.anchor_delta)
     }
 
     pub fn chapter_failed(&mut self) {
@@ -157,12 +202,13 @@ impl ReadingSession {
         res.anchor.spine_href == spine.href && target_matches
     }
 
-    pub fn adopt(&mut self, res: &RenderResult) {
+    pub fn adopt(&mut self, res: &RenderResult, mode: ReadingMode) {
         self.chunk_index = res.chunk_index;
         self.chunk_count = res.chunk_count;
         self.page_index = res.page_index;
         self.page_count = res.page_count;
         self.scroll = res.scroll;
+        self.last_pagination = Some(self.pagination(mode));
         self.current_anchor = res.anchor.clone();
         // A theme repaint should retain the exact resolved anchor, even mid-page.
         self.pending_target = PageTarget::Anchor {
@@ -179,6 +225,7 @@ impl ReadingSession {
     pub fn set_destination(&mut self, spine_index: usize, target: PageTarget) {
         self.scroll = None;
         if self.spine_index != spine_index {
+            self.last_pagination = None;
             self.spine_index = spine_index;
             self.gens.bump_layout();
         }
@@ -284,5 +331,66 @@ impl ReadingSession {
             page: target,
         };
         self.pending_prefetch_dir = prefetch_dir;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sepia_core::PlainTextBook;
+
+    #[test]
+    fn reflow_keeps_visible_progress_without_reusing_old_navigation_bounds() {
+        let book = PlainTextBook::single_chapter("Book", "chapter", "text");
+        let mut session = ReadingSession::new(&book);
+        let mode = ReadingMode::Scroll;
+        session.chunk_index = 1;
+        session.chunk_count = 3;
+        session.page_index = 2;
+        session.page_count = 8;
+        session.scroll = Some(ScrollPosition {
+            offset: 120,
+            limit: 480,
+            step: 60,
+            anchor_delta: 0,
+        });
+        let visible = session.pagination(mode);
+        session.last_pagination = Some(visible);
+
+        // A pending wheel event has not reached the screen yet.
+        assert!(session.scroll_by(40));
+        session.queue_turn(1, None);
+        for _ in 0..3 {
+            session.reset_scroll();
+            session.page_count = 0;
+            assert_eq!(session.displayed_pagination(mode), visible);
+            assert!(!session.scroll_by(40));
+            assert!(session.next_queued_turn().is_none());
+        }
+        session.page_count = 5;
+        assert_eq!(session.displayed_pagination(mode).page_count, 5);
+        assert_eq!(session.next_queued_turn().unwrap().0, 1);
+
+        session.jump(1, PageTarget::START);
+        assert_eq!(session.displayed_pagination(mode).page_count, 0);
+        session.jump(0, PageTarget::START);
+        assert_eq!(session.displayed_pagination(mode).page_count, 0);
+    }
+
+    #[test]
+    fn resizing_below_the_spread_threshold_keeps_the_visible_page_unit() {
+        let book = PlainTextBook::single_chapter("Book", "chapter", "text");
+        let mut session = ReadingSession::new(&book);
+        session.page_count = 8;
+        let spread = session.pagination(ReadingMode::Spread);
+        session.last_pagination = Some(spread);
+        let narrow = ReadingMode::Spread.effective(560, 1.0);
+        session.page_count = 0;
+        assert_eq!(session.displayed_pagination(narrow), spread);
+        session.page_count = 16;
+        assert_eq!(
+            session.displayed_pagination(narrow).mode,
+            ReadingMode::Single
+        );
     }
 }

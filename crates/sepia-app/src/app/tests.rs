@@ -1,3 +1,4 @@
+use super::settings::TocLayout;
 use super::view::{STATUSBAR_H, initial_client_size};
 use crate::epub;
 use cpui::{Key, Theme};
@@ -54,28 +55,36 @@ fn home_returns_keyboard_focus_to_reader() {
         ctx.input.keys.push(key);
         ctx.frame(&mut target, &mut app);
     }
-    // Opening the drawer changes the viewport. Space waits for Home to land.
+    // No worker has rendered the chapter yet, so Space waits for Home to land.
     let _wakes = attach_worker(&mut app);
     render(&mut app);
     render(&mut app);
     assert_eq!(app.session.page_index, 1);
 }
 
-pub(crate) fn click_button(ctx: &mut cpui::Context, label: &str) {
-    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+pub(crate) fn click_control(ctx: &mut cpui::Context, label: &str) {
+    use cpui::accesskit::{Action, ActionRequest, TreeId};
 
     let tree = ctx.accessibility();
     let (id, _) = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
-        .unwrap();
+        .find(|(_, node)| node.supports_action(Action::Click) && node.label() == Some(label))
+        .unwrap_or_else(|| panic!("missing control {label}"));
     assert!(ctx.accessibility_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
         target_node: *id,
         data: None,
     }));
+}
+
+fn bounds(ctx: &cpui::Context, label: &str) -> Option<cpui::accesskit::Rect> {
+    ctx.accessibility()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label))
+        .and_then(|(_, node)| node.bounds())
 }
 
 pub(crate) fn attach_worker(app: &mut SepiaApp) -> Receiver<()> {
@@ -294,18 +303,449 @@ fn worker_paginates_only_requested_chunk_and_crosses_both_edges() {
 }
 
 #[test]
-fn toc_drawer_and_settings_panel_render_cleanly_in_cpui() {
+fn opening_and_closing_the_drawer_keeps_the_rendered_page_in_all_modes() {
+    use std::sync::atomic::Ordering;
+
+    for (mode, _) in ReadingMode::CHOICES {
+        let mut app = SepiaApp::from_samples(load_samples(), None);
+        app.switch_sample(3);
+        app.set_mode(mode);
+        // Subtracting a drawer from this width would force a spread to single.
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut target = cpui::Offscreen::new(760.0, 540.0, 1.25).unwrap();
+        let mut now = Instant::now();
+        ctx.input.time = Some(now);
+        ctx.frame(&mut target, &mut app);
+        let _wakes = attach_worker(&mut app);
+        render(&mut app);
+        app.turn_page(1);
+        render(&mut app);
+        ctx.frame(&mut target, &mut app);
+        let size = app.viewport_phys;
+        let generations = app.session.gens;
+        let anchor = app.session.current_anchor.clone();
+        let page = (
+            app.session.page_index,
+            app.session.page_count,
+            app.session.scroll,
+        );
+        let request = app.session.latest_request.load(Ordering::Relaxed);
+        let bitmap = app.page_bitmap.clone().unwrap();
+        let original = bounds(&ctx, "Sepia reading page").unwrap();
+        let stride = target.snapshot().width as usize;
+        let top = (original.y0 * f64::from(app.scale_factor)).round() as usize;
+        let rows = top * stride..(top + size.1 as usize) * stride;
+        let pixels = target.snapshot().pixels[rows.clone()].to_vec();
+
+        for open in [true, false] {
+            click_control(&mut ctx, "目录");
+            let mut positions = Vec::new();
+            for frame in 0..14 {
+                now += Duration::from_millis(16);
+                ctx.input.time = Some(now);
+                let output = ctx.frame(&mut target, &mut app);
+                if frame == 0 {
+                    assert!(
+                        output.repaint,
+                        "drawer should transition in both directions"
+                    );
+                }
+                if let Some(locate) = bounds(&ctx, "定位到当前章节") {
+                    positions.push(locate.x0);
+                }
+                assert_eq!(app.show_toc, open);
+                assert_eq!(bounds(&ctx, "Sepia reading page"), Some(original));
+                assert_eq!(app.viewport_phys, size);
+                assert_eq!(app.session.gens, generations);
+                assert_eq!(app.session.current_anchor, anchor);
+                assert_eq!(
+                    (
+                        app.session.page_index,
+                        app.session.page_count,
+                        app.session.scroll
+                    ),
+                    page
+                );
+            }
+            assert!(positions.len() > 1);
+            let distance = positions.last().unwrap() - positions[0];
+            assert!(if open { distance > 0.0 } else { distance < 0.0 });
+        }
+        // The strip previously covered by the drawer must also be restored.
+        assert!(target.snapshot().pixels[rows] == pixels);
+        assert_eq!(app.session.latest_request.load(Ordering::Relaxed), request);
+        assert!(std::ptr::eq(
+            app.page_bitmap.as_ref().unwrap().rgba(),
+            bitmap.rgba()
+        ));
+    }
+}
+
+#[test]
+fn opening_a_file_is_available_only_in_the_drawer_and_keeps_it_open() {
     let mut app = SepiaApp::from_samples(load_samples(), None);
-    app.show_toc = true;
-    app.show_settings = true;
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(920.0, 650.0, 1.25).unwrap();
+    let has_open = |ctx: &cpui::Context| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("打开"))
+    };
+    ctx.frame(&mut surface, &mut app);
+    assert!(!has_open(&ctx));
+    click_control(&mut ctx, "目录");
+    ctx.frame(&mut surface, &mut app);
+    assert!(has_open(&ctx));
+    click_control(&mut ctx, "打开");
+    let (id, _) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    assert!(app.show_toc);
+    ctx.input.file_dialog = Some((id, Vec::new()));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.show_toc && has_open(&ctx));
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    assert!(!has_open(&ctx));
+}
+
+#[test]
+fn tab_from_the_contents_toggle_reaches_open_before_the_window_controls() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.25).unwrap();
+    ctx.frame(&mut target, &mut app);
+    for key in [Key::Tab, Key::Enter, Key::Tab] {
+        ctx.input.keys.push(key);
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(app.show_toc);
+    ctx.input.keys.push(Key::Enter);
+    let output = ctx.frame(&mut target, &mut app);
+    assert!(output.file_dialog.is_some());
+}
+
+#[test]
+fn side_by_side_contents_reflow_once_and_keep_page_numbers_until_the_new_page_arrives() {
+    use std::sync::atomic::Ordering;
+
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.switch_sample(3);
+    app.set_mode(ReadingMode::Spread);
+    app.settings.toc_layout = TocLayout::Reflow;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(760.0, 540.0, 1.25).unwrap();
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
+    ctx.frame(&mut surface, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    let full = app.viewport_phys;
+    let anchor = app.session.current_anchor.clone();
+    let has_text = |ctx: &cpui::Context, prefix: &str| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value().is_some_and(|s| s.starts_with(prefix)))
+    };
+
+    for (open, previous, next) in [(true, "双页 ", "第 "), (false, "第 ", "双页 ")] {
+        let request = app.session.latest_request.load(Ordering::Relaxed);
+        let generation = app.session.gens.layout;
+        let old_page = bounds(&ctx, "Sepia reading page").unwrap();
+        click_control(&mut ctx, "目录");
+        // Simulate a slow worker while the complete transition runs.
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.viewport_phys.0 < full.0, open);
+            assert_eq!(app.viewport_phys.1, full.1);
+            assert_eq!(bounds(&ctx, "Sepia reading page"), Some(old_page));
+            assert_eq!(app.session.gens.layout, generation + 1);
+            assert_eq!(
+                app.session.latest_request.load(Ordering::Relaxed),
+                request + 1
+            );
+            assert!(has_text(&ctx, previous));
+            assert!(!has_text(&ctx, "排版中"));
+        }
+        let result = app
+            .worker_rx
+            .as_ref()
+            .unwrap()
+            .recv_timeout(TIMEOUT)
+            .unwrap();
+        app.apply_result(result);
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        assert_eq!(app.page_bitmap.as_ref().unwrap().size(), app.viewport_phys);
+        assert_eq!(
+            bounds(&ctx, "Sepia reading page").unwrap().x0 > old_page.x0,
+            open
+        );
+        assert!(has_text(&ctx, next));
+    }
+    assert_eq!(app.viewport_phys, full);
+}
+
+#[test]
+fn page_bitmap_matches_both_physical_edges_at_fractional_zoom_and_dpi() {
+    for (dpi, zoom) in [(1.5, 100), (1.0, 110), (1.25, 125), (1.0, 150)] {
+        let mut app = SepiaApp::from_samples(load_samples(), None);
+        app.settings.zoom_percent = zoom;
+        let mut ctx = cpui::Context::new(Theme::light());
+        ctx.set_zoom(app.settings.zoom());
+        let mut target = cpui::Offscreen::new(1040.0, 760.0, dpi).unwrap();
+        ctx.frame(&mut target, &mut app);
+        let _wakes = attach_worker(&mut app);
+        render(&mut app);
+        // Keep the old bitmap at its full physical size until reflow finishes.
+        let pixels = app.page_bitmap.as_ref().unwrap().size();
+        for percent in [zoom, 80] {
+            app.settings.zoom_percent = percent;
+            ctx.set_zoom(app.settings.zoom());
+            ctx.frame(&mut target, &mut app);
+            let rect = bounds(&ctx, "Sepia reading page").unwrap();
+            let px = |n: f64| (n as f32 * dpi * ctx.zoom()).round() as u32;
+            let drawn = (px(rect.x1) - px(rect.x0), px(rect.y1) - px(rect.y0));
+            assert_eq!(pixels, drawn);
+        }
+    }
+}
+
+pub(crate) fn settings_context(app: &mut SepiaApp) -> (cpui::Context, cpui::Offscreen) {
+    let mut ctx = cpui::Context::new(Theme::light());
+    let settings = Window::named("settings");
+    ctx.set_windows(settings, &[Window::MAIN, settings]);
+    ctx.set_zoom(app.settings.zoom());
+    let mut surface = cpui::Offscreen::new(800.0, 560.0, 1.25).unwrap();
+    ctx.frame(&mut surface, app);
+    (ctx, surface)
+}
+
+pub(crate) fn step_font(ctx: &mut cpui::Context, increase: bool) {
+    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+
+    let tree = ctx.accessibility();
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::SpinButton && node.label() == Some("字号"))
+        .expect("font size control");
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: if increase {
+            Action::Increment
+        } else {
+            Action::Decrement
+        },
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: None,
+    }));
+}
+
+#[test]
+fn status_bar_slides_both_ways_without_moving_or_repaginating_the_page() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    let mut reader = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.25).unwrap();
+    let mut now = Instant::now();
+    reader.input.time = Some(now);
+    reader.frame(&mut target, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    reader.frame(&mut target, &mut app);
+    let page = bounds(&reader, "Sepia reading page").unwrap();
+    let generations = app.session.gens;
+    let initial = bounds(&reader, "下一页").unwrap();
+    click_control(&mut reader, "设置");
+    reader.frame(&mut target, &mut app);
+    let (mut panel, mut surface) = settings_context(&mut app);
+    for shown in [false, true] {
+        click_control(&mut panel, "状态栏");
+        panel.frame(&mut surface, &mut app);
+        assert_eq!(app.settings.status_bar, shown);
+        let mut positions = Vec::new();
+        for frame in 0..16 {
+            now += Duration::from_millis(16);
+            reader.input.time = Some(now);
+            let output = reader.frame(&mut target, &mut app);
+            if frame == 0 {
+                assert!(output.repaint);
+            }
+            if let Some(next) = bounds(&reader, "下一页") {
+                positions.push(next.y0);
+            }
+            assert_eq!(bounds(&reader, "Sepia reading page"), Some(page));
+            assert_eq!(app.session.gens, generations);
+        }
+        if shown {
+            positions.reverse();
+        }
+        assert!(positions.is_sorted());
+        positions.dedup();
+        assert!(positions.len() > 2);
+        assert_eq!(bounds(&reader, "下一页"), shown.then_some(initial));
+    }
+}
+
+#[test]
+fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.load_settings(path.clone());
+    assert!(app.settings.status_bar && app.settings.motion);
+    assert_eq!(app.settings.zoom_percent, 100);
+    assert_eq!(app.settings.toc_layout, TocLayout::Overlay);
+    assert!(!app.window_options().decorations);
     let mut ctx = cpui::Context::new(Theme::light());
     let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.0).unwrap();
     ctx.frame(&mut target, &mut app);
-    // Pressing Escape closes both panels cleanly.
-    ctx.input.keys.push(Key::Escape);
+    let original_size = app.viewport_phys;
+    let original_gens = app.session.gens;
+    let has = |ctx: &cpui::Context, label: &str| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(label))
+    };
+    assert!(!has(&ctx, "字号") && !has(&ctx, "暖纸"));
+    click_control(&mut ctx, "设置");
+    let open = ctx.frame(&mut target, &mut app);
+    let settings = Window::named("settings");
+    assert_eq!(open.open_windows[0].0, settings);
+    let (mut panel, mut surface) = settings_context(&mut app);
+    assert_eq!(app.viewport_phys, original_size);
+    assert_eq!(app.session.gens, original_gens);
+    click_control(&mut panel, "夜间");
+    panel.frame(&mut surface, &mut app);
+    assert_eq!(app.settings.theme, ThemeKind::Night);
+    assert_eq!(app.session.gens.layout, original_gens.layout);
+    assert_eq!(app.session.gens.paint, original_gens.paint + 1);
+    click_control(&mut panel, "目录遮盖");
+    panel.frame(&mut surface, &mut app);
+    click_control(&mut panel, "调整正文区域");
+    panel.frame(&mut surface, &mut app);
+    assert_eq!(app.settings.toc_layout, TocLayout::Reflow);
+    for label in ["动态效果", "状态栏"] {
+        click_control(&mut panel, label);
+        panel.frame(&mut surface, &mut app);
+    }
+    click_control(&mut panel, "关闭设置");
+    assert!(panel.frame(&mut surface, &mut app).request_close);
+    assert!(app.close_requested(settings));
+    assert!(!app.settings.motion && !app.settings.status_bar);
     ctx.frame(&mut target, &mut app);
-    assert!(!app.show_toc);
-    assert!(!app.show_settings);
+    assert_eq!(ctx.theme().motion, 0.0);
+    assert!(!has(&ctx, "下一页"));
+    assert_eq!(app.viewport_phys, original_size);
+    assert_eq!(app.session.gens.layout, original_gens.layout);
+    click_control(&mut ctx, "设置");
+    assert_eq!(ctx.frame(&mut target, &mut app).open_windows[0].0, settings);
+    let (mut panel, mut surface) = settings_context(&mut app);
+    click_control(&mut panel, "缩放比例");
+    panel.frame(&mut surface, &mut app);
+    click_control(&mut panel, "125%");
+    panel.frame(&mut surface, &mut app);
+    assert_eq!(panel.zoom(), 1.25);
+    // The native CPUI runner propagates a zoom change to every window.
+    ctx.set_zoom(panel.zoom());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.scale_factor, 1.25);
+    panel.input.keys.push(Key::Escape);
+    assert!(panel.frame(&mut surface, &mut app).request_close);
+    assert!(app.close_requested(settings));
+
+    let mut reopened = SepiaApp::from_samples(load_samples(), None);
+    reopened.load_settings(path);
+    assert_eq!(reopened.settings, app.settings);
+    assert_eq!(reopened.window_options().zoom, 1.25);
+}
+
+#[test]
+fn settings_search_finds_other_sections_and_resets_only_the_chosen_value() {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    app.adjust_margin_x(96.0);
+    let (mut ctx, mut surface) = settings_context(&mut app);
+    let tree = ctx.accessibility();
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some("搜索设置"))
+        .unwrap();
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::SetValue,
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: Some(ActionData::Value("字号".into())),
+    }));
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.settings_view.query, "字号");
+    step_font(&mut ctx, true);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, 21.0);
+    click_control(&mut ctx, "恢复默认字号");
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, 20.0);
+    assert_eq!(app.settings.typography.margin_x, 96.0);
+    ctx.input.keys.push(Key::Escape);
+    assert!(!ctx.frame(&mut surface, &mut app).request_close);
+    assert!(app.settings_view.query.is_empty());
+    click_control(&mut ctx, "排版");
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "恢复默认左右页边距");
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.settings.typography.margin_x, 56.0);
+}
+
+#[test]
+fn custom_window_controls_request_native_actions_and_preserve_restored_size() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    app.settings.zoom_percent = 125;
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.set_zoom(app.settings.zoom());
+    ctx.set_window_position(Some((45.0, 60.0)));
+    let mut target = cpui::Offscreen::new(880.0, 640.0, 1.25).unwrap();
+    ctx.frame(&mut target, &mut app);
+    click_control(&mut ctx, "关闭");
+    let close = ctx.frame(&mut target, &mut app);
+    assert!(close.request_close && !close.close_window);
+    click_control(&mut ctx, "最小化");
+    assert!(ctx.frame(&mut target, &mut app).minimize_window);
+    click_control(&mut ctx, "最大化");
+    assert_eq!(
+        ctx.frame(&mut target, &mut app).window_maximized,
+        Some(true)
+    );
+
+    ctx.set_window_maximized(true);
+    let mut maximized = cpui::Offscreen::new(1320.0, 860.0, 1.25).unwrap();
+    ctx.frame(&mut maximized, &mut app);
+    let (mut panel, mut surface) = settings_context(&mut app);
+    click_control(&mut panel, "系统标题栏");
+    let swap = panel.frame(&mut surface, &mut app);
+    assert!(
+        !swap.close_window,
+        "keep the old windows until creation succeeds"
+    );
+    let [(reader, options), (settings, panel_options)] = swap.open_windows.as_slice() else {
+        panic!("expected replacement reader and settings windows");
+    };
+    assert_ne!(*reader, Window::MAIN);
+    assert_ne!(*reader, *settings);
+    assert!(options.decorations && options.maximized && panel_options.decorations);
+    assert_eq!(options.size, (880.0, 640.0));
+    assert_eq!(options.position, Some((45.0, 60.0)));
+    assert_eq!(panel_options.size, (800.0, 560.0));
 }
 
 #[test]
@@ -541,6 +981,7 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     assert_eq!(entry.flat_toc[0].depth, 0);
     assert_eq!(entry.flat_toc[999].depth, 1);
     let mut app = SepiaApp::from_samples(vec![entry], None);
+    app.settings.motion = false;
     let mut ctx = cpui::Context::new(Theme::light());
     let mut target = cpui::Offscreen::new(1040.0, 760.0, 1.0).unwrap();
     ctx.frame(&mut target, &mut app);
@@ -554,15 +995,15 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     ctx.frame(&mut target, &mut app);
     wakes.recv_timeout(TIMEOUT).unwrap();
     ctx.frame(&mut target, &mut app);
-    let buttons = |ctx: &cpui::Context| {
+    let links = |ctx: &cpui::Context| {
         ctx.accessibility()
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == Role::Button)
+            .filter(|(_, n)| n.role() == Role::Link)
             .filter_map(|(_, n)| n.label().map(str::to_owned))
             .collect::<Vec<_>>()
     };
-    let first = buttons(&ctx);
+    let first = links(&ctx);
     assert!(first.len() < 60);
     assert!(first.iter().any(|s| s == "第 1 章"));
     assert!(!first.iter().any(|s| s == "第 49 节"));
@@ -570,11 +1011,17 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     ctx.input.scroll = 40_000.0;
     ctx.input.touch_scroll = true;
     ctx.frame(&mut target, &mut app);
-    let last = buttons(&ctx);
+    let last = links(&ctx);
     assert!(last.len() < 60);
     assert!(!last.iter().any(|s| s == "第 1 章"));
     assert!(last.iter().any(|s| s == "第 49 节"));
-    click_button(&mut ctx, "第 49 节");
+    // Removing the bar must not reset a manually scrolled list to the top.
+    for shown in [false, true] {
+        app.settings.status_bar = shown;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(links(&ctx), last);
+    }
+    click_control(&mut ctx, "第 49 节");
     ctx.frame(&mut target, &mut app);
     let _wakes = attach_worker(&mut app);
     render(&mut app);
@@ -583,9 +1030,33 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
         app.session.current_anchor.element_id.as_deref(),
         Some("s49")
     );
-    assert!(app.active_entry().flat_toc[999].selected(&app.session));
-    assert!(!app.active_entry().flat_toc[998].selected(&app.session));
+    assert_eq!(app.current_toc_row(), Some(999));
+    assert!(!app.show_toc);
+    // Open away from the last manually scrolled position.
+    app.jump_to_chapter(10, Some("s25".into()), PageTarget::START);
+    render(&mut app);
+    click_control(&mut ctx, "目录");
     ctx.frame(&mut target, &mut app);
+    let highlighted = |ctx: &cpui::Context| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.aria_current() == Some(cpui::accesskit::AriaCurrent::Page))
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(highlighted(&ctx), ["第 25 节"]);
+    ctx.input.scroll = -40_000.0;
+    ctx.input.touch_scroll = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    assert!(links(&ctx).iter().any(|title| title == "第 1 章"));
+    click_control(&mut ctx, "定位到当前章节");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(highlighted(&ctx), ["第 25 节"]);
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(!app.show_toc);
     assert!(
         app.cover
             .thumbnail(&app.books[0].book, &app.scheduler, Waker::new(|| {}))
@@ -740,6 +1211,16 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     );
     app.apply_result(moved);
     let original = app.session.current_anchor.clone();
+    let before = app.page_bitmap.clone().unwrap();
+    // Returning from a side-by-side contents panel must restore the partial
+    // first line and not just its text anchor.
+    app.set_viewport((523, 360), 1.0);
+    render(&mut app);
+    app.set_viewport((820, 360), 1.0);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor, original);
+    assert_eq!(app.session.scroll.unwrap().offset, 75);
+    assert!(app.page_bitmap.as_ref().unwrap().rgba() == before.rgba());
     app.set_theme(ThemeKind::Night);
     let night = request(&mut app);
     assert_eq!(
@@ -810,23 +1291,42 @@ fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
 fn mode_controls_and_wheel_are_scoped_to_the_reader() {
     let mut app = SepiaApp::from_samples(load_samples(), None);
     app.switch_sample(3);
-    app.show_settings = true;
+    app.settings.motion = false;
     let mut ctx = cpui::Context::new(Theme::light());
     let mut target = cpui::Offscreen::new(1040.0, 720.0, 1.25).unwrap();
     ctx.frame(&mut target, &mut app);
-    click_button(&mut ctx, "双页");
-    ctx.frame(&mut target, &mut app);
-    assert_eq!(app.mode, ReadingMode::Spread);
-    click_button(&mut ctx, "连续滚动");
-    ctx.frame(&mut target, &mut app);
-    assert_eq!(app.mode, ReadingMode::Scroll);
+    let (mut panel, mut surface) = settings_context(&mut app);
+    click_control(&mut panel, "排版");
+    panel.frame(&mut surface, &mut app);
+    for (label, mode) in [
+        ("双页", ReadingMode::Spread),
+        ("连续滚动", ReadingMode::Scroll),
+    ] {
+        click_control(&mut panel, "阅读模式");
+        panel.frame(&mut surface, &mut app);
+        click_control(&mut panel, label);
+        panel.frame(&mut surface, &mut app);
+        assert_eq!(app.settings.mode, mode);
+    }
     let _wakes = attach_worker(&mut app);
     render(&mut app);
-    ctx.input.pointer = Some((940.0, 310.0));
-    ctx.input.scroll = 64.0;
-    ctx.frame(&mut target, &mut app);
+    panel.input.pointer = Some((300.0, 310.0));
+    panel.input.scroll = 64.0;
+    panel.input.keys.push(Key::PageDown);
+    panel.frame(&mut surface, &mut app);
     assert_eq!(app.session.scroll.unwrap().offset, 0);
-    ctx.input.pointer = Some((300.0, 310.0));
+    click_control(&mut ctx, "目录");
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((120.0, 300.0));
+    for touch in [false, true] {
+        ctx.input.touch_scroll = touch;
+        ctx.input.scroll = 64.0;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.session.scroll.unwrap().offset, 0);
+    }
+    // Touch drags still reach the part of the page visible beside the drawer.
+    ctx.input.pointer = Some((550.0, 300.0));
+    ctx.input.touch_scroll = true;
     ctx.input.scroll = 64.0;
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.session.scroll.unwrap().offset, 80);
@@ -837,6 +1337,12 @@ fn mode_controls_and_wheel_are_scoped_to_the_reader() {
         .recv_timeout(TIMEOUT)
         .unwrap();
     app.apply_result(moved);
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.pointer = Some((120.0, 300.0));
+    ctx.input.scroll = 16.0;
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.scroll.unwrap().offset, 100);
     ctx.input.keys.push(Key::Up);
     ctx.frame(&mut target, &mut app);
     assert!(app.session.scroll.unwrap().offset < 80);

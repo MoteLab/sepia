@@ -5,8 +5,9 @@ use std::time::Instant;
 use sepia_core::{ChapterDoc, ReadingAnchor, ThemePalette};
 use sepia_layout::{ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout};
 use sepia_render::RenderedPage;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadingMode {
     #[default]
     Single,
@@ -21,7 +22,7 @@ impl ReadingMode {
         (Self::Scroll, "连续滚动"),
     ];
 
-    // A narrow drawer or window can temporarily leave too little room for two columns.
+    // A narrow window can temporarily leave too little room for two columns.
     pub fn effective(self, width: u32, scale: f32) -> Self {
         if self == Self::Spread && (width as f32) < 600.0 * scale {
             Self::Single
@@ -89,6 +90,8 @@ pub struct ScrollPosition {
     pub offset: u32,
     pub limit: u32,
     pub step: u32,
+    /// Signed distance from the anchored line, including gaps between paragraphs.
+    pub anchor_delta: i64,
 }
 
 /// Offsets of the page bodies in a continuous strip, plus its end. Discard
@@ -145,12 +148,13 @@ impl ScrollMap {
         }
     }
 
-    pub fn position(&self, y: u32) -> ScrollPosition {
+    fn position(&self, y: u32) -> ScrollPosition {
         let limit = self.starts.last().unwrap().saturating_sub(self.visible);
         ScrollPosition {
             offset: y.min(limit),
             limit,
             step: self.step,
+            anchor_delta: 0,
         }
     }
 
@@ -188,12 +192,13 @@ impl ScrollMap {
         self.position(self.starts[page.page_index] + (top as u32).saturating_sub(self.margin))
     }
 
-    pub fn anchor(
+    pub fn scroll_to(
         &self,
         chapter: &ChapterLayout,
         doc: &ChapterDoc,
-        pos: ScrollPosition,
-    ) -> (usize, ReadingAnchor) {
+        offset: u32,
+    ) -> (usize, ReadingAnchor, ScrollPosition) {
+        let mut pos = self.position(offset);
         let index = self.page_at(pos.offset);
         let page = &chapter.pages[index];
         let y = (pos.offset - self.starts[index] + self.margin) as f32;
@@ -208,7 +213,9 @@ impl ScrollMap {
             (_, Some(img)) => doc.anchor_at(img.block_index, img.byte_offset),
             _ => page.first_anchor_in_doc(doc),
         };
-        (index, anchor)
+        let aligned = self.at_anchor(page, &anchor);
+        pos.anchor_delta = i64::from(pos.offset) - i64::from(aligned.offset);
+        (index, anchor, pos)
     }
 
     /// The renderer caches full pages. A wheel event copies only visible rows,

@@ -15,7 +15,10 @@ pub(crate) fn run_benchmark(epub_path: Option<&Path>) {
     let mut renderer = PageRenderer::default();
     let init_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
-    println!("=== Sepia v0.1 Core Pipeline Benchmark ===");
+    println!(
+        "=== Sepia v{} Core Pipeline Benchmark ===",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Init (FontContext + Plan A fonts): {init_ms:.2} ms");
 
     if let Some(path) = epub_path {
