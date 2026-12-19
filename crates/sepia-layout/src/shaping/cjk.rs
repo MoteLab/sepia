@@ -43,7 +43,9 @@ pub(super) fn apply_boundaries(
         if inside_pair
             || (OPEN.contains(a) && !OPEN.contains(b))
             || (CLOSE.contains(b) && !CLOSE.contains(a))
-            || (matches!(a, '”' | '’' | '」' | '』') && matches!(b, '…' | '—'))
+            // Keep the first pair with preceding punctuation, but still
+            // allow a break between pairs in a long run.
+            || (matches!(b, '…' | '—') && !matches!(a, '…' | '—'))
         {
             builder.push(
                 StyleProperty::TextWrapMode(TextWrapMode::NoWrap),

@@ -684,6 +684,29 @@ fn text_reflow_only_repeats_the_passes_that_changed() {
 }
 
 #[test]
+fn punctuation_before_dashes_and_ellipses_stays_attached() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 312,
+        viewport_height_px: 480,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    for marks in ["，——", "，……", "。——", "”……"] {
+        let text = format!("美丽的早晨春光明媚{marks}细碎的雨丝正纷纷落下");
+        let doc = paragraph(&text, sepia_core::TextAlign::Justify);
+        let layout = engine.layout_chapter(&doc, &params);
+        assert!(
+            layout.pages[0]
+                .lines
+                .iter()
+                .any(|l| { text[l.byte_start as usize..l.byte_end as usize].contains(marks) }),
+            "{marks}"
+        );
+    }
+}
+
+#[test]
 fn overlong_punctuation_can_wrap_without_splitting_pairs() {
     let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
     let params = LayoutParams {
