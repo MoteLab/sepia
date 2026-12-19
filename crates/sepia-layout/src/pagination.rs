@@ -222,7 +222,9 @@ fn heading_following_height(heading: &crate::RawLine, following: &[FlowItem], he
     for item in following {
         let (needed, after) = match item {
             FlowItem::Line(next) if !next.page_break_before => {
-                if next.block_index != heading.block_index {
+                // All rows in a table share a block. Only the first row
+                // (including any wrapped lines) belongs to its heading.
+                if !next.is_heading || next.block_index != heading.block_index {
                     body_lines += 1;
                 }
                 (

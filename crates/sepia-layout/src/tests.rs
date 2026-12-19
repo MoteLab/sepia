@@ -63,6 +63,48 @@ fn consecutive_inline_images_keep_distinct_page_anchors() {
 }
 
 #[test]
+fn long_table_uses_available_space_after_a_paragraph() {
+    let rows: Vec<_> = (0..21).map(|i| vec![format!("Row {i}")]).collect();
+    let text = rows
+        .iter()
+        .map(|row| row[0].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doc = ChapterDoc::new(
+        "table",
+        "Table",
+        vec![
+            TextBlock::plain(
+                0,
+                BlockKind::Paragraph,
+                "Intro".into(),
+                BlockStyle::default(),
+            ),
+            TextBlock::plain(
+                1,
+                BlockKind::SimpleTable { rows },
+                text,
+                BlockStyle::default(),
+            ),
+        ],
+    );
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 680,
+        viewport_height_px: 480,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let layout = engine.layout_chapter(&doc, &params);
+    assert_eq!(layout.total_lines, 22);
+    assert_eq!(layout.page_count(), 2);
+    let first = &layout.pages[0].lines;
+    assert!(first.len() >= 4);
+    assert!(first[1].is_heading);
+    assert!(!first[2].is_heading && !first[3].is_heading);
+}
+
+#[test]
 fn table_page_anchors_follow_normalized_rows_and_wrapped_cells() {
     let rows: Vec<Vec<String>> = (0..12)
         .map(|n| vec![format!("第{n}行"), "中文长单元格内容".repeat(4)])
