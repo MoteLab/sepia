@@ -741,7 +741,12 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     app.apply_result(moved);
     let original = app.session.current_anchor.clone();
     app.set_theme(ThemeKind::Night);
-    render(&mut app);
+    let night = request(&mut app);
+    assert_eq!(
+        night.rgba[100 * stride..100 * stride + 4],
+        ThemeKind::Night.palette().bg
+    );
+    app.apply_result(night);
     assert_eq!(app.session.scroll.unwrap().offset, 75);
     assert_eq!(app.session.current_anchor, original);
 
@@ -771,6 +776,34 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     let resized = request(&mut app);
     assert_eq!(resized.anchor, anchor);
     assert!(resized.scroll.is_some());
+}
+
+#[test]
+fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
+    // At 2x, two 20.25 MiB pages cannot both fit in the 32 MiB page cache.
+    let (mut app, _wakes) = reader((3072, 1728));
+    app.set_viewport((3072, 1728), 2.0);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+    app.scroll_by(40.0);
+    let start = request(&mut app);
+    assert_eq!(start.scroll.unwrap().offset, 80);
+    let original = start.rgba.clone();
+    let misses = start.stats.page_misses;
+    app.apply_result(start);
+
+    for offset in [82, 84] {
+        app.scroll_by(1.0);
+        let next = request(&mut app);
+        assert_eq!(next.scroll.unwrap().offset, offset);
+        assert_eq!(next.stats.page_misses, misses);
+        assert!(next.from_cache);
+        app.apply_result(next);
+    }
+    app.scroll_by(-2.0);
+    let back = request(&mut app);
+    assert_eq!(back.scroll.unwrap().offset, 80);
+    assert!(back.rgba == original);
 }
 
 #[test]

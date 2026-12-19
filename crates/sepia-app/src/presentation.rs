@@ -98,6 +98,13 @@ pub struct ScrollMap {
     margin: u32,
     visible: u32,
     step: u32,
+    previous: Option<ScrollFrame>,
+}
+
+struct ScrollFrame {
+    offset: u32,
+    palette: ThemePalette,
+    rgba: Arc<[u8]>,
 }
 
 impl ScrollMap {
@@ -134,6 +141,7 @@ impl ScrollMap {
             margin,
             visible,
             step: visible - overlap.min(visible / 3),
+            previous: None,
         }
     }
 
@@ -206,7 +214,7 @@ impl ScrollMap {
     /// The renderer caches full pages. A wheel event copies only visible rows,
     /// never allocating an image as tall as the entire book or chapter.
     pub fn render(
-        &self,
+        &mut self,
         chapter: &ChapterLayout,
         pos: ScrollPosition,
         palette: ThemePalette,
@@ -220,24 +228,42 @@ impl ScrollMap {
         pixels.extend(palette.bg.repeat(width as usize * self.margin as usize));
         let mut from_cache = true;
         let end = pos.offset.saturating_add(self.visible);
+        let previous = self.previous.as_ref().filter(|p| p.palette == palette);
         for index in self.page_at(pos.offset)..self.starts.len() - 1 {
             let top = self.starts[index];
             if top >= end {
                 break;
             }
+            let first = top.max(pos.offset);
+            let last = self.starts[index + 1].min(end);
+            let len = (last - first) as usize * stride;
+            // A high-DPI page may evict its neighbor. Reuse the displayed
+            // rows so only pages with newly exposed content need a lookup.
+            if let Some(prev) = previous
+                && first >= prev.offset
+                && last <= prev.offset.saturating_add(self.visible)
+            {
+                let src = (first - prev.offset + self.margin) as usize * stride;
+                pixels.extend_from_slice(&prev.rgba[src..src + len]);
+                continue;
+            }
             let tile = page(index)?;
             from_cache &= tile.from_cache;
-            let first = top.max(pos.offset);
             let src = (first - top + self.margin) as usize * stride;
-            let len = (self.starts[index + 1].min(end) - first) as usize * stride;
             pixels.extend_from_slice(&tile.rgba[src..src + len]);
         }
         let remaining = (stride * height as usize - pixels.len()) / 4;
         pixels.extend(palette.bg.repeat(remaining));
+        let rgba: Arc<[u8]> = pixels.into();
+        self.previous = Some(ScrollFrame {
+            offset: pos.offset,
+            palette,
+            rgba: rgba.clone(),
+        });
         Some(RenderedPage {
             width,
             height,
-            rgba: Arc::from(pixels),
+            rgba,
             render_elapsed_us: start.elapsed().as_micros() as u64,
             from_cache,
         })

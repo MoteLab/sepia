@@ -256,11 +256,14 @@ pub fn spawn_render_worker(
                 let cached = cached_layout.as_mut().unwrap();
                 let chapter = &cached.layout;
                 let page_count = chapter.page_count();
-                let map = (req.mode == ReadingMode::Scroll).then(|| {
+                if req.mode == ReadingMode::Scroll {
                     cached
                         .scroll_map
-                        .get_or_insert_with(|| ScrollMap::new(chapter))
-                });
+                        .get_or_insert_with(|| ScrollMap::new(chapter));
+                } else {
+                    cached.scroll_map = None;
+                }
+                let map = cached.scroll_map.as_mut();
                 let (page_index, anchor, scroll) =
                     locate(&req.target, chapter, &doc, map.as_deref(), req.scroll);
 
