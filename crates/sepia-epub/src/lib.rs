@@ -28,6 +28,7 @@ use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter};
 /// without decompressing any body chapters.
 pub struct EpubBook {
     archive: EpubArchive,
+    background_ceiling: u64,
     metadata: BookMetadata,
     manifest_by_href: HashMap<String, ManifestItem>,
     spine: Vec<SpineItem>,
@@ -124,8 +125,25 @@ impl EpubBook {
             toc = fallback_toc_from_spine(&parsed.spine);
         }
 
+        // Scanned chapters can be evicted before the reader reaches them.
+        // Reserve a full pass over the spine, including linked stylesheets
+        // which may be read once per chapter. Use ZIP metadata only.
+        let styles = manifest_by_href
+            .values()
+            .filter(|item| item.media_type.eq_ignore_ascii_case("text/css"))
+            .filter_map(|item| archive.uncompressed_size(&item.href))
+            .fold(0u64, u64::saturating_add);
+        let reserve = parsed.spine.iter().fold(0u64, |total, item| {
+            total
+                .saturating_add(item.uncompressed_bytes)
+                .saturating_add(styles)
+        });
+        let total = limits.max_total_decompressed_bytes;
+        let background_ceiling = (total / 2).min(total.saturating_sub(reserve));
+
         Ok(Self {
             archive,
+            background_ceiling,
             metadata: parsed.metadata,
             manifest_by_href,
             spine: parsed.spine,
@@ -185,7 +203,7 @@ impl BookSource for EpubBook {
 
     fn load_background_chapter(&self, index: usize) -> Result<ChapterDoc, BookError> {
         let mut limits = self.limits();
-        limits.max_total_decompressed_bytes /= 2;
+        limits.max_total_decompressed_bytes = self.background_ceiling;
         self.read_chapter(index, limits)
     }
 

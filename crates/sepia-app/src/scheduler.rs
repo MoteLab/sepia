@@ -371,4 +371,72 @@ mod tests {
         assert!(scheduler.shared.state.cached(BookId(1), 0).is_none());
         assert!(scheduler.shared.state.cached(BookId(2), 0).is_some());
     }
+
+    #[test]
+    fn scans_leave_enough_budget_to_read_the_entire_spine() {
+        use crate::epub;
+        use sepia_epub::{EpubBook, ResourceLimits};
+        let manifest = (0..12)
+            .map(|i| {
+                format!(r#"<item id="id{i}" href="c{i}" media-type="application/xhtml+xml"/>"#)
+            })
+            .collect::<String>();
+        let spine = (0..12)
+            .map(|i| format!(r#"<itemref idref="id{i}"/>"#))
+            .collect::<String>();
+        let opf = format!(
+            r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <manifest>{manifest}</manifest><spine>{spine}</spine></package>"#
+        );
+        let body = format!("<p>{}</p>", "a".repeat(1000));
+        let mut files = vec![
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+        ];
+        let paths = (0..12).map(|i| format!("OEBPS/c{i}")).collect::<Vec<_>>();
+        for p in &paths {
+            files.push((p.as_str(), body.as_bytes()));
+        }
+        let bytes = epub::write_archive(std::io::Cursor::new(Vec::new()), &files)
+            .unwrap()
+            .into_inner();
+        let factory = || {
+            Arc::new(
+                EpubBook::from_bytes(
+                    bytes.clone(),
+                    ResourceLimits {
+                        max_total_decompressed_bytes: 14_500,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let control = factory();
+        for i in 0..12 {
+            control.load_chapter(i).unwrap();
+        }
+        assert!(control.total_decompressed_bytes() < 14_500);
+        let book: Arc<dyn BookSource> = factory();
+        let scheduler = Scheduler::default();
+        let id = BookId(1);
+        let latest = Arc::new(AtomicU64::new(1));
+        let mut plan = Plan {
+            id,
+            request: 1,
+            book: Arc::downgrade(&book),
+            latest: Arc::downgrade(&latest),
+            neighbor: Some(1),
+            waker: Waker::new(|| {}),
+        };
+        let mut scan = Scan::new(id, 12);
+        let (tx, rx) = unbounded();
+        scheduler.shared.load(id, book.as_ref(), 0).unwrap();
+        while scan.step(&mut plan, &scheduler.shared.state, &tx) {}
+        assert!(scan.stopped);
+        assert!(rx.is_empty());
+        for i in 1..12 {
+            scheduler.shared.load(id, book.as_ref(), i).unwrap();
+        }
+    }
 }
