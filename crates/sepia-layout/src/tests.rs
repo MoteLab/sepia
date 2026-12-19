@@ -648,6 +648,40 @@ fn mixed_spacing_counts_before_wrapping_and_justification_respects_breaks() {
 }
 
 #[test]
+fn line_spacing_tracks_scaled_runs_without_reshaping_plain_text() {
+    let mut doc = ChapterDoc::from_plain_text("ch", "ch", "前文\n\n放大的正文");
+    let scaled = &mut doc.blocks[1];
+    scaled.spans.push(InlineSpan::Text {
+        byte_range: 0..scaled.text.len() as u32,
+        style: InlineStyle {
+            scale_pct: 150,
+            ..Default::default()
+        },
+    });
+    let doc = std::sync::Arc::new(doc);
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let mut cache = crate::ReflowCache::default();
+    let mut params = LayoutParams {
+        viewport_width_px: 680,
+        viewport_height_px: 560,
+        scale_factor: 1.0,
+        typography: TypographyConfig {
+            font_size: 32.,
+            ..Default::default()
+        },
+    };
+    for (ratio, shaped) in [(1.65, 2), (1.2, 3), (2.2, 4), (2.2, 4)] {
+        params.typography.line_height_ratio = ratio;
+        params.viewport_height_px += 10;
+        let layout = cache.layout_chunk(&mut engine, &doc, 0, &params, &mut |_| None);
+        let line = &layout.pages[0].lines[1];
+        assert_eq!(line.runs[0].font_size_px, 48.);
+        assert!((line.line_height_px - 48. * ratio).abs() < 0.01);
+        assert_eq!(engine.text_passes.shaped, shaped);
+    }
+}
+
+#[test]
 fn text_reflow_only_repeats_the_passes_that_changed() {
     let doc = std::sync::Arc::new(paragraph(
         &"夜读Sepia书页。".repeat(60),

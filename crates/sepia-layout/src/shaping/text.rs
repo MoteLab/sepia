@@ -4,7 +4,9 @@ use parley::{
     Alignment, AlignmentOptions, FontFamily, FontWeight, IndentOptions, InlineBox, Layout,
     LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty, VerticalAlign,
 };
-use sepia_core::{BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, TextAlign, has_cjk};
+use sepia_core::{
+    BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, InlineSpan, TextAlign, has_cjk,
+};
 
 use super::{Shaper, cjk, fit_image_box, inline::InlineText, positioned_run};
 use crate::{FillKind, FlowItem, LineDeco, PositionedImage, RawLine, RunColorKind};
@@ -54,16 +56,22 @@ impl Shaper<'_> {
         } else {
             FontWeight::NORMAL
         };
-        // Use a fixed reference leading for text. Changing the user setting then
-        // moves baselines and page boundaries without rebuilding the shaped runs.
+        // A constant baseline adjustment only works for uniform font sizes.
+        // Let Parley resolve the actual line metrics for mixed-size runs.
         let mut inline = InlineText::new(&block.text, &block.spans);
+        let variable_size = block.spans.iter().any(|span| match span {
+            InlineSpan::Text { style, .. } | InlineSpan::Link { style, .. } => {
+                style.scale_pct != 100 || style.code || style.superscript || style.subscript
+            }
+            _ => false,
+        });
         let ratio = params.typography.line_height_ratio;
         const REFERENCE: f32 = 1.65;
         let (leading, extra) = if is_heading {
             (1.4, 0.0)
         } else if is_code {
             (1.45, 0.0)
-        } else if !inline.images.is_empty() {
+        } else if variable_size || !inline.images.is_empty() {
             (ratio, 0.0)
         } else {
             (REFERENCE, (ratio - REFERENCE) * font_size * scale)
@@ -113,7 +121,13 @@ impl Shaper<'_> {
             .filter(|_| inline.images.is_empty())
             .unwrap_or(&mut temporary);
         let justify_cjk = block.style.align == TextAlign::Justify && block_cjk && !is_code;
-        let layout = slot.get_or_insert_with(|| {
+        if slot
+            .as_ref()
+            .is_some_and(|cached| cached.leading != leading)
+        {
+            *slot = None;
+        }
+        let shaped = slot.get_or_insert_with(|| {
             #[cfg(test)]
             {
                 self.engine.text_passes.shaped += 1;
@@ -185,8 +199,9 @@ impl Shaper<'_> {
                 TextAlign::Start | TextAlign::Justify => Alignment::Start,
             };
             layout.set_alignment(alignment, AlignmentOptions::default());
-            Box::new(layout)
+            Box::new(crate::reflow::Shaped { leading, layout })
         });
+        let layout = &mut shaped.layout;
         if layout.layout_max_advance() != avail_width {
             #[cfg(test)]
             {

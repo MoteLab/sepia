@@ -5,7 +5,12 @@ use sepia_core::{ChapterDoc, ImageBlockData};
 
 use crate::{ChapterLayout, LayoutEngine, LayoutParams, RunColorKind, chunk_range};
 
-pub(super) type Slot = Option<Box<Layout<RunColorKind>>>;
+pub(super) struct Shaped {
+    pub leading: f32,
+    pub layout: Layout<RunColorKind>,
+}
+
+pub(super) type Slot = Option<Box<Shaped>>;
 
 /// The reader retains shaped paragraphs for just the active virtual chunk.
 /// A Weak distinguishes two books with identical hrefs without pinning the document.
