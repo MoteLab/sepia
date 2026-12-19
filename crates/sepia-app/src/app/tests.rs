@@ -876,3 +876,46 @@ fn thousand_chapters_calibrate_only_after_the_first_page_is_presented() {
         book.spine()[0].uncompressed_bytes
     );
 }
+
+#[test]
+fn scroll_starts_at_the_figure_above_its_caption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.epub");
+    let opf = br#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <manifest>
+          <item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+          <item id="b" href="b.png" media-type="image/png"/>
+        </manifest>
+        <spine><itemref idref="c"/></spine>
+    </package>"#;
+    let chapter = format!(
+        r#"<html><body><figure><img src="b.png"><figcaption>Caption</figcaption></figure><p>{}</p></body></html>"#,
+        "Reading is good. ".repeat(90)
+    );
+    let png = images::make_png(300, 400, [10, 20, 30, 255]).unwrap();
+    epub::write_archive(
+        std::fs::File::create(&path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/chapter.xhtml", chapter.as_bytes()),
+            ("OEBPS/b.png", &png),
+        ],
+    )
+    .unwrap();
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((640, 480), 1.0);
+    app.set_mode(ReadingMode::Scroll);
+    let first = request(&mut app);
+    assert_eq!(first.scroll.unwrap().offset, 0);
+    assert!(first.scroll.unwrap().limit > 0);
+    assert!(first.rgba.as_chunks::<4>().0.contains(&[10, 20, 30, 255]));
+    app.apply_result(first);
+
+    app.set_mode(ReadingMode::Single);
+    render(&mut app);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+    assert_eq!(app.session.scroll.unwrap().offset, 0);
+}

@@ -165,6 +165,13 @@ impl ScrollMap {
             .iter()
             .find(|i| i.block_index == anchor.block_index && i.byte_offset == anchor.byte_offset);
         let top = match (line, image) {
+            // A figure and its first caption line share a source position.
+            // Use the earlier top, but keep distinct inline-image anchors.
+            (Some(l), Some(img))
+                if l.block_index == anchor.block_index && anchor.inline_offset == 0 =>
+            {
+                img.y.min(l.top_px)
+            }
             (Some(l), _) if l.block_index == anchor.block_index => l.top_px,
             (_, Some(img)) => img.y,
             (Some(l), _) => l.top_px,
