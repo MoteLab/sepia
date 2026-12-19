@@ -82,6 +82,7 @@ pub struct Plan {
     pub request: u64,
     pub latest: Weak<AtomicU64>,
     pub neighbor: Option<usize>,
+    pub calculate: bool,
     pub waker: Waker,
 }
 
@@ -166,6 +167,9 @@ impl Scan {
         let Some(book) = plan.book.upgrade() else {
             return false;
         };
+        if !plan.calculate {
+            self.stopped = true;
+        }
         let neighbor = plan.neighbor.take();
         if neighbor.is_none() && self.stopped {
             return false;
@@ -316,6 +320,7 @@ mod tests {
             request: 1,
             book: Arc::downgrade(&book),
             latest: Arc::downgrade(&latest),
+            calculate: true,
             neighbor: None,
             waker: Waker::new(|| panic!("published partial weights")),
         };
@@ -345,6 +350,7 @@ mod tests {
             request,
             book: Arc::downgrade(&book),
             latest: Arc::downgrade(&latest),
+            calculate: true,
             neighbor: Some(0),
             waker: Waker::new(|| {}),
         };
@@ -426,6 +432,7 @@ mod tests {
             request: 1,
             book: Arc::downgrade(&book),
             latest: Arc::downgrade(&latest),
+            calculate: true,
             neighbor: Some(1),
             waker: Waker::new(|| {}),
         };

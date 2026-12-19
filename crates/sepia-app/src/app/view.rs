@@ -54,7 +54,7 @@ pub(crate) fn initial_client_size(work_width: f32, work_height: f32) -> (f32, f3
     )
 }
 
-pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
+pub(super) fn fit_initial_window(ui: &mut Ui<'_>, requested: (f32, f32)) {
     if !ui.local_mut("first_frame", || true, std::mem::take) || ui.window_maximized() {
         return;
     }
@@ -67,8 +67,15 @@ pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
         return;
     };
     let area = monitor.work_area;
-    let (width, height) = initial_client_size(area.w, area.h);
-    if (width, height) != DEFAULT_SIZE {
+    let (width, height) = if requested == DEFAULT_SIZE {
+        initial_client_size(area.w, area.h)
+    } else {
+        (
+            requested.0.min(area.w - 32.).max(MIN_SIZE.0),
+            requested.1.min(area.h - 64.).max(MIN_SIZE.1),
+        )
+    };
+    if (width, height) != requested {
         ui.set_window_size(width, height);
     }
 }
@@ -848,6 +855,6 @@ pub(crate) struct EmptyWindow;
 
 impl App for EmptyWindow {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        fit_initial_window(ui);
+        fit_initial_window(ui, DEFAULT_SIZE);
     }
 }

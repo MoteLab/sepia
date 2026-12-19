@@ -2,6 +2,10 @@
 //! the reader session, rendered page and settings with the original windows.
 use cpui::{AppControl, Locale, Options, Rect, Ui, Window};
 
+use sepia_storage::config;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
 use super::SepiaApp;
 use super::view::{DEFAULT_SIZE, MIN_SIZE, fit_initial_window};
 
@@ -43,6 +47,24 @@ pub(super) struct Windows {
     replacing: Option<Pair>,
     reader: Placement,
     settings: Placement,
+    saved: Option<(PathBuf, WindowState)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct WindowState {
+    width: f32,
+    height: f32,
+    maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_SIZE.0,
+            height: DEFAULT_SIZE.1,
+            maximized: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +103,44 @@ impl Placement {
 }
 
 impl Windows {
+    pub fn load(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let state: WindowState = match config::read(&path) {
+            Ok(state) => state,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WindowState::default(),
+            Err(e) => return Err(e),
+        };
+        if !state.width.is_finite() || !state.height.is_finite() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid window dimensions",
+            ));
+        }
+        self.reader.size = Some((
+            state.width.clamp(MIN_SIZE.0, 16384.),
+            state.height.clamp(MIN_SIZE.1, 16384.),
+        ));
+        self.reader.maximized = state.maximized;
+        self.saved = Some((path, state));
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if let Some((path, saved)) = &mut self.saved
+            && let Some((width, height)) = self.reader.size
+        {
+            let state = WindowState {
+                width,
+                height,
+                maximized: self.reader.maximized,
+            };
+            if state != *saved {
+                config::save(path, saved, &state)?;
+                *saved = state;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_settings(&self, window: Window) -> bool {
         window == self.current.settings
             || self.replacing.is_some_and(|pair| window == pair.settings)
@@ -90,8 +150,8 @@ impl Windows {
         if self.is_settings(ui.window()) {
             self.settings.observe(ui);
         } else {
-            if self.reader.size.is_none() {
-                fit_initial_window(ui);
+            if self.reader.position.is_none() && !self.reader.maximized {
+                fit_initial_window(ui, self.reader.size.unwrap_or(DEFAULT_SIZE));
             }
             self.reader.observe(ui);
         }

@@ -9,9 +9,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("sepia-epub", &["sepia-core"]),
     ("sepia-layout", &["sepia-core"]),
     ("sepia-render", &["sepia-core", "sepia-layout"]),
+    ("sepia-storage", &["sepia-core"]),
     (
         "sepia-app",
-        &["sepia-core", "sepia-epub", "sepia-layout", "sepia-render"],
+        &[
+            "sepia-core",
+            "sepia-epub",
+            "sepia-layout",
+            "sepia-render",
+            "sepia-storage",
+        ],
     ),
 ];
 
@@ -95,6 +102,7 @@ mod tests {
             {"name": "sepia-epub", "dependencies": [{"name": "sepia-core"}]},
             {"name": "sepia-layout", "dependencies": [{"name": "sepia-core"}]},
             {"name": "sepia-render", "dependencies": [{"name": "sepia-layout"}, {"name": "sepia-core"}]},
+            {"name": "sepia-storage", "dependencies": [{"name": "sepia-core"}]},
             {"name": "sepia-app", "dependencies": [{"name": "sepia-render"}, {"name": "cpui"}]},
             {"name": "xtask", "dependencies": [{"name": "serde_json"}]}
         ])).unwrap()

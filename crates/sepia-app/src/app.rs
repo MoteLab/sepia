@@ -1,4 +1,5 @@
 mod cover;
+mod library;
 mod progress;
 mod settings;
 #[cfg(test)]
@@ -70,7 +71,7 @@ enum Accuracy {
 pub(crate) struct BookEntry {
     id: BookId,
     label: String,
-    /// Stable file key for JSON progress persistence (`None` for ephemeral built-in samples).
+    /// Canonical path for opening the book and importing legacy progress (`None` for ephemeral built-in samples).
     book_key: Option<String>,
     pub(crate) book: Arc<dyn BookSource>,
     flat_toc: Vec<FlatTocRow>,
@@ -108,6 +109,11 @@ impl BookEntry {
             accuracy,
             painted: false,
         }
+    }
+
+    fn calibrate(&mut self, weights: Vec<u64>) {
+        self.prefix = Self::prefix_sums(weights);
+        self.accuracy = Accuracy::Calculated;
     }
 
     fn prefix_sums(mut weights: Vec<u64>) -> Vec<u64> {
@@ -173,6 +179,8 @@ pub(crate) struct SepiaApp {
     last_stats: RenderCacheStats,
     pub(crate) stale_drops: u64,
 
+    library_dir: Option<PathBuf>,
+    library: Option<library::Client>,
     progress: Option<ProgressWriter>,
     restore_failed: bool,
     close_failed: bool,
@@ -222,6 +230,8 @@ impl SepiaApp {
             last_from_cache: false,
             last_stats: RenderCacheStats::default(),
             stale_drops: 0,
+            library_dir: None,
+            library: None,
             progress: progress_store.map(ProgressWriter::new),
             restore_failed: false,
             close_failed: false,
@@ -250,6 +260,10 @@ impl SepiaApp {
 
     fn restore_saved_progress_for_active(&mut self) {
         self.restore_failed = false;
+        if self.library.is_some() {
+            self.open_library_entry();
+            return;
+        }
         let Some(writer) = &mut self.progress else {
             return;
         };
@@ -276,6 +290,8 @@ impl SepiaApp {
             if !self.restore_failed {
                 self.schedule(Action::Open);
             }
+        } else if let Some(client) = &self.library {
+            client.retry();
         } else if let Some(writer) = &self.progress {
             writer.retry();
         }
@@ -286,6 +302,9 @@ impl SepiaApp {
             return;
         }
         let entry = &self.books[self.active_book_idx];
+        if let Some(client) = &mut self.library {
+            client.adopted(entry.id, &self.session.current_anchor);
+        }
         if let Some(writer) = &mut self.progress
             && let Some(key) = &entry.book_key
         {
@@ -298,7 +317,9 @@ impl SepiaApp {
     }
 
     pub(crate) fn progress_error(&self) -> bool {
-        self.restore_failed || self.progress.as_ref().is_some_and(ProgressWriter::failed)
+        self.restore_failed
+            || self.library.as_ref().is_some_and(library::Client::failed)
+            || self.progress.as_ref().is_some_and(ProgressWriter::failed)
     }
 
     fn clear_page(&mut self, error: Option<String>) {
@@ -333,6 +354,10 @@ impl SepiaApp {
     }
 
     fn start_worker(&mut self, waker: Waker) {
+        if let Some(dir) = self.library_dir.take() {
+            self.library = Some(library::Client::start(dir, waker.clone()));
+            self.open_library_entry();
+        }
         if let Some(writer) = &mut self.progress {
             writer.waker = Some(waker.clone());
         }
@@ -358,7 +383,11 @@ impl SepiaApp {
         self.deferred_page = None;
         // Explicit navigation supersedes the fallback used after a failed restore.
         if matches!(action, Action::Turn | Action::Jump) {
-            self.restore_failed = false;
+            if let Some(client) = &mut self.library {
+                client.navigation();
+            } else {
+                self.restore_failed = false;
+            }
         }
         if let Some(log) = &mut self.frame_log {
             log.schedule(action, queued);
@@ -489,6 +518,7 @@ impl SepiaApp {
             request,
             latest: Arc::downgrade(&self.session.latest_request),
             neighbor,
+            calculate: entry.accuracy == Accuracy::Estimated,
             waker,
         };
         if entry.painted {
@@ -512,8 +542,10 @@ impl SepiaApp {
         while let Ok((id, weights)) = self.scheduler.calculated.try_recv() {
             let entry = &mut self.books[self.active_book_idx];
             if entry.id == id && weights.len() == entry.book.spine().len() {
-                entry.prefix = BookEntry::prefix_sums(weights);
-                entry.accuracy = Accuracy::Calculated;
+                if let Some(client) = &self.library {
+                    client.cache(id, &weights);
+                }
+                entry.calibrate(weights);
             }
         }
     }
@@ -704,7 +736,11 @@ impl App for SepiaApp {
             self.settings_view.dismiss();
             return true;
         }
-        self.close_failed = self.progress.as_ref().is_some_and(|writer| !writer.flush());
+        if self.windows.save().is_err() {
+            self.notice = Some("窗口尺寸未能保存到本地");
+        }
+        self.close_failed = self.progress.as_ref().is_some_and(|writer| !writer.flush())
+            || self.library.as_ref().is_some_and(|client| !client.flush());
         !self.close_failed
     }
 
@@ -719,6 +755,8 @@ impl App for SepiaApp {
         if self.worker_tx.is_none() {
             self.start_worker(app.waker());
         }
+
+        self.poll_library();
 
         // Windows skips UI passes for a minimized reader. Its settings
         // window still needs the new palette when the repaint completes.
@@ -752,11 +790,6 @@ impl App for SepiaApp {
             frame.pixels((rect.x, rect.y), w, h, page.rgba(), clip);
         }
     }
-}
-
-fn default_progress_store() -> Option<JsonProgressStore> {
-    ProjectDirs::from("io", "sepia", "Sepia")
-        .map(|dirs| JsonProgressStore::new(dirs.data_local_dir().join("progress.json")))
 }
 
 pub(crate) fn load_samples() -> Vec<BookEntry> {
@@ -805,10 +838,7 @@ fn discover_fixture_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
-    let progress_store = cli
-        .progress_file
-        .map(JsonProgressStore::new)
-        .or_else(default_progress_store);
+    let progress_store = cli.progress_file.map(JsonProgressStore::new);
 
     if cli.empty_window {
         let options = Options::new(format!("{TITLE} — 空窗基线"))
@@ -832,7 +862,17 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
         SepiaApp::from_samples(load_samples(), progress_store)
     };
     if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
-        app.load_settings(dirs.config_dir().join("settings.json"));
+        if app.progress.is_none() {
+            app.library_dir = Some(dirs.data_local_dir().to_owned());
+        }
+        app.load_settings(dirs.config_dir().join("config.toml"));
+        if app
+            .windows
+            .load(dirs.data_local_dir().join("window_state.toml"))
+            .is_err()
+        {
+            app.notice = Some("无法读取窗口尺寸，本次使用默认尺寸");
+        }
     }
     cpui::run(app.window_options(), app)
 }

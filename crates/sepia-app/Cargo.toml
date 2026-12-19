@@ -20,6 +20,7 @@ sepia-core.workspace = true
 sepia-epub.workspace = true
 sepia-layout.workspace = true
 sepia-render.workspace = true
+sepia-storage.workspace = true
 cpui.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true

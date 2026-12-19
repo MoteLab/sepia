@@ -12,7 +12,7 @@ cargo run --locked
 cargo run --locked --release -- example.epub
 ```
 
-不传文件时打开内置样本。阅读进度默认保存在应用本地数据目录的 `progress.json`，可用 `--progress-file target/demo-progress.json` 指定试读记录。崩溃日志保存在同一数据目录的 `logs/panic.log`。
+不传文件时打开内置样本。书库、阅读位置和章节权重保存在应用本地数据目录的 `library.db`。首次使用书库时会在同一事务内导入旧版 `progress.json`，保留原文件。旧记录按原路径认领，第一次用新版打开后即可改名或移动文件。传入 `--progress-file target/demo-progress.json` 时仅使用指定的 JSON 试读记录。崩溃日志保存在同一数据目录的 `logs/panic.log`。
 
 ## 目录与设置
 
@@ -33,7 +33,13 @@ cargo run --locked --release -- example.epub
 
 系统标题栏默认关闭，可拖动顶部空白区域移动窗口，双击最大化或还原。开启后由桌面环境绘制边框和标题栏。
 
-设置即时生效，关闭设置窗口或退出时保存至应用配置目录的 `settings.json`，所有书籍共用。
+设置即时生效，所有书籍共用。关闭设置窗口或退出时，程序会合并改动，原子写入应用配置目录的 `config.toml`。若该文件不存在，会先读取旧版 `settings.json`。窗口尺寸和最大化状态单独保存在本地数据目录的 `window_state.toml`。
+
+## 阅读位置与多窗口
+
+打开书籍时，阅读器按文件大小和首尾各 64 KiB 的 BLAKE3 指纹预览进度。后台核实完整内容后，才会将新位置写入对应书籍。若快速匹配有误且尚未翻页，会自动切换到核实后的位置。相同内容的多个副本共享阅读记录。
+
+多窗口同时阅读时，以最近一次翻页或跳转为准。缩放、换主题、退出不会覆盖其他窗口的新进度。若旧 JSON 损坏，先备份再修复，点击状态栏的「重试」即可重新导入并保存待写的位置。
 
 ## 阅读模式
 
@@ -45,7 +51,7 @@ cargo run --locked --release -- example.epub
 
 ## 开发检查
 
-`sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。
+`sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-storage` 管理 SQLite 书库、文件指纹与配置写入，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。
 
 ```sh
 cargo fmt --all --check

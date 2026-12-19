@@ -5,6 +5,7 @@ members = [
     "crates/sepia-epub",
     "crates/sepia-layout",
     "crates/sepia-render",
+    "crates/sepia-storage",
     "crates/sepia-app",
     "xtask",
 ]
@@ -26,6 +27,11 @@ sepia-core = { path = "crates/sepia-core" }
 sepia-epub = { path = "crates/sepia-epub" }
 sepia-layout = { path = "crates/sepia-layout" }
 sepia-render = { path = "crates/sepia-render", default-features = false }
+sepia-storage = { path = "crates/sepia-storage" }
+
+rusqlite = { version = "0.38", features = ["bundled"] }
+blake3 = "1"
+toml = "1"
 
 cpui = "0.4"
 parley = { version = "0.14", features = ["complex-scripts"] }

@@ -865,7 +865,7 @@ fn status_bar_slides_both_ways_without_moving_or_repaginating_the_page() {
 #[test]
 fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("config.toml");
     let mut app = SepiaApp::from_samples(load_samples(), None);
     app.load_settings(path.clone());
     assert!(app.settings.status_bar && app.settings.motion);
@@ -1844,4 +1844,149 @@ fn settings_text_keeps_contrast_across_themes() {
             assert!(ratio >= 4.5, "{kind:?} {label} contrast {ratio}");
         }
     }
+}
+
+#[test]
+fn independent_preference_edits_merge_without_touching_legacy_or_window_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("settings.json");
+    let old = br#"{"zoom_percent":125,"theme":"Sage"}"#;
+    std::fs::write(&legacy, old).unwrap();
+    let config = dir.path().join("config.toml");
+    let window = dir.path().join("window_state.toml");
+    let load = || {
+        let mut app = SepiaApp::from_samples(load_samples(), None);
+        app.load_settings(config.clone());
+        app.windows.load(window.clone()).unwrap();
+        app
+    };
+    let mut first = load();
+    let mut second = load();
+    assert_eq!(first.settings.zoom_percent, 125);
+    first.save_settings();
+    assert!(!config.exists());
+    first.settings.typography.font_size = 27.;
+    first.settings.theme = ThemeKind::Night;
+    second.settings.typography.margin_x = 34.;
+    first.save_settings();
+    second.save_settings();
+    assert!(!window.exists());
+    let mut restored = load();
+    assert_eq!(restored.settings.theme, ThemeKind::Night);
+    assert_eq!(restored.settings.typography.font_size, 27.);
+    assert_eq!(restored.settings.typography.margin_x, 34.);
+    assert_eq!(restored.settings.zoom_percent, 125);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(920., 680., 1.).unwrap();
+    ctx.frame(&mut target, &mut restored);
+    assert!(restored.close_requested(Window::MAIN));
+    assert_eq!(load().window_options().size, (920., 680.));
+    assert_eq!(std::fs::read(&legacy).unwrap(), old);
+    std::fs::write(&config, "broken = [").unwrap();
+    second.settings.motion = false;
+    second.save_settings();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "broken = [");
+}
+
+fn write_library_book(path: &Path) {
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>海边手记</dc:title><dc:creator>陈小溪</dc:creator></metadata>
+        <manifest>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="a"/><itemref idref="b"/></spine>
+    </package>"#;
+    let body = format!(
+        "<html><body>{}</body></html>",
+        "<p>潮水渐涨，没过了脚边的礁石。</p>".repeat(150)
+    );
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/a.xhtml", b"<html><body><p>Intro</p></body></html>"),
+            ("OEBPS/b.xhtml", body.as_bytes()),
+        ],
+    )
+    .unwrap();
+}
+
+fn open_with_library(path: &Path) -> SepiaApp {
+    let mut app = SepiaApp::from_epub_path(path, None).unwrap();
+    app.library_dir = Some(path.parent().unwrap().to_path_buf());
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    render(&mut app);
+    app
+}
+
+#[test]
+fn sqlite_reopens_renamed_book_and_late_reflow_in_old_window_never_reverts_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.epub");
+    write_library_book(&path);
+    let legacy = JsonProgressStore::new(dir.path().join("progress.json"));
+    legacy
+        .save_anchor(
+            book_key_for_path(&path),
+            "旧标题",
+            ReadingAnchor::start_of("OEBPS/b.xhtml"),
+        )
+        .unwrap();
+    let mut old = open_with_library(&path);
+    assert_eq!(old.session.spine_index, 1);
+    let mut new = open_with_library(&path);
+    new.turn_page(1);
+    render(&mut new);
+    let anchor = new.session.current_anchor.clone();
+    assert_ne!(anchor, old.session.current_anchor);
+    new.library
+        .as_ref()
+        .unwrap()
+        .cache(new.active_entry().id, &[7, 93]);
+    assert!(new.close_requested(Window::MAIN));
+    drop(new);
+    old.adjust_font_size(4.);
+    render(&mut old);
+    assert!(old.close_requested(Window::MAIN));
+    drop(old);
+    let renamed = dir.path().join("new.epub");
+    std::fs::rename(path, &renamed).unwrap();
+    let app = open_with_library(&renamed);
+    assert_eq!(app.session.current_anchor, anchor);
+    assert_eq!(app.active_entry().accuracy, Accuracy::Calculated);
+    assert_eq!(app.active_entry().prefix, [0, 7, 100]);
+    assert_eq!(legacy.load_all().unwrap().books.len(), 1);
+}
+
+#[test]
+fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.epub");
+    write_library_book(&path);
+    let json = dir.path().join("progress.json");
+    std::fs::write(&json, "damaged").unwrap();
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    app.library_dir = Some(dir.path().to_owned());
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert!(!app.close_requested(Window::MAIN));
+    assert!(app.progress_error());
+    assert_eq!(std::fs::read_to_string(&json).unwrap(), "damaged");
+    std::fs::rename(json, dir.path().join("preserved.json")).unwrap();
+    app.retry_progress();
+    assert!(app.close_requested(Window::MAIN));
+    assert!(!app.progress_error());
+    assert_eq!(
+        open_with_library(&path).session.current_anchor,
+        app.session.current_anchor
+    );
 }

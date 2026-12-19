@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use sepia_core::{ThemeKind, TypographyConfig};
 use sepia_layout::LayoutParams;
+use sepia_storage::config;
 use serde::{Deserialize, Serialize};
 
 use super::SepiaApp;
@@ -149,12 +150,29 @@ impl Settings {
     }
 
     fn read(path: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+        let mut settings: Self = match config::read(path) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::read(path.with_file_name("settings.json")) {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+                    Err(e) => return Err(e),
+                }
+            }
             Err(e) => return Err(e),
         };
-        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        if !settings.typography.font_size.is_finite()
+            || !settings.typography.line_height_ratio.is_finite()
+            || !settings.typography.margin_x.is_finite()
+            || !settings.typography.margin_y.is_finite()
+            || !settings.typography.paragraph_spacing.is_finite()
+            || !settings.typography.first_line_indent_em.is_finite()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-finite setting",
+            ));
+        }
         if !ZOOM_LEVELS
             .iter()
             .any(|&(pct, _)| pct == settings.zoom_percent)
@@ -167,15 +185,6 @@ impl Settings {
         t.margin_x = t.margin_x.clamp(16.0, 160.0);
         t.margin_y = t.margin_y.clamp(16.0, 100.0);
         Ok(settings)
-    }
-
-    fn write(&self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.persist(path)?;
-        Ok(())
     }
 }
 
@@ -203,7 +212,7 @@ impl SepiaApp {
         if let Some(file) = &mut self.settings_file
             && file.saved != self.settings
         {
-            if self.settings.write(&file.path).is_ok() {
+            if config::save(&file.path, &file.saved, &self.settings).is_ok() {
                 file.saved = self.settings.clone();
             } else {
                 self.notice = Some("设置未能保存到本地");
