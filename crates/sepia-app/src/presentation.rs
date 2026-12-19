@@ -31,22 +31,17 @@ impl ReadingMode {
         }
     }
 
+    pub fn column_width(self, width: u32) -> u32 {
+        if self == Self::Spread {
+            width / 2
+        } else {
+            width
+        }
+    }
+
     pub fn column_params(self, viewport: &LayoutParams) -> LayoutParams {
         let mut params = viewport.clone();
-        if self == Self::Spread {
-            params.viewport_width_px /= 2;
-        }
-        // Keep the minimum text area used by LayoutParams inside the bitmap.
-        let scale = params.scale_factor.max(0.5);
-        let max_margin = |size: u32| (size.saturating_sub(120) / 2) as f32 / scale;
-        params.typography.margin_x = params
-            .typography
-            .margin_x
-            .min(max_margin(params.viewport_width_px));
-        params.typography.margin_y = params
-            .typography
-            .margin_y
-            .min(max_margin(params.viewport_height_px));
+        params.viewport_width_px = self.column_width(viewport.viewport_width_px);
         params
     }
 }

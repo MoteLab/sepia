@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sepia_core::{ThemeKind, TypographyConfig};
+use sepia_layout::LayoutParams;
 use serde::{Deserialize, Serialize};
 
 use super::SepiaApp;
@@ -37,11 +38,19 @@ pub(crate) struct Settings {
     pub typography: TypographyConfig,
     pub theme: ThemeKind,
     pub mode: ReadingMode,
+    pub limit_line_width: bool,
     pub zoom_percent: u16,
     pub status_bar: bool,
     pub motion: bool,
     pub system_title_bar: bool,
     pub(super) toc_layout: TocLayout,
+}
+
+/// Bitmap width and text origin relative to the available pane, in device pixels.
+pub(super) struct PageInsets {
+    pub width: u32,
+    pub x: f32,
+    pub y: f32,
 }
 
 impl Default for Settings {
@@ -50,6 +59,7 @@ impl Default for Settings {
             typography: TypographyConfig::default(),
             theme: ThemeKind::Sepia,
             mode: ReadingMode::default(),
+            limit_line_width: true,
             zoom_percent: 100,
             status_bar: true,
             motion: true,
@@ -64,22 +74,78 @@ impl Settings {
         f32::from(self.zoom_percent) / 100.0
     }
 
-    pub(super) fn page_typography(
-        &self,
-        toc_open: bool,
-        viewport: (u32, u32),
-        scale: f32,
-    ) -> TypographyConfig {
-        let mut text = self.typography.clone();
-        if toc_open && self.toc_layout == TocLayout::Reflow {
+    // Limit the bitmap itself so resizing the surrounding paper needn't
+    // reflow or rasterize an unchanged column. Match LayoutParams rounding.
+    pub(super) fn page_width_limit(&self, available: u32, scale: f32) -> u32 {
+        if !self.limit_line_width {
+            return u32::MAX;
+        }
+        let columns = if self.mode.effective(available, scale) == ReadingMode::Spread {
+            2
+        } else {
+            1
+        };
+        let margin = (self.typography.margin_x * scale).round() as u32;
+        let text = (42.0 * self.typography.font_size * scale).round() as u32;
+        columns * (text + 2 * margin)
+    }
+
+    fn page_margins(&self, toc_open: bool, viewport: (u32, u32), scale: f32) -> (f32, f32) {
+        let text = &self.typography;
+        let (mut x, mut y) = (text.margin_x, text.margin_y);
+        // A fully fitting column has the same layout with or without the drawer.
+        if toc_open
+            && self.toc_layout == TocLayout::Reflow
+            && viewport.0 < self.page_width_limit(viewport.0, scale)
+        {
             // Leave room for eight ideographs and five lines where possible
             // in a narrow pane. Never change the user's saved margins.
             let fit = |extent: u32, body: f32| ((extent as f32 / scale - body) * 0.5).max(12.0);
             let line = text.font_size * text.line_height_ratio;
-            text.margin_x = text.margin_x.min(fit(viewport.0, 8.0 * text.font_size));
-            text.margin_y = text.margin_y.min(fit(viewport.1, 5.0 * line));
+            x = x.min(fit(viewport.0, 8.0 * text.font_size));
+            y = y.min(fit(viewport.1, 5.0 * line));
         }
-        text
+        // Keep LayoutParams' minimum text area inside each column. Use the
+        // same margins when positioning an old page and laying out a new one.
+        let mode = self.mode.effective(viewport.0, scale);
+        let max_margin = |size: u32| (size.saturating_sub(120) / 2) as f32 / scale.max(0.5);
+        (
+            x.min(max_margin(mode.column_width(viewport.0))),
+            y.min(max_margin(viewport.1)),
+        )
+    }
+
+    pub(super) fn page_params(
+        &self,
+        toc_open: bool,
+        viewport: (u32, u32),
+        scale: f32,
+    ) -> LayoutParams {
+        let mut text = self.typography.clone();
+        (text.margin_x, text.margin_y) = self.page_margins(toc_open, viewport, scale);
+        LayoutParams {
+            viewport_width_px: viewport.0,
+            viewport_height_px: viewport.1,
+            scale_factor: scale,
+            typography: text,
+        }
+    }
+
+    pub(super) fn page_insets(
+        &self,
+        docked: bool,
+        available: u32,
+        height: u32,
+        scale: f32,
+    ) -> PageInsets {
+        let width = available.min(self.page_width_limit(available, scale));
+        let (x, y) = self.page_margins(docked, (width, height), scale);
+        let inset = (available - width) / 2;
+        PageInsets {
+            width,
+            x: (x * scale).round() + inset as f32,
+            y: (y * scale).round(),
+        }
     }
 
     fn read(path: &Path) -> io::Result<Self> {

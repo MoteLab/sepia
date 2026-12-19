@@ -570,6 +570,65 @@ fn paragraph(text: &str, align: sepia_core::TextAlign) -> ChapterDoc {
 }
 
 #[test]
+fn chinese_paragraphs_keep_the_last_two_ideographs_together_when_they_fit() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let doc = load_fixture("chinese.txt");
+    let block = doc
+        .blocks
+        .iter()
+        .find(|b| b.text.ends_with("差别："))
+        .unwrap();
+    let params = LayoutParams {
+        viewport_width_px: 2225,
+        viewport_height_px: 1250,
+        scale_factor: 1.25,
+        typography: TypographyConfig::default(),
+    };
+    let layout = engine.layout_chapter(&doc, &params);
+    let lines: Vec<_> = layout
+        .pages
+        .iter()
+        .flat_map(|page| &page.lines)
+        .filter(|line| line.block_index == block.block_index)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].byte_end, lines[1].byte_start);
+    assert_eq!(&block.text[lines[1].byte_start as usize..], "差别：");
+}
+
+#[test]
+fn chinese_paragraph_ends_respect_graphemes_forced_breaks_and_narrow_columns() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    for (text, scale, expected) in [
+        ("春夏秋冬日差别", 1.0, "差别"),
+        ("春夏秋冬日差别。”", 1.0, "差别。”"),
+        ("春夏秋冬，差\u{fe00}别：", 1.0, "差\u{fe00}别："),
+        ("春夏秋冬日差别\u{fe00}：", 1.0, "差别\u{fe00}："),
+        ("春夏秋冬日差\n别：", 1.0, "别："),
+        ("春夏秋冬差别：", 2.5, "别："),
+    ] {
+        let params = LayoutParams {
+            viewport_width_px: 120,
+            viewport_height_px: 600,
+            scale_factor: scale,
+            typography: TypographyConfig {
+                margin_x: 0.0,
+                ..Default::default()
+            },
+        };
+        let layout =
+            engine.layout_chapter(&paragraph(text, sepia_core::TextAlign::Justify), &params);
+        let mut lines = layout.pages.iter().flat_map(|p| &p.lines).rev();
+        let last = lines.next().unwrap();
+        assert_eq!(
+            &text[last.byte_start as usize..last.byte_end as usize],
+            expected
+        );
+        assert_eq!(lines.next().unwrap().byte_end, last.byte_start);
+    }
+}
+
+#[test]
 fn chinese_punctuation_and_long_urls_keep_source_positions() {
     let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
     let raw = format!(

@@ -1,5 +1,5 @@
 //! Keep spacing in the layout, never in the text indexed by reading anchors.
-use parley::{BreakReason, Line, RangedBuilder, StyleProperty, TextWrapMode};
+use parley::{BreakReason, Line, RangedBuilder, StyleProperty, TextWrapMode, WordBreak};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::RunColorKind;
@@ -24,7 +24,9 @@ pub(super) fn apply_boundaries(
     builder: &mut RangedBuilder<'_, RunColorKind>,
     text: &str,
     font_size: f32,
+    paragraph_end: bool,
 ) {
+    let body_end = text.trim_end_matches(|ch: char| CLOSE.contains(ch)).len();
     let mut inside_pair = false;
     let mut pairs = text.grapheme_indices(true).peekable();
     while let Some((start, left)) = pairs.next() {
@@ -36,6 +38,17 @@ pub(super) fn apply_boundaries(
         if a.is_whitespace() || b.is_whitespace() {
             inside_pair = false;
             continue;
+        }
+        if paragraph_end && end + right.len() == body_end && han(a) && han(b) {
+            // Keep the last two ideographs together, allowing BreakWord
+            // to split them if the column is too narrow. Parley takes one
+            // preceding code point as context, so include a whole variant.
+            let from = if left.len() > a.len_utf8() {
+                start
+            } else {
+                end
+            };
+            builder.push(StyleProperty::WordBreak(WordBreak::KeepAll), from..body_end);
         }
         // Parley checks the previous atom's wrap mode at a candidate break.
         // Keep emergency breaks available in punctuation longer than a column.

@@ -19,7 +19,6 @@ use sepia_core::{
     book_key_for_path,
 };
 use sepia_epub::EpubBook;
-use sepia_layout::LayoutParams;
 use sepia_render::RenderCacheStats;
 
 use crate::cli::CliArgs;
@@ -156,11 +155,15 @@ pub(crate) struct SepiaApp {
     after_paint: Option<Plan>,
     cover: CoverLoader,
     show_toc: bool,
+    toc_sliding: bool,
+    deferred_page: Option<RenderResult>,
     settings_view: SettingsView,
     pub(crate) status_error: Option<String>,
 
     /// Cached CPUI Bitmap reused verbatim across idle frames.
     pub(crate) page_bitmap: Option<Bitmap>,
+    page_theme: Option<ThemeKind>,
+    page_width_limit: u32,
     page_revision: u64,
     page_clip_left: f32,
     last_layout_us: u64,
@@ -204,9 +207,13 @@ impl SepiaApp {
             after_paint: None,
             cover: CoverLoader::default(),
             show_toc: false,
+            toc_sliding: false,
+            deferred_page: None,
             settings_view: SettingsView::default(),
             status_error: None,
             page_bitmap: None,
+            page_theme: None,
+            page_width_limit: u32::MAX,
             page_revision: 0,
             page_clip_left: 0.0,
             last_layout_us: 0,
@@ -297,7 +304,9 @@ impl SepiaApp {
     fn clear_page(&mut self, error: Option<String>) {
         self.presented = None;
         self.after_paint = None;
+        self.deferred_page = None;
         self.page_bitmap = None;
+        self.page_theme = None;
         self.status_error = error;
         if let Some(log) = &mut self.frame_log {
             log.clear_accepted();
@@ -345,6 +354,8 @@ impl SepiaApp {
     }
 
     fn schedule_input(&mut self, action: Action, queued: Trace) {
+        // A reversal or a new destination supersedes any page waiting for the drawer.
+        self.deferred_page = None;
         // Explicit navigation supersedes the fallback used after a failed restore.
         if matches!(action, Action::Turn | Action::Jump) {
             self.restore_failed = false;
@@ -377,14 +388,9 @@ impl SepiaApp {
             spine_index: self.session.spine_index,
             layout_generation: self.session.gens.layout,
             paint_generation: self.session.gens.paint,
-            params: LayoutParams {
-                viewport_width_px: w,
-                viewport_height_px: h,
-                scale_factor: self.scale_factor,
-                typography: self
-                    .settings
-                    .page_typography(self.show_toc, (w, h), self.scale_factor),
-            },
+            params: self
+                .settings
+                .page_params(self.show_toc, (w, h), self.scale_factor),
             palette: self.settings.theme.palette(),
             mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
@@ -392,6 +398,19 @@ impl SepiaApp {
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         });
+    }
+
+    fn poll_render_results(&mut self) {
+        while let Some(res) = self.worker_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.apply_result(res);
+        }
+    }
+
+    fn set_toc_sliding(&mut self, sliding: bool) {
+        self.toc_sliding = sliding;
+        if !sliding && let Some(page) = self.deferred_page.take() {
+            self.apply_result(page);
+        }
     }
 
     pub(crate) fn apply_result(&mut self, mut res: RenderResult) {
@@ -407,6 +426,13 @@ impl SepiaApp {
             }
             self.session.chapter_failed();
             self.clear_page(Some(format!("章节加载失败：{err}")));
+            return;
+        }
+
+        // Keep the current line breaks, progress and bitmap together until the
+        // drawer reaches its destination. The first page can appear immediately.
+        if self.toc_sliding && self.page_bitmap.is_some() && self.session.page_count == 0 {
+            self.deferred_page = Some(res);
             return;
         }
 
@@ -429,6 +455,7 @@ impl SepiaApp {
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
+        self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);
         self.page_revision = res.request_id;
         let persist_start = self.frame_log.as_ref().map(|_| Instant::now());
         self.persist_progress();
@@ -543,7 +570,11 @@ impl SepiaApp {
         // apply_result already set an exact anchor for a settled page. Until then
         // keep the original destination, including fragment and last-page jumps.
         self.session.page_count = 0;
-        self.schedule(action);
+        // A font edit can also change the width cap in the next UI pass.
+        // Coalesce the two changes without losing the original input time.
+        if !self.session.dirty {
+            self.schedule(action);
+        }
     }
 
     fn adjust_font_size(&mut self, delta: f32) {
@@ -648,6 +679,11 @@ impl SepiaApp {
             return;
         }
         let had_viewport = self.viewport_phys != (0, 0);
+        if had_viewport {
+            // A native resize can trigger a redraw before the worker's wake.
+            // Present a completed frame before superseding its request.
+            self.poll_render_results();
+        }
         self.viewport_phys = size;
         self.scale_factor = scale;
         if had_viewport {
@@ -674,7 +710,7 @@ impl App for SepiaApp {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         // A page that finished while close_requested was flushing never reached the reader.
-        if !self.windows.reader_open(app) {
+        if !app.windows().contains(&self.windows.reader()) {
             app.quit();
             return;
         }
@@ -684,9 +720,19 @@ impl App for SepiaApp {
             self.start_worker(app.waker());
         }
 
-        while let Some(res) = self.worker_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.apply_result(res);
+        // Windows skips UI passes for a minimized reader. Its settings
+        // window still needs the new palette when the repaint completes.
+        if self
+            .page_theme
+            .is_some_and(|kind| kind != self.settings.theme)
+            && app.is_window_minimized(self.windows.reader())
+        {
+            self.set_toc_sliding(false);
+            if self.session.dirty {
+                self.dispatch_render();
+            }
         }
+        self.poll_render_results();
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {

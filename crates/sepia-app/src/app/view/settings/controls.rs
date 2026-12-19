@@ -1,6 +1,6 @@
 use cpui::{Align, Font, IconName, Theme, Ui};
 
-use super::{GROUP_INSET, HEADING_H, Setting, dim};
+use super::{GROUP_INSET, HEADING_H, Setting, control_text};
 
 const GLYPH_PAD: f32 = 8.0;
 
@@ -14,7 +14,7 @@ pub(super) fn group(ui: &mut Ui<'_>, heading: &str, contents: impl FnOnce(&mut U
     };
     ui.column().w_fill().children(|ui| {
         ui.row().w_fill().h(HEADING_H).children(|ui| {
-            ui.text(heading).text_sm().text_color(dim(theme));
+            ui.text(heading).text_sm().muted();
         });
         ui.column()
             .w_fill()
@@ -40,8 +40,6 @@ pub(super) fn reset_button(ui: &mut Ui<'_>, label: &str) -> bool {
     };
     ui.with_theme(
         Theme {
-            accent: dim(theme),
-            accent_hover: theme.accent,
             control_height: theme.control_height_sm,
             ..theme
         },
@@ -123,7 +121,7 @@ pub(super) fn choice<T: Copy + PartialEq>(
             .find(|(v, _)| v == field)
             .map_or("", |(_, label)| *label);
         let button = Theme {
-            foreground: theme.muted_foreground,
+            foreground: control_text(theme),
             spacing: 5.0,
             ..theme
         };

@@ -97,8 +97,8 @@ impl Windows {
         }
     }
 
-    pub fn reader_open(&self, app: &AppControl<'_>) -> bool {
-        app.windows().contains(&self.current.reader)
+    pub fn reader(&self) -> Window {
+        self.current.reader
     }
 }
 

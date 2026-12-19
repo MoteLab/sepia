@@ -6,7 +6,7 @@ pub(super) use settings::SettingsView;
 
 use cpui::{
     App, Button, Color, Element, Font, FontWeight, Gradient, IconName, Key, Motion, Place, Rect,
-    Theme, Ui,
+    Shortcut, Theme, Ui,
 };
 use sepia_core::ThemeKind;
 
@@ -21,6 +21,14 @@ const TOOLBAR_H: f32 = 40.0;
 pub(crate) const STATUSBAR_H: f32 = 26.0;
 pub(crate) const DEFAULT_SIZE: (f32, f32) = (1040.0, 760.0);
 pub(crate) const MIN_SIZE: (f32, f32) = (520.0, 420.0);
+
+fn contents_shortcut() -> Shortcut {
+    Shortcut::command('b')
+}
+
+fn settings_shortcut() -> Shortcut {
+    Shortcut::command(',')
+}
 
 /// Snap the remaining distance to device pixels. At fractional DPI this
 /// preserves the final glyph positions for the entire slide.
@@ -68,8 +76,9 @@ pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
 impl SepiaApp {
     pub(super) fn draw(&mut self, ui: &mut Ui<'_>) {
         self.windows.observe(ui);
-        // CPUI routes wheel notches using the global theme before building the UI.
-        ui.set_theme(reader_theme(self.settings.theme, self.settings.motion));
+        // Both windows follow the displayed page while its repaint is in flight.
+        let kind = self.page_theme.unwrap_or(self.settings.theme);
+        apply_theme(ui, kind, self.settings.motion);
         if let Some(message) = self.notice.take() {
             ui.toast(message).warning();
         }
@@ -96,6 +105,12 @@ impl SepiaApp {
         }
         self.reader_keys(ui);
         self.reader_window(ui);
+        // A resize or the last frame of a drawer slide can adopt a page in
+        // this pass. Changing the global theme makes CPUI rebuild before paint.
+        let current = self.page_theme.unwrap_or(self.settings.theme);
+        if current != kind {
+            apply_theme(ui, current, self.settings.motion);
+        }
         // A toolbar action in this pass can replace the book after the
         // page was declared. Only time a bitmap that still reaches paint.
         if self.page_bitmap.is_some()
@@ -169,9 +184,9 @@ impl SepiaApp {
         // The status bar occupies the bottom margin. Hiding it extends the
         // paper background without resizing or repaginating the reading surface.
         let footer_h = STATUSBAR_H.max(theme.control_height_sm + 2.0);
-        let travel = footer_h - INSET;
-        let extension = transition(ui, "status-bar", !status, travel);
-        let opacity = 1.0 - extension / travel;
+        let footer_travel = footer_h - INSET;
+        let extension = transition(ui, "status-bar", !status, footer_travel);
+        let opacity = 1.0 - extension / footer_travel;
         let gear = Rect::new(
             width - 34.0,
             height - footer_h - INSET * (1.0 - opacity),
@@ -184,25 +199,12 @@ impl SepiaApp {
         let buttons_w = self.contents_toggle(ui, toolbar_h);
         let inner_w = (width - 2.0 * INSET).max(1.0);
         let sidebar_w = contents::panel_width(inner_w);
-        let visible = transition(ui, "contents", self.show_toc, sidebar_w + INSET);
-        self.page_clip_left = INSET + visible;
-        // Use the destination width once per toggle. The animation only
-        // moves the cards and never sends intermediate widths to the worker.
-        let reserved = if self.show_toc && self.settings.toc_layout == TocLayout::Reflow {
-            sidebar_w + INSET
-        } else {
-            0.0
-        };
-        let page_w = (inner_w - reserved).max(1.0);
+        let drawer_travel = sidebar_w + INSET;
+        let visible = transition(ui, "contents", self.show_toc, drawer_travel);
+        let paper = Rect::new(INSET, page_top, inner_w, page_h);
         let scale = ui.scale_factor();
-        // CPUI rounds each edge independently. Rounding the length instead
-        // can resample a whole page for a one-pixel difference at fractional DPI.
-        let span = |start: f32, length: f32| {
-            (((start + length) * scale).round() - (start * scale).round()).max(1.0) as u32
-        };
-        let pixels = (span(INSET + reserved, page_w), span(page_top, page_h));
-        self.set_viewport(pixels, scale);
-        let mode = self.settings.mode.effective(pixels.0, scale);
+        let origin = self.position_page(paper, scale, drawer_travel, visible);
+        let mode = self.settings.mode.effective(self.viewport_phys.0, scale);
         let radius = theme.radius_lg;
         ui.column().fill().bg(theme.background).children(|ui| {
             // Extend only the bottom edge of the paper behind the fading bar.
@@ -231,7 +233,7 @@ impl SepiaApp {
                         .top(toolbar_h)
                         .left(0)
                         .size(inner_w, page_h)
-                        .children(|ui| self.reading_page(ui, mode, reserved, visible, gear));
+                        .children(|ui| self.reading_page(ui, mode, origin, visible, gear));
                     ui.row()
                         .absolute()
                         .left(0)
@@ -270,6 +272,51 @@ impl SepiaApp {
         });
     }
 
+    /// Request the final layout once and move the current bitmap with the drawer.
+    fn position_page(&mut self, paper: Rect, scale: f32, travel: f32, visible: f32) -> (f32, f32) {
+        self.page_clip_left = paper.x + visible;
+        let reflow = self.settings.toc_layout == TocLayout::Reflow;
+        let reserved = if reflow && self.show_toc { travel } else { 0.0 };
+        let offset = if reflow { visible } else { 0.0 };
+        // Match CPUI's independent rounding of the two physical edges.
+        let px = |x: f32| (x * scale).round() as u32;
+        let right = px(paper.right());
+        let span = |inset| right.saturating_sub(px(paper.x + inset)).max(1);
+        let available = span(reserved);
+        let limit = self.settings.page_width_limit(available, scale);
+        let width = available.min(limit);
+        let height = (px(paper.bottom()) - px(paper.y)).max(1);
+        // Drain the previous request under its own animation state, including
+        // a reversal that returns to the start within a single frame.
+        self.set_viewport((width, height), scale);
+        self.set_toc_sliding(offset != reserved);
+
+        // Center in the space visible now. A pending font or line-width
+        // change must not reposition the old page before its replacement.
+        let edge = px(paper.x + offset);
+        let shown = self.page_bitmap.as_ref().map_or(width, |p| p.size().0);
+        if shown == width {
+            self.page_width_limit = limit;
+        }
+        let extra = span(offset).saturating_sub(self.page_width_limit);
+        let mut left = (edge + extra / 2) as f32;
+        let mut top = 0.0;
+        if reflow && (self.toc_sliding || shown != width) {
+            // Margins shrink in a narrow pane. Move the text origin, including
+            // its margins, so it doesn't snap back when the bitmap is swapped.
+            let full = self.settings.page_insets(false, span(0.0), height, scale);
+            let docked = self.settings.page_insets(true, span(travel), height, scale);
+            if full.width != docked.width && (shown == full.width || shown == docked.width) {
+                let from = if shown == full.width { 0.0 } else { travel };
+                let delta = (visible - from) / travel;
+                let padding = (span(from) - shown) / 2;
+                left = (edge + padding) as f32 + ((docked.x - full.x) * delta).round();
+                top = ((docked.y - full.y) * delta).round();
+            }
+        }
+        (left / scale - paper.x, top / scale)
+    }
+
     // Keep the toggle fixed so a transition can be reversed in place.
     fn contents_toggle(&mut self, ui: &mut Ui<'_>, toolbar_h: f32) -> f32 {
         let theme = ui.theme();
@@ -280,14 +327,26 @@ impl SepiaApp {
         };
         ui.overlay(Place::At(INSET + 8.0, y)).children(|ui| {
             ui.with_theme(icons, |ui| {
-                let state = if self.show_toc {
-                    IconName::Sidebar
+                let (icon, action, key) = if self.show_toc {
+                    (IconName::Sidebar, "收起目录", Shortcut::new(Key::Escape))
                 } else {
-                    IconName::SidebarCollapsed
+                    (IconName::SidebarCollapsed, "展开目录", contents_shortcut())
                 };
-                if icon_control(ui, "目录", state).clicked() {
+                let toggle = ui
+                    .button("目录")
+                    .icon(icon)
+                    .icon_only()
+                    .ghost()
+                    .tooltip(format_args!("{action}　{key}"))
+                    .response();
+                if toggle.clicked() || ui.shortcut_pressed(contents_shortcut()) {
                     release_pointer_focus(ui);
                     self.show_toc = !self.show_toc;
+                } else if (toggle.hovered() || toggle.focused())
+                    && ui.input().keys.contains(&Key::Escape)
+                {
+                    // Escape also closes the drawer when its tooltip claims the key.
+                    self.show_toc = false;
                 }
             });
         });
@@ -395,31 +454,20 @@ impl SepiaApp {
         &mut self,
         ui: &mut Ui<'_>,
         mode: ReadingMode,
-        reserved: f32,
+        (left, top): (f32, f32),
         visible: f32,
         gear: Rect,
     ) {
-        // Move the page only when its replacement is ready. The drawer
-        // animates independently, without copying a full screen every frame.
         let pixels = self
             .page_bitmap
             .as_ref()
             .map_or(self.viewport_phys, |page| page.size());
-        let left = ui.local_mut(
-            "page-left",
-            || reserved,
-            |last| {
-                if pixels == self.viewport_phys {
-                    *last = reserved;
-                }
-                *last
-            },
-        );
         // The old page can outlive a DPI or zoom change. Its pixels still
         // occupy the same physical span at the new logical scale.
         let width = pixels.0 as f32 / self.scale_factor;
         let height = pixels.1 as f32 / self.scale_factor;
         let overlay = self.settings.toc_layout == TocLayout::Overlay;
+        let cropped = left + width > ui.window_size().0 - 2.0 * INSET + 1.0;
         let (_, page) = ui
             .column()
             .fill()
@@ -428,7 +476,7 @@ impl SepiaApp {
                 ui.column()
                     .absolute()
                     .left(left)
-                    .top(0)
+                    .top(top)
                     .size(width, height)
                     .center()
                     .children(|ui| {
@@ -445,16 +493,18 @@ impl SepiaApp {
                         }
                     });
                 let paper = ui.theme().surface;
-                ui.column()
-                    .absolute()
-                    .left(visible)
-                    .top(0)
-                    .bottom(0)
-                    .w(44)
-                    .when(overlay && visible > 0.0, |edge| {
-                        edge.bg_gradient(Gradient::linear(90.0, paper, paper.alpha(0.0)))
-                    })
-                    .children(|_| {});
+                // Soften just the cut edge of a line while the old page is wider.
+                let edge = ui.column().absolute().top(0).bottom(0).w(44);
+                let edge = if overlay && visible > 0.0 {
+                    edge.left(visible)
+                        .bg_gradient(Gradient::linear(90.0, paper, paper.alpha(0.0)))
+                } else if cropped {
+                    edge.right(0)
+                        .bg_gradient(Gradient::linear(90.0, paper.alpha(0.0), paper))
+                } else {
+                    edge
+                };
+                edge.children(|_| {});
             });
         let mut exposed = page.rect();
         exposed.x += visible;
@@ -694,11 +744,12 @@ fn icon_control<'u, 'a>(
     label: &str,
     icon: IconName,
 ) -> Element<'u, 'a, Button> {
-    ui.button(label)
-        .icon(icon)
-        .icon_only()
-        .tooltip(label)
-        .ghost()
+    let tip = match icon {
+        IconName::ChevronLeft => "上一页　←",
+        IconName::ChevronRight => "下一页　→",
+        _ => label,
+    };
+    ui.button(label).icon(icon).icon_only().tooltip(tip).ghost()
 }
 
 fn window_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
@@ -720,7 +771,21 @@ fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
     clicked
 }
 
-fn reader_theme(kind: ThemeKind, motion: bool) -> Theme {
+fn apply_theme(ui: &mut Ui<'_>, kind: ThemeKind, motion: bool) {
+    let theme = reader_theme(kind, motion);
+    // CPUI's palette fade loses text contrast between light and dark.
+    // Cancel even a fade inherited from another window, then restore motion
+    // globally for controls and wheel scrolling before building the UI.
+    if theme.motion > 0.0 && ui.theme().surface != theme.surface {
+        ui.set_theme(Theme {
+            motion: 0.0,
+            ..theme
+        });
+    }
+    ui.set_theme(theme);
+}
+
+pub(super) fn reader_theme(kind: ThemeKind, motion: bool) -> Theme {
     let palette = kind.palette();
     let base = if kind == ThemeKind::Night {
         Theme::dark()

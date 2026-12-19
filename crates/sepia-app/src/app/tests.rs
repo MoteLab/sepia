@@ -106,6 +106,10 @@ fn reader(size: (u32, u32)) -> (SepiaApp, Receiver<()>) {
 pub(crate) fn request(app: &mut SepiaApp) -> RenderResult {
     assert!(app.session.dirty);
     app.dispatch_render();
+    receive_page(app)
+}
+
+fn receive_page(app: &SepiaApp) -> RenderResult {
     app.worker_rx
         .as_ref()
         .unwrap()
@@ -185,6 +189,27 @@ fn late_results_cannot_undo_rapid_page_turns_or_resize() {
     assert_eq!(app.stale_drops, 3);
     assert_eq!(app.session.current_anchor, before);
     assert!(app.session.page_count < old_count);
+}
+
+#[test]
+fn resize_presents_a_ready_page_even_if_the_worker_wake_is_still_queued() {
+    let (mut app, wakes) = reader((900, 600));
+    render(&mut app);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    let anchor = app.session.current_anchor.clone();
+    app.set_viewport((720, 540), 1.0);
+    app.dispatch_render();
+    wakes.recv_timeout(TIMEOUT).unwrap();
+
+    // Windows delivers the next resize before processing the wake.
+    app.set_viewport((630, 500), 1.0);
+    assert_eq!(app.page_bitmap.as_ref().unwrap().size(), (720, 540));
+    let displayed = app.session.displayed_pagination(ReadingMode::Single);
+    assert!(displayed.page_count > 0);
+    assert_eq!(app.session.page_count, 0);
+    render(&mut app);
+    assert_eq!(app.page_bitmap.as_ref().unwrap().size(), (630, 500));
+    assert_eq!(app.session.current_anchor, anchor);
 }
 
 #[test]
@@ -427,6 +452,45 @@ fn tab_from_the_contents_toggle_reaches_open_before_the_window_controls() {
 }
 
 #[test]
+fn reader_shortcuts_match_the_hints_and_escape_works_over_the_drawer_button() {
+    use cpui::Shortcut;
+
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(900.0, 600.0, 1.25).unwrap();
+    let now = Instant::now();
+    ctx.input.time = Some(now);
+    ctx.frame(&mut surface, &mut app);
+    let hint = |ctx: &cpui::Context, label| {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.description())
+            .unwrap()
+            .to_owned()
+    };
+    let toggle = Shortcut::command('b');
+    let settings = Shortcut::command(',');
+    assert!(hint(&ctx, "目录").contains(&toggle.to_string()));
+    assert!(hint(&ctx, "设置").contains(&settings.to_string()));
+    ctx.input.shortcuts.push(toggle);
+    ctx.input.pointer = Some((24.0, 22.0));
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.time = Some(now + Duration::from_secs(1));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.show_toc);
+    assert!(hint(&ctx, "目录").contains(&Shortcut::new(Key::Escape).to_string()));
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    assert!(!app.show_toc);
+    ctx.input.shortcuts.push(settings);
+    let output = ctx.frame(&mut surface, &mut app);
+    assert_eq!(output.open_windows[0].0, Window::named("settings"));
+}
+
+#[test]
 fn side_by_side_contents_reflow_once_and_keep_page_numbers_until_the_new_page_arrives() {
     use std::sync::atomic::Ordering;
 
@@ -458,14 +522,18 @@ fn side_by_side_contents_reflow_once_and_keep_page_numbers_until_the_new_page_ar
         let generation = app.session.gens.layout;
         let old_page = bounds(&ctx, "Sepia reading page").unwrap();
         click_control(&mut ctx, "目录");
-        // Simulate a slow worker while the complete transition runs.
+        // A slow worker must not leave the old page hidden behind the drawer.
+        let old_revision = app.page_revision;
         for _ in 0..16 {
             now += Duration::from_millis(16);
             ctx.input.time = Some(now);
             ctx.frame(&mut surface, &mut app);
             assert_eq!(app.viewport_phys.0 < full.0, open);
             assert_eq!(app.viewport_phys.1, full.1);
-            assert_eq!(bounds(&ctx, "Sepia reading page"), Some(old_page));
+            let page = bounds(&ctx, "Sepia reading page").unwrap();
+            assert!((page.x0 as f32 - app.page_clip_left).abs() < 1.0);
+            assert_eq!(page.y0, old_page.y0);
+            assert_eq!(app.page_revision, old_revision);
             assert_eq!(app.session.gens.layout, generation + 1);
             assert_eq!(
                 app.session.latest_request.load(Ordering::Relaxed),
@@ -474,12 +542,7 @@ fn side_by_side_contents_reflow_once_and_keep_page_numbers_until_the_new_page_ar
             assert!(has_text(&ctx, previous));
             assert!(!has_text(&ctx, "排版中"));
         }
-        let result = app
-            .worker_rx
-            .as_ref()
-            .unwrap()
-            .recv_timeout(TIMEOUT)
-            .unwrap();
+        let result = receive_page(&app);
         app.apply_result(result);
         ctx.frame(&mut surface, &mut app);
         assert_eq!(app.session.current_anchor, anchor);
@@ -491,6 +554,156 @@ fn side_by_side_contents_reflow_once_and_keep_page_numbers_until_the_new_page_ar
         assert!(has_text(&ctx, next));
     }
     assert_eq!(app.viewport_phys, full);
+}
+
+#[test]
+fn reversing_the_drawer_keeps_the_title_and_lines_attached_to_its_edge() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.toc_layout = TocLayout::Reflow;
+    app.show_toc = true;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(920.0, 600.0, 1.25).unwrap();
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
+    ctx.frame(&mut surface, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    let original = surface.snapshot().pixels.to_vec();
+    let start = (app.page_clip_left * app.scale_factor).round() as usize;
+    let anchor = app.session.current_anchor.clone();
+    let revision = app.page_revision;
+    let mut previous = start;
+    let mut late = None;
+
+    // Four clicks 50 ms apart, with both early and late responses.
+    for frame in 0..26 {
+        let toggle = matches!(frame, 0 | 3 | 6 | 9);
+        if toggle {
+            click_control(&mut ctx, "目录");
+        }
+        now += Duration::from_nanos(16_666_667);
+        ctx.input.time = Some(now);
+        ctx.frame(&mut surface, &mut app);
+        if toggle {
+            let page = receive_page(&app);
+            if frame == 6 {
+                late = Some(page);
+            } else {
+                app.apply_result(page);
+            }
+        }
+        if frame == 10 {
+            app.apply_result(late.take().unwrap());
+        }
+        let edge = (app.page_clip_left * app.scale_factor).round() as usize;
+        assert!(edge.abs_diff(previous) < 80);
+        if frame == 2 {
+            assert!(edge < start);
+            assert_eq!(app.page_revision, revision);
+        }
+        previous = edge;
+        let image = surface.snapshot();
+        let stride = image.width as usize;
+        for y in 85..240 {
+            let row = y * stride;
+            assert!(
+                image.pixels[row + edge..row + edge + 600]
+                    == original[row + start..row + start + 600],
+                "title or wrapping changed in frame {frame}, row {y}"
+            );
+        }
+    }
+    assert!(app.show_toc);
+    assert_eq!(previous, start);
+    assert_eq!(app.session.current_anchor, anchor);
+    assert_eq!(app.page_bitmap.as_ref().unwrap().size(), app.viewport_phys);
+    assert_eq!(app.stale_drops, 1);
+}
+
+#[test]
+fn a_one_frame_reversal_discards_the_queued_layout_before_paint() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.toc_layout = TocLayout::Reflow;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(920.0, 600.0, 1.25).unwrap();
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
+    ctx.frame(&mut surface, &mut app);
+    let wakes = attach_worker(&mut app);
+    render(&mut app);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    let first = app.page_revision;
+    for _ in 0..2 {
+        click_control(&mut ctx, "目录");
+        now += Duration::from_millis(16);
+        ctx.input.time = Some(now);
+        ctx.frame(&mut surface, &mut app);
+        wakes.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(app.page_revision, first);
+    }
+    assert!(!app.show_toc && !app.toc_sliding);
+    app.poll_render_results();
+    assert_eq!(app.page_bitmap.as_ref().unwrap().size(), app.viewport_phys);
+}
+
+#[test]
+fn narrow_drawer_adjusts_the_text_insets_during_the_slide() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.toc_layout = TocLayout::Reflow;
+    app.adjust_margin_x(120.0);
+    app.adjust_margin_y(100.0);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(520., 420., 1.0).unwrap();
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
+    ctx.frame(&mut surface, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    let first_ink = |surface: &cpui::Offscreen, edge: f32| {
+        let image = surface.snapshot();
+        let mut x = usize::MAX;
+        let mut y = usize::MAX;
+        for (i, row) in image
+            .pixels
+            .chunks_exact(image.width as usize)
+            .enumerate()
+            .take(186)
+            .skip(120)
+        {
+            if let Some(j) = row
+                .iter()
+                .enumerate()
+                .skip(edge.round() as usize)
+                .find_map(|(j, p)| ((p & 255) < 140).then_some(j))
+            {
+                x = x.min(j);
+                y = y.min(i);
+            }
+        }
+        assert!(x != usize::MAX);
+        (x, y)
+    };
+    let mut last = first_ink(&surface, app.page_clip_left);
+    for open in [true, false] {
+        click_control(&mut ctx, "目录");
+        for frame in 0..16 {
+            now += Duration::from_millis(16);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut surface, &mut app);
+            if frame == 0 {
+                app.apply_result(receive_page(&app));
+            }
+            let origin = first_ink(&surface, app.page_clip_left);
+            assert!(
+                origin.0.abs_diff(last.0) < 36 && origin.1.abs_diff(last.1) <= 2,
+                "open={open}, frame={frame}, {last:?} -> {origin:?}"
+            );
+            last = origin;
+        }
+    }
 }
 
 #[test]
@@ -516,6 +729,61 @@ fn page_bitmap_matches_both_physical_edges_at_fractional_zoom_and_dpi() {
             assert_eq!(pixels, drawn);
         }
     }
+}
+
+#[test]
+fn wide_pages_recenter_without_reflow_until_the_reader_chooses_full_width() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.toc_layout = TocLayout::Reflow;
+    app.settings.motion = false;
+    app.adjust_margin_y(100.0);
+    // At exactly the limit, enabling it must update the alignment without
+    // needing a new bitmap. Widen only the window in the following frame.
+    assert!(app.settings.limit_line_width);
+    app.settings.limit_line_width = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(964.0, 420.0, 1.25).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    let gens = app.session.gens;
+    let anchor = app.session.current_anchor.clone();
+    let width = 42 * 25 + 2 * 70;
+    ctx.frame(&mut surface, &mut app);
+    app.settings.limit_line_width = true;
+    ctx.frame(&mut surface, &mut app);
+    let params = app.settings.page_params(false, app.viewport_phys, 1.25);
+    let mut surface = cpui::Offscreen::new(1792.0, 420.0, 1.25).unwrap();
+    for open in [false, true, false] {
+        if open != app.show_toc {
+            click_control(&mut ctx, "目录");
+        }
+        ctx.frame(&mut surface, &mut app);
+        let page = bounds(&ctx, "Sepia reading page").unwrap();
+        let center = (f64::from(app.page_clip_left) + 1792.0 - 6.0) * 0.5;
+        assert!(((page.x0 + page.x1) * 0.5 - center).abs() < 1.0);
+        assert_eq!(app.viewport_phys.0, width);
+        assert_eq!(app.session.gens, gens);
+        assert_eq!(
+            app.settings.page_params(open, app.viewport_phys, 1.25),
+            params
+        );
+    }
+    let centered = bounds(&ctx, "Sepia reading page");
+    let (mut panel, mut settings) = settings_context(&mut app);
+    click_control(&mut panel, "排版");
+    panel.frame(&mut settings, &mut app);
+    click_control(&mut panel, "限制行宽");
+    panel.frame(&mut settings, &mut app);
+    assert!(!app.settings.limit_line_width);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(bounds(&ctx, "Sepia reading page"), centered);
+    let full = receive_page(&app);
+    assert_eq!(full.width, 2225);
+    app.apply_result(full);
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "Sepia reading page").unwrap().x0 < 7.);
+    assert_eq!(app.session.current_anchor, anchor);
 }
 
 pub(crate) fn settings_context(app: &mut SepiaApp) -> (cpui::Context, cpui::Offscreen) {
@@ -1330,12 +1598,7 @@ fn mode_controls_and_wheel_are_scoped_to_the_reader() {
     ctx.input.scroll = 64.0;
     ctx.frame(&mut target, &mut app);
     assert_eq!(app.session.scroll.unwrap().offset, 80);
-    let moved = app
-        .worker_rx
-        .as_ref()
-        .unwrap()
-        .recv_timeout(TIMEOUT)
-        .unwrap();
+    let moved = receive_page(&app);
     app.apply_result(moved);
     ctx.input.keys.push(Key::Escape);
     ctx.frame(&mut target, &mut app);
@@ -1457,4 +1720,128 @@ fn scroll_starts_at_the_figure_above_its_caption() {
     app.set_mode(ReadingMode::Scroll);
     render(&mut app);
     assert_eq!(app.session.scroll.unwrap().offset, 0);
+}
+
+#[test]
+fn rapid_theme_changes_apply_the_whole_palette_in_both_windows() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    let mut reader = cpui::Context::new(Theme::light());
+    let mut page = cpui::Offscreen::new(760.0, 540.0, 1.25).unwrap();
+    reader.frame(&mut page, &mut app);
+    let _wakes = attach_worker(&mut app);
+    render(&mut app);
+    reader.frame(&mut page, &mut app);
+    let (mut settings, mut panel) = settings_context(&mut app);
+    app.set_theme(ThemeKind::Day);
+    let mut superseded = Some(request(&mut app));
+    let mut now = Instant::now();
+    for (kind, frames) in [
+        (ThemeKind::Night, 16),
+        (ThemeKind::Sage, 3),
+        (ThemeKind::Night, 1),
+        (ThemeKind::Day, 16),
+        (ThemeKind::Sepia, 1),
+    ] {
+        let shown = *reader.theme();
+        let target = view::reader_theme(kind, true);
+        assert!(target.motion > 0.0);
+        click_control(&mut settings, kind.label());
+        now += Duration::from_millis(16);
+        settings.input.time = Some(now);
+        settings.frame(&mut panel, &mut app);
+        reader.input.time = Some(now);
+        reader.frame(&mut page, &mut app);
+        assert_eq!(app.settings.theme, kind);
+        if let Some(late) = superseded.take() {
+            let revision = app.page_revision;
+            app.apply_result(late);
+            assert_eq!(app.page_revision, revision);
+        }
+        assert_eq!(*settings.theme(), shown);
+        assert_eq!(*reader.theme(), shown);
+        let result = receive_page(&app);
+        assert_eq!(result.rgba[..4], kind.palette().bg);
+        app.apply_result(result);
+        for frame in 0..frames {
+            now += Duration::from_millis(16);
+            settings.input.time = Some(now);
+            settings.frame(&mut panel, &mut app);
+            if frame == 0 {
+                // CPUI propagates the selected style to other windows before they draw.
+                reader.set_theme(target);
+            }
+            reader.input.time = Some(now);
+            reader.frame(&mut page, &mut app);
+            assert_eq!(app.settings.theme, kind);
+            assert_eq!(*settings.theme(), target, "settings {kind:?} frame {frame}");
+            assert_eq!(*reader.theme(), target, "reader {kind:?} frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn settings_text_keeps_contrast_across_themes() {
+    fn luminance(pixel: u32) -> f64 {
+        let [_, r, g, b] = pixel.to_be_bytes();
+        let linear = |byte| {
+            let x = f64::from(byte) / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.status_bar = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let window = Window::named("settings");
+    ctx.set_windows(window, &[Window::MAIN, window]);
+    ctx.set_text_antialias(cpui::TextAntialias::Grayscale);
+    // Use the book font so the captured strokes don't depend on system CJK fonts.
+    let font = sepia_layout::discover_font_dir()
+        .unwrap()
+        .join("LXGWWenKaiGBScreen.ttf");
+    let mut fonts = cpui::FontSet::default();
+    fonts.ui.insert(0, cpui::FontSpec::Path(font));
+    let scale = 1.25;
+    let px = |coord: f64| (coord * f64::from(scale)).round() as usize;
+    let mut surface = cpui::Offscreen::with_fonts(800.0, 560.0, scale, &fonts)
+        .unwrap()
+        .with_hinting(false);
+    for kind in ThemeKind::ALL {
+        app.set_theme(kind);
+        ctx.frame(&mut surface, &mut app);
+        let tree = ctx.accessibility();
+        let image = surface.snapshot();
+        let stride = image.width as usize;
+        for label in [
+            "阅读主题",
+            "界面",
+            "恢复默认状态栏",
+            "搜索设置",
+            "状态栏",
+            "显示页码或滚动进度，多章节书籍还可显示章节号和总进度",
+        ] {
+            let rect = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let rows = px(rect.y0) * stride..px(rect.y1) * stride;
+            let (mut low, mut high) = (1.0_f64, 0.0_f64);
+            for row in image.pixels[rows].chunks_exact(stride) {
+                for &pixel in &row[px(rect.x0)..px(rect.x1)] {
+                    let light = luminance(pixel);
+                    low = low.min(light);
+                    high = high.max(light);
+                }
+            }
+            let ratio = (high + 0.05) / (low + 0.05);
+            assert!(ratio >= 4.5, "{kind:?} {label} contrast {ratio}");
+        }
+    }
 }

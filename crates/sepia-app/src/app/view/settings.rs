@@ -3,7 +3,10 @@ mod controls;
 use cpui::{Color, IconName, Key, Rect, Scrollbar, Theme, Ui, accesskit::Role};
 use sepia_core::ThemeKind;
 
-use super::{SepiaApp, release_pointer_focus, theme_tile::theme_tile, window_buttons};
+use super::{
+    SepiaApp, contents_shortcut, release_pointer_focus, settings_shortcut, theme_tile::theme_tile,
+    window_buttons,
+};
 use crate::app::settings::{Settings, TocLayout, ZOOM_LEVELS};
 use crate::presentation::ReadingMode;
 use controls::{choice, group, number, reset_button, toggle};
@@ -14,8 +17,9 @@ const GROUP_INSET: f32 = 14.0;
 const GROUP_GAP: f32 = 16.0;
 const HEADING_H: f32 = 26.0;
 
-fn dim(theme: Theme) -> Color {
-    theme.surface.mix(theme.muted_foreground, 0.6)
+// Search and pressed choices have less contrast than the surrounding panel.
+fn control_text(theme: Theme) -> Color {
+    theme.muted_foreground.mix(theme.foreground, 0.2)
 }
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
@@ -71,7 +75,7 @@ impl SettingsView {
             .bg(theme.secondary)
             .children(|ui| {
                 let search = Theme {
-                    muted_foreground: dim(theme),
+                    muted_foreground: control_text(theme),
                     ..theme
                 };
                 ui.with_theme(search, |ui| {
@@ -164,9 +168,11 @@ impl SepiaApp {
                         );
                     })
             });
-        ui.tooltip_with(&button, "设置")
+        let shortcut = settings_shortcut();
+        ui.tooltip_with(&button, format_args!("打开设置　{shortcut}"))
             .delay(std::time::Duration::from_millis(500));
         if button.clicked()
+            || ui.shortcut_pressed(shortcut)
             || ui.key_pressed_on(&button, Key::Enter)
             || ui.key_pressed_on(&button, Key::Space)
         {
@@ -254,12 +260,12 @@ impl SepiaApp {
             .pl(padding)
             .pr(12)
             .gap(4)
-            .when(!focused, |row| row.opacity(0.7))
+            .when(!focused, |row| row.muted())
             .when(!self.settings.system_title_bar, |row| row.drag_window())
             .children(|ui| {
                 ui.text("设置").muted();
-                let faint = dim(ui.theme());
-                ui.icon(IconName::ChevronRight).size(12).text_color(faint);
+                let muted = ui.theme().muted_foreground;
+                ui.icon(IconName::ChevronRight).size(12).text_color(muted);
                 ui.text(heading).truncate();
                 ui.spacer();
                 if !self.settings.system_title_bar {
@@ -292,8 +298,13 @@ impl SepiaApp {
         }
         if section == Section::Typography || !query.is_empty() {
             let filter = if "排版".contains(query) { "" } else { query };
-            found |=
-                self.settings_group(ui, &defaults, filter, "正文", &[Mode, FontSize, LineHeight]);
+            found |= self.settings_group(
+                ui,
+                &defaults,
+                filter,
+                "正文",
+                &[Mode, FontSize, LineHeight, LineWidth],
+            );
             found |= self.settings_group(ui, &defaults, filter, "页边距", &[MarginX, MarginY]);
         }
         if section == Section::Shortcuts || !query.is_empty() {
@@ -312,7 +323,7 @@ impl SepiaApp {
         let thumb_h = (tile_w * 0.625).round();
         ui.column().w_fill().children(|ui| {
             ui.row().w_fill().h(HEADING_H).gap(8).children(|ui| {
-                ui.text("阅读主题").text_sm().text_color(dim(theme));
+                ui.text("阅读主题").text_sm().muted();
                 if self.settings.theme != ThemeKind::Sepia && reset_button(ui, "阅读主题") {
                     self.set_theme(ThemeKind::Sepia);
                 }
@@ -450,6 +461,14 @@ impl SepiaApp {
                     self.adjust_line_height(height);
                 }
             }
+            LineWidth => {
+                toggle(
+                    ui,
+                    item,
+                    &mut self.settings.limit_line_width,
+                    defaults.limit_line_width,
+                );
+            }
             MarginX => {
                 if let Some(margin) = number(
                     ui,
@@ -488,6 +507,7 @@ enum Setting {
     Mode,
     FontSize,
     LineHeight,
+    LineWidth,
     MarginX,
     MarginY,
 }
@@ -503,6 +523,7 @@ impl Setting {
             Self::Mode => "阅读模式",
             Self::FontSize => "字号",
             Self::LineHeight => "行距",
+            Self::LineWidth => "限制行宽",
             Self::MarginX => "左右页边距",
             Self::MarginY => "上下页边距",
         }
@@ -511,10 +532,11 @@ impl Setting {
     fn description(self) -> Option<&'static str> {
         match self {
             Self::Zoom => Some("同时缩放界面和正文"),
-            Self::StatusBar => Some("在底部显示页码、章节和进度"),
+            Self::StatusBar => Some("显示页码或滚动进度，多章节书籍还可显示章节号和总进度"),
             Self::Motion => Some("目录和控件切换时播放过渡动画"),
             Self::TitleBar => Some("由系统绘制标题栏和窗口边框"),
             Self::Contents => Some("目录与正文并排时会重新分页"),
+            Self::LineWidth => Some("每栏最多约 42 个全角字，关闭后使用全宽"),
             _ => None,
         }
     }
@@ -540,11 +562,16 @@ impl Setting {
 }
 
 fn shortcuts(ui: &mut Ui<'_>, query: &str) -> bool {
+    let contents = contents_shortcut().to_string();
+    let settings = settings_shortcut().to_string();
+    let apple = cfg!(target_vendor = "apple");
     let items = [
+        ("展开或收起目录", contents.as_str()),
+        ("打开设置", settings.as_str()),
         ("上一页", "← / Page Up"),
         ("下一页", "→ / Page Down / Space"),
-        ("上一章", "Ctrl + ←"),
-        ("下一章", "Ctrl + →"),
+        ("上一章", if apple { "⌥←" } else { "Ctrl + ←" }),
+        ("下一章", if apple { "⌥→" } else { "Ctrl + →" }),
         ("本章开头", "Home"),
         ("本章末尾", "End"),
         ("收起目录或关闭设置", "Esc"),

@@ -131,10 +131,6 @@ impl<'a> InlineText<'a> {
                 );
             }
         }
-
-        if block_cjk && !is_code {
-            super::cjk::apply_boundaries(builder, text, font_size);
-        }
     }
 }
 
