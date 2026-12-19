@@ -95,8 +95,19 @@ pub struct PositionedImage {
     pub inline_svg: Option<String>,
 }
 
+/// One visual grapheme in source coordinates. X is relative to the line
+/// origin, including text indent, mixed-script spacing and justification.
+#[derive(Debug, Clone, Copy)]
+pub struct TextCluster {
+    pub start: u32,
+    pub end: u32,
+    pub x: f32,
+    pub width: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct PositionedLine {
+    pub clusters: Vec<TextCluster>,
     /// Physical Y coordinate of the top of this line box on the page.
     pub top_px: f32,
     /// Physical Y coordinate of the baseline on the page.
@@ -227,6 +238,9 @@ impl ChapterLayout {
                 + page.lines.capacity() * std::mem::size_of::<PositionedLine>()
                 + page.images.capacity() * std::mem::size_of::<PositionedImage>()
                 + page.decorations.capacity() * std::mem::size_of::<PageDecoration>();
+            for line in &page.lines {
+                total += line.clusters.capacity() * std::mem::size_of::<TextCluster>();
+            }
             for runs in page
                 .lines
                 .iter()

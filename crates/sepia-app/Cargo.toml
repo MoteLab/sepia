@@ -22,6 +22,7 @@ sepia-layout.workspace = true
 sepia-render.workspace = true
 sepia-storage.workspace = true
 cpui.workspace = true
+memchr.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
 serde.workspace = true

@@ -160,6 +160,28 @@ impl ScrollMap {
             .min(self.starts.len() - 2)
     }
 
+    /// Same viewport transform used when copying rows from cached page images.
+    pub fn visible_pages(
+        &self,
+        pos: ScrollPosition,
+        mut visit: impl FnMut(usize, f32, std::ops::Range<f32>),
+    ) {
+        let end = pos.offset.saturating_add(self.visible);
+        for index in self.page_at(pos.offset)..self.starts.len() - 1 {
+            let top = self.starts[index];
+            if top >= end {
+                break;
+            }
+            let from = top.max(pos.offset) - pos.offset + self.margin;
+            let to = self.starts[index + 1].min(end) - pos.offset + self.margin;
+            visit(
+                index,
+                (i64::from(top) - i64::from(pos.offset)) as f32,
+                from as f32..to as f32,
+            );
+        }
+    }
+
     pub fn at_anchor(&self, page: &PageLayout, anchor: &ReadingAnchor) -> ScrollPosition {
         let key = (anchor.block_index, anchor.byte_offset, anchor.inline_offset);
         let line = page

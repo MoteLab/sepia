@@ -2093,3 +2093,172 @@ fn bookmark_drawer_survives_reflow_jump_and_deletion() {
     assert!(bounds(&ctx, "删除书签").is_none());
     assert_eq!(app.session.current_anchor, before);
 }
+
+fn tool_reader(path: &Path) -> (SepiaApp, cpui::Context, cpui::Offscreen) {
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>潮汐</dc:title></metadata>
+        <manifest>
+        <item id="first" href="first.xhtml" media-type="application/xhtml+xml"/>
+        <item id="second" href="second.xhtml" media-type="application/xhtml+xml"/>
+        <item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="first"/><itemref idref="second"/></spine></package>"#;
+    let first = r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        <p>山海之间<a epub:type="noteref" href="#here">注解</a>，风景如画<a href="notes.xhtml#there">[2]</a>。</p>
+        <aside id="here" epub:type="footnote"><p>章内的注释。</p></aside></body></html>"##;
+    let second =
+        "<html><body><p>İstanbul 的海<strong>Ab</strong><em>C</em>风吹来了。</p></body></html>";
+    let notes = r##"<html><body><p>无关</p><aside id="there"><p>独立文件的注释。</p><p>第二段。</p><a role="doc-backlink" href="first.xhtml">返回</a></aside></body></html>"##;
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/first.xhtml", first.as_bytes()),
+            ("OEBPS/second.xhtml", second.as_bytes()),
+            ("OEBPS/notes.xhtml", notes.as_bytes()),
+        ],
+    )
+    .unwrap();
+    let mut app = SepiaApp::from_epub_path(path, None).unwrap();
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(820., 500., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    attach_worker(&mut app);
+    render(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    (app, ctx, surface)
+}
+
+fn click_note(
+    app: &mut SepiaApp,
+    ctx: &mut cpui::Context,
+    surface: &mut cpui::Offscreen,
+    i: usize,
+) {
+    let area = bounds(ctx, "Sepia reading page").unwrap();
+    let rect = app.regions.notes[i].0;
+    ctx.input.pointer = Some((
+        area.x0 as f32 + rect.x + rect.w / 2.,
+        area.y0 as f32 + rect.y + rect.h / 2.,
+    ));
+    ctx.frame(surface, app);
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(surface, app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(surface, app);
+    assert!(app.note.is_some());
+}
+
+#[test]
+fn footnotes_open_internal_and_non_spine_targets_and_cancel_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut ctx, mut surface) = tool_reader(&dir.path().join("notes.epub"));
+    let before = app.session.current_anchor.clone();
+    let revision = app.page_revision;
+    assert_eq!(app.regions.notes.len(), 2);
+    for (i, text) in ["章内的注释。", "独立文件的注释。 第二段。"]
+        .into_iter()
+        .enumerate()
+    {
+        click_note(&mut app, &mut ctx, &mut surface, i);
+        let (send, rx) = crossbeam_channel::bounded(1);
+        app.scheduler.interactive(move || send.send(()).unwrap());
+        rx.recv_timeout(TIMEOUT).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.note.as_ref().unwrap().text, text);
+        click_control(&mut ctx, "返回正文");
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.note.is_none());
+        assert_eq!(app.session.current_anchor, before);
+        assert_eq!(app.page_revision, revision);
+    }
+    let (release, block) = crossbeam_channel::bounded(1);
+    app.scheduler.interactive(move || {
+        let _ = block.recv_timeout(TIMEOUT);
+    });
+    click_note(&mut app, &mut ctx, &mut surface, 0);
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    release.send(()).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.note.is_none());
+    assert_eq!(app.session.current_anchor, before);
+    assert_eq!(app.page_revision, revision);
+}
+
+#[test]
+fn find_cancels_older_queries_jumps_and_highlights_only_the_matching_text() {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut ctx, mut surface) = tool_reader(&dir.path().join("find.epub"));
+    let (wake, rx) = unbounded();
+    ctx.set_waker(Waker::new(move || {
+        let _ = wake.send(());
+    }));
+    let (release, blocked) = crossbeam_channel::bounded(1);
+    app.scheduler.interactive(move || {
+        let _ = blocked.recv_timeout(TIMEOUT);
+    });
+    ctx.input.shortcuts.push(cpui::Shortcut::command('f'));
+    ctx.frame(&mut surface, &mut app);
+    for query in ["山海", "海abc风"] {
+        let tree = ctx.accessibility();
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some("搜索本书"))
+            .unwrap();
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: Some(ActionData::Value(query.into()))
+        }));
+        ctx.frame(&mut surface, &mut app);
+    }
+    release.send(()).unwrap();
+    while app.search.as_ref().unwrap().matches.is_empty() {
+        rx.recv_timeout(TIMEOUT).unwrap();
+        ctx.frame(&mut surface, &mut app);
+    }
+    let hits = &app.search.as_ref().unwrap().matches;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].selection.spine, 1);
+    click_control(&mut ctx, "定位第 1 处");
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.spine_index, 1);
+    assert_eq!(
+        app.session.current_anchor.byte_offset,
+        "İstanbul 的".len() as u32
+    );
+    for mode in [
+        ReadingMode::Single,
+        ReadingMode::Spread,
+        ReadingMode::Scroll,
+    ] {
+        if mode != app.settings.mode {
+            app.set_mode(mode);
+            render(&mut app);
+        }
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.regions.highlights.len(), 1);
+        let r = app.regions.highlights[0];
+        assert!(r.x > 100. && r.w > 40. && r.w < 120. && r.h > 10.);
+    }
+    let marked = surface.snapshot().pixels.to_vec();
+    let revision = app.page_revision;
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    let changed = marked
+        .iter()
+        .zip(surface.snapshot().pixels.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 100 && changed < 6000, "{changed} changed pixels");
+    assert_eq!(app.page_revision, revision);
+}

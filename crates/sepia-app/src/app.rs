@@ -162,6 +162,10 @@ pub(crate) struct SepiaApp {
     cover: CoverLoader,
     shelf: Option<view::Shelf>,
     marks: Option<view::Marks>,
+    note: Option<view::Note>,
+    search: Option<crate::search::Search>,
+    selection: Option<crate::search::Selection>,
+    regions: crate::regions::Regions,
     show_toc: bool,
     toc_sliding: bool,
     deferred_page: Option<RenderResult>,
@@ -218,6 +222,10 @@ impl SepiaApp {
             cover: CoverLoader::default(),
             shelf: None,
             marks: None,
+            note: None,
+            search: None,
+            selection: None,
+            regions: Default::default(),
             show_toc: false,
             toc_sliding: false,
             deferred_page: None,
@@ -330,6 +338,7 @@ impl SepiaApp {
         self.presented = None;
         self.after_paint = None;
         self.deferred_page = None;
+        self.regions = Default::default();
         self.page_bitmap = None;
         self.page_theme = None;
         self.status_error = error;
@@ -419,6 +428,7 @@ impl SepiaApp {
         let entry = &self.books[self.active_book_idx];
         let request_id = self.session.next_request();
         let _ = tx.send(RenderRequest {
+            selection: self.selection.clone(),
             request_id,
             trace: self
                 .frame_log
@@ -496,6 +506,7 @@ impl SepiaApp {
         self.last_layout_reused = res.layout_reused;
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
+        self.regions = res.regions;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
         self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);
         self.page_revision = res.request_id;
@@ -573,6 +584,9 @@ impl SepiaApp {
 
     fn activate_book(&mut self) {
         self.close_failed = false;
+        self.note = None;
+        self.search = None;
+        self.selection = None;
         self.marks = None;
         self.cover.reset();
         self.clear_page(None);

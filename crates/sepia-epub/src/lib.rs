@@ -207,6 +207,22 @@ impl BookSource for EpubBook {
         self.read_chapter(index, limits)
     }
 
+    fn load_footnote(&self, target: &str) -> Result<String, BookError> {
+        let (path, id) = target.split_once('#').unwrap_or((target, ""));
+        let item = self
+            .manifest_by_href
+            .get(path)
+            .filter(|item| {
+                matches!(
+                    item.media_type.as_str(),
+                    "application/xhtml+xml" | "text/html"
+                )
+            })
+            .ok_or_else(|| BookError::NotFound(path.to_string()))?;
+        let bytes = self.archive.read_xhtml(&item.href)?;
+        xhtml::footnote_text(path, id, &bytes, self.limits())
+    }
+
     fn load_resource(&self, key: &str) -> Result<ResourceData, BookError> {
         let bytes = self.archive.read_resource(key)?;
         let media_type = self.manifest_by_href.get(key).map(|m| m.media_type.clone());

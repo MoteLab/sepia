@@ -231,6 +231,8 @@ impl SepiaApp {
             let mut shelf = Shelf::default();
             shelf.refresh(client, None);
             self.shelf = Some(shelf);
+            self.search = None;
+            self.marks = None;
             self.show_toc = false;
             self.set_toc_sliding(false);
         }
@@ -267,7 +269,7 @@ impl SepiaApp {
                     ui.text("我的书架").font_semibold().text_size(24);
                     ui.text(format_args!("{} 本", shelf.books.len())).muted();
                     ui.spacer();
-                    if !shelf.books.is_empty()
+                    if (!shelf.books.is_empty() || failed)
                         && ui
                             .button("打开 EPUB")
                             .primary()
@@ -337,6 +339,10 @@ impl SepiaApp {
         if sample {
             if !self.is_sample_mode {
                 self.books = crate::app::load_samples();
+                for entry in &mut self.books {
+                    entry.id = sepia_core::BookId(self.next_book_id);
+                    self.next_book_id += 1;
+                }
                 self.active_book_idx = 0;
                 self.is_sample_mode = true;
             }

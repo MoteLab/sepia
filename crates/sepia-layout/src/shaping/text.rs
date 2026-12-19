@@ -269,6 +269,9 @@ impl Shaper<'_> {
             } else {
                 Vec::new()
             };
+            let clusters = super::text_clusters(&line, &shifts, |byte| {
+                block.base_byte_offset + inline.source_position(byte).0
+            });
             let mut shifts = shifts.into_iter().peekable();
             let mut last_shift = 0.0;
             for item in line.items() {
@@ -331,6 +334,7 @@ impl Shaper<'_> {
             let (byte_start, inline_offset) = inline.source_position(text_range.start);
             let (byte_end, _) = inline.source_position(text_range.end);
             self.items.push(FlowItem::Line(RawLine {
+                clusters,
                 line_height_px: metrics.line_height + extra,
                 baseline_in_line,
                 x_offset_px,

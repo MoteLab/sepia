@@ -25,6 +25,7 @@ impl SepiaApp {
     }
 
     pub(super) fn open_marks(&mut self, add: bool) {
+        self.search = None;
         self.show_toc = true;
         if add && self.page_bitmap.is_some() {
             self.mark_request(MarkEdit::Add(

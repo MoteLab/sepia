@@ -16,7 +16,7 @@ use sepia_core::{ChapterDoc, ImageBlockData};
 pub use fonts::{LoadedFontInfo, discover_font_dir};
 pub use model::{
     ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout, PositionedGlyph,
-    PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind,
+    PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind, TextCluster,
 };
 pub use reflow::ReflowCache;
 
@@ -145,6 +145,7 @@ struct LineDeco {
 }
 
 struct RawLine {
+    clusters: Vec<TextCluster>,
     line_height_px: f32,
     baseline_in_line: f32,
     x_offset_px: f32,

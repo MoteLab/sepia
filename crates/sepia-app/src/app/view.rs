@@ -1,5 +1,8 @@
 mod contents;
+mod find;
 mod marks;
+mod note;
+pub(super) use note::Note;
 mod shelf;
 pub(super) use marks::Marks;
 pub(super) use shelf::Shelf;
@@ -126,14 +129,27 @@ impl SepiaApp {
             log.begin(ui);
         }
         self.poll_calculation();
-        if ui.key_pressed(Key::Escape) {
+        if self.note.is_none() && ui.key_pressed(Key::Escape) {
             self.show_toc = false;
+            self.search = None;
+            self.selection = None;
+            self.regions.highlights.clear();
         }
-        if ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark() {
+        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('f')) {
+            self.open_find();
+        }
+        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark()
+        {
             self.open_marks(true);
         }
-        self.reader_keys(ui);
+        if self.search.is_none() && self.note.is_none() {
+            self.reader_keys(ui);
+        }
         self.reader_window(ui);
+        self.note_popup(ui);
+        if !self.show_toc {
+            self.search = None;
+        }
         // A resize or the last frame of a drawer slide can adopt a page in
         // this pass. Changing the global theme makes CPUI rebuild before paint.
         let current = self.page_theme.unwrap_or(self.settings.theme);
@@ -372,6 +388,7 @@ impl SepiaApp {
                     release_pointer_focus(ui);
                     self.show_toc = !self.show_toc;
                     self.marks = None;
+                    self.search = None;
                 } else if (toggle.hovered() || toggle.focused())
                     && ui.input().keys.contains(&Key::Escape)
                 {
@@ -391,7 +408,7 @@ impl SepiaApp {
             3.0 * ui.theme().control_height + 14.0
         };
         let mut start = start;
-        if self.library.is_some() && !self.show_toc {
+        if !self.show_toc && (self.library.is_some() || !self.is_sample_mode) {
             ui.row()
                 .absolute()
                 .left(INSET + start)
@@ -399,10 +416,16 @@ impl SepiaApp {
                 .h(height)
                 .gap(2)
                 .children(|ui| {
-                    if icon_button(ui, "返回书架", IconName::Home) {
-                        self.show_shelf();
-                        ui.set_title(self.window_title());
-                        ui.waker().wake();
+                    if self.library.is_some() {
+                        if icon_button(ui, "返回书架", IconName::Home) {
+                            self.show_shelf();
+                            ui.set_title(self.window_title());
+                            ui.waker().wake();
+                        }
+                        start += ui.theme().control_height + 2.;
+                    }
+                    if icon_button(ui, "搜索本书", IconName::Search) {
+                        self.open_find();
                     }
                     start += ui.theme().control_height + 2.;
                     if self.can_bookmark() {
@@ -541,6 +564,19 @@ impl SepiaApp {
                                 .pointer_events_none()
                                 .aria_role(cpui::accesskit::Role::Image)
                                 .aria_label("Sepia reading page");
+                            if self.selection.is_some() {
+                                let scale = self.scale_factor;
+                                for r in &self.regions.highlights {
+                                    ui.column()
+                                        .absolute()
+                                        .left(r.x / scale)
+                                        .top(r.y / scale)
+                                        .size(r.w / scale, r.h / scale)
+                                        .rounded(2)
+                                        .bg(Color::hex(0xe5aa25).alpha(0.38))
+                                        .children(|_| {});
+                                }
+                            }
                         } else {
                             ui.text("正在排版渲染中…").muted();
                         }
@@ -562,6 +598,23 @@ impl SepiaApp {
         let mut exposed = page.rect();
         exposed.x += visible;
         exposed.w -= visible;
+        if self.note.is_some() {
+            return;
+        }
+        if let Some((x, y)) = ui.pointer()
+            && exposed.contains(x, y)
+            && page.hovered()
+        {
+            let px = (x - page.rect().x - left) * self.scale_factor;
+            let py = (y - page.rect().y - top) * self.scale_factor;
+            if let Some((_, target)) = self.regions.notes.iter().find(|(r, _)| r.contains(px, py)) {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+                if page.clicked() {
+                    self.open_note(ui, target.clone());
+                    return;
+                }
+            }
+        }
         if page.clicked() && self.show_toc && overlay {
             self.show_toc = false;
         } else if page.clicked()

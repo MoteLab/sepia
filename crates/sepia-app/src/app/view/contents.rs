@@ -76,6 +76,10 @@ impl SepiaApp {
                     .rounded_lg()
                     .disabled(!self.show_toc)
                     .children(|ui| {
+                        if self.search.is_some() {
+                            self.find_panel(ui, toolbar_h);
+                            return;
+                        }
                         if self.marks.is_some() {
                             self.bookmark_panel(ui, toolbar_h);
                             return;

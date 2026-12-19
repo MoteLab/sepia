@@ -53,6 +53,24 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn for_search(
+        &self,
+        id: BookId,
+        book: &dyn BookSource,
+        index: usize,
+    ) -> Option<Arc<ChapterDoc>> {
+        self.state
+            .cached(id, index)
+            .or_else(|| book.load_background_chapter(index).ok().map(Arc::new))
+    }
+
+    pub fn interactive(&self, job: impl FnOnce() + Send + 'static) {
+        self.state.interactions.fetch_add(1, Ordering::AcqRel);
+        if self.jobs.send(Work::Interactive(Box::new(job))).is_err() {
+            self.state.interactions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     pub fn load(
         &self,
         id: BookId,
@@ -126,11 +144,7 @@ impl Scheduler {
     // Submit a bounded unit of user-requested work (e.g. one search chapter,
     // footnote lookup or the thumbnail for an opened drawer).
     pub fn interactive(&self, job: impl FnOnce() + Send + 'static) {
-        let Shared { state, jobs } = &self.shared;
-        state.interactions.fetch_add(1, Ordering::AcqRel);
-        if jobs.send(Work::Interactive(Box::new(job))).is_err() {
-            state.interactions.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.shared.interactive(job);
     }
 
     pub fn presented(&self, plan: Plan) {
