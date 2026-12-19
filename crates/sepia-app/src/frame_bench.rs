@@ -6,7 +6,7 @@ use cpui::{Context, Key, Offscreen, Theme};
 
 use crate::app::{
     SepiaApp,
-    tests::{attach_worker, click_button},
+    tests::{attach_worker, click_control, settings_context, step_font},
 };
 use sepia_core::JsonProgressStore;
 
@@ -27,19 +27,19 @@ fn input_to_paint() {
     let mut ctx = Context::new(Theme::light());
     let mut surface = Offscreen::new(1040.0, 760.0, 1.0).unwrap();
 
-    let mut frame = |app: &mut SepiaApp, ctx: &mut Context| {
-        ctx.frame(&mut surface, app);
+    let frame = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| {
+        ctx.frame(surface, app);
         wakes.recv_timeout(Duration::from_secs(10)).unwrap();
         let page = app.worker_rx.as_ref().unwrap().try_recv().unwrap();
         app.apply_result(page);
         assert_eq!(app.stale_drops, 0);
         assert!(!app.progress_error() && app.page_bitmap.is_some());
-        let painted = ctx.frame(&mut surface, app);
+        let painted = ctx.frame(surface, app);
         assert!(painted.drawn && painted.repaint);
         // Run the deferred work normally started by the next native update.
         app.start_after_paint();
         // Collect the completed paint via the one follow-up frame requested by FrameLog.
-        let followup = ctx.frame(&mut surface, app);
+        let followup = ctx.frame(surface, app);
         assert!(!followup.repaint, "idle benchmark requested another frame");
         app.frame_log
             .as_mut()
@@ -48,24 +48,31 @@ fn input_to_paint() {
             .take()
             .expect("missing paint timing")
     };
-    frame(&mut app, &mut ctx);
+    frame(&mut app, &mut ctx, &mut surface);
 
     let mut turns = Vec::new();
     for _ in 0..64 {
         let previous = app.session.current_anchor.clone();
         ctx.input.keys.push(Key::PageDown);
-        turns.push(frame(&mut app, &mut ctx));
+        turns.push(frame(&mut app, &mut ctx, &mut surface));
         assert_ne!(app.session.current_anchor, previous);
     }
     assert!(app.session.spine_index > 0);
 
+    app.settings.motion = false;
+    click_control(&mut ctx, "设置");
+    ctx.frame(&mut surface, &mut app);
+    let (mut settings, mut panel) = settings_context(&mut app);
+    click_control(&mut settings, "排版");
+    settings.frame(&mut panel, &mut app);
     let anchor = app.session.current_anchor.clone();
     let mut font_sizes = Vec::new();
-    for label in ["A+", "A-"].into_iter().cycle().take(34) {
-        click_button(&mut ctx, label);
-        let old_size = app.typography.font_size;
-        font_sizes.push(frame(&mut app, &mut ctx));
-        assert_ne!(app.typography.font_size, old_size);
+    for increase in [true, false].into_iter().cycle().take(34) {
+        let old_size = app.settings.typography.font_size;
+        step_font(&mut settings, increase);
+        settings.frame(&mut panel, &mut app);
+        font_sizes.push(frame(&mut app, &mut ctx, &mut surface));
+        assert_ne!(app.settings.typography.font_size, old_size);
         assert_eq!(app.session.current_anchor, anchor);
     }
 

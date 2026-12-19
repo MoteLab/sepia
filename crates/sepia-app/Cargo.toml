@@ -23,8 +23,10 @@ sepia-render.workspace = true
 cpui.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 zip.workspace = true
 png.workspace = true
-tempfile.workspace = true

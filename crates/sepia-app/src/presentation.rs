@@ -5,8 +5,9 @@ use std::time::Instant;
 use sepia_core::{ChapterDoc, ReadingAnchor, ThemePalette};
 use sepia_layout::{ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout};
 use sepia_render::RenderedPage;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadingMode {
     #[default]
     Single,
@@ -21,7 +22,7 @@ impl ReadingMode {
         (Self::Scroll, "连续滚动"),
     ];
 
-    // A narrow drawer or window can temporarily leave too little room for two columns.
+    // A narrow window can temporarily leave too little room for two columns.
     pub fn effective(self, width: u32, scale: f32) -> Self {
         if self == Self::Spread && (width as f32) < 600.0 * scale {
             Self::Single
@@ -30,22 +31,17 @@ impl ReadingMode {
         }
     }
 
+    pub fn column_width(self, width: u32) -> u32 {
+        if self == Self::Spread {
+            width / 2
+        } else {
+            width
+        }
+    }
+
     pub fn column_params(self, viewport: &LayoutParams) -> LayoutParams {
         let mut params = viewport.clone();
-        if self == Self::Spread {
-            params.viewport_width_px /= 2;
-        }
-        // Keep the minimum text area used by LayoutParams inside the bitmap.
-        let scale = params.scale_factor.max(0.5);
-        let max_margin = |size: u32| (size.saturating_sub(120) / 2) as f32 / scale;
-        params.typography.margin_x = params
-            .typography
-            .margin_x
-            .min(max_margin(params.viewport_width_px));
-        params.typography.margin_y = params
-            .typography
-            .margin_y
-            .min(max_margin(params.viewport_height_px));
+        params.viewport_width_px = self.column_width(viewport.viewport_width_px);
         params
     }
 }
@@ -89,6 +85,8 @@ pub struct ScrollPosition {
     pub offset: u32,
     pub limit: u32,
     pub step: u32,
+    /// Signed distance from the anchored line, including gaps between paragraphs.
+    pub anchor_delta: i64,
 }
 
 /// Offsets of the page bodies in a continuous strip, plus its end. Discard
@@ -145,12 +143,13 @@ impl ScrollMap {
         }
     }
 
-    pub fn position(&self, y: u32) -> ScrollPosition {
+    fn position(&self, y: u32) -> ScrollPosition {
         let limit = self.starts.last().unwrap().saturating_sub(self.visible);
         ScrollPosition {
             offset: y.min(limit),
             limit,
             step: self.step,
+            anchor_delta: 0,
         }
     }
 
@@ -188,12 +187,13 @@ impl ScrollMap {
         self.position(self.starts[page.page_index] + (top as u32).saturating_sub(self.margin))
     }
 
-    pub fn anchor(
+    pub fn scroll_to(
         &self,
         chapter: &ChapterLayout,
         doc: &ChapterDoc,
-        pos: ScrollPosition,
-    ) -> (usize, ReadingAnchor) {
+        offset: u32,
+    ) -> (usize, ReadingAnchor, ScrollPosition) {
+        let mut pos = self.position(offset);
         let index = self.page_at(pos.offset);
         let page = &chapter.pages[index];
         let y = (pos.offset - self.starts[index] + self.margin) as f32;
@@ -208,7 +208,9 @@ impl ScrollMap {
             (_, Some(img)) => doc.anchor_at(img.block_index, img.byte_offset),
             _ => page.first_anchor_in_doc(doc),
         };
-        (index, anchor)
+        let aligned = self.at_anchor(page, &anchor);
+        pos.anchor_delta = i64::from(pos.offset) - i64::from(aligned.offset);
+        (index, anchor, pos)
     }
 
     /// The renderer caches full pages. A wheel event copies only visible rows,

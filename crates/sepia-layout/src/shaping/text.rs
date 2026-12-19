@@ -186,6 +186,10 @@ impl Shaper<'_> {
                 &self.latin_stack,
                 &self.mono_stack,
             );
+            if block_cjk && !is_code {
+                let paragraph_end = !continues && matches!(block.kind, BlockKind::Paragraph);
+                cjk::apply_boundaries(&mut builder, text, font_size, paragraph_end);
+            }
 
             let mut layout: Layout<RunColorKind> = builder.build(text);
             if indent_px > 0.0 {

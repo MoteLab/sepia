@@ -9,6 +9,7 @@ use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
 use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, ReflowCache, discover_font_dir};
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
+use crate::app::toc::ChapterToc;
 use crate::frame_log::Trace;
 use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, pair_pages};
 use crate::session::PageTarget;
@@ -18,6 +19,7 @@ pub struct RenderRequest {
     pub trace: Trace,
     pub book_id: BookId,
     pub book: Arc<dyn BookSource>,
+    pub toc_by_spine: Arc<[ChapterToc]>,
     pub spine_index: usize,
     pub layout_generation: u64,
     pub paint_generation: u64,
@@ -25,6 +27,7 @@ pub struct RenderRequest {
     pub palette: ThemePalette,
     pub mode: ReadingMode,
     pub scroll: Option<ScrollPosition>,
+    pub scroll_anchor_delta: i64,
     pub target: PageTarget,
     pub prefetch_dir: i8,
 }
@@ -163,6 +166,9 @@ pub fn spawn_render_worker(
                     continue;
                 }
 
+                if let Some(toc) = req.toc_by_spine.get(req.spine_index) {
+                    toc.resolve_sections(&doc);
+                }
                 let chunk_count = doc.virtual_chunks.len().max(1);
                 let chunk_index = match &mut req.target {
                     PageTarget::Anchor {
@@ -264,8 +270,7 @@ pub fn spawn_render_worker(
                     cached.scroll_map = None;
                 }
                 let map = cached.scroll_map.as_mut();
-                let (page_index, anchor, scroll) =
-                    locate(&req.target, chapter, &doc, map.as_deref(), req.scroll);
+                let (page_index, anchor, scroll) = locate(&req, chapter, &doc, map.as_deref());
 
                 renderer.retain_generation(cached.cache_generation, req.paint_generation);
                 let book_ref = req.book.as_ref();
@@ -350,32 +355,42 @@ pub fn spawn_render_worker(
 }
 
 fn locate(
-    target: &PageTarget,
+    req: &RenderRequest,
     chapter: &ChapterLayout,
     doc: &ChapterDoc,
     map: Option<&ScrollMap>,
-    previous: Option<ScrollPosition>,
 ) -> (usize, ReadingAnchor, Option<ScrollPosition>) {
     let last = chapter.page_count() - 1;
-    match target {
-        PageTarget::Anchor { anchor, .. } => {
+    match &req.target {
+        PageTarget::Anchor {
+            anchor,
+            preserve_exact,
+        } => {
             let index = chapter.page_for_anchor(anchor);
-            // Preserve sub-line scroll on a repaint. A reflow discards the
-            // old pixel offset and resolves the same UTF-8 position again.
-            let scroll =
-                map.map(|m| previous.unwrap_or_else(|| m.at_anchor(&chapter.pages[index], anchor)));
+            let scroll = map.map(|m| {
+                // Keep the exact scroll offset on repaint. On reflow, resolve
+                // the same text and keep its sub-line offset, even at the end.
+                if let Some(pos) = req.scroll {
+                    return pos;
+                }
+                let mut pos = m.at_anchor(&chapter.pages[index], anchor);
+                if *preserve_exact {
+                    pos.anchor_delta = req.scroll_anchor_delta;
+                    pos.offset = (i64::from(pos.offset) + pos.anchor_delta)
+                        .clamp(0, i64::from(pos.limit)) as u32;
+                }
+                pos
+            });
             (index, anchor.clone(), scroll)
         }
         PageTarget::Scroll { offset, .. } => {
             let map = map.expect("pixel offsets only apply to scroll mode");
-            let pos = map.position(*offset);
-            let (index, anchor) = map.anchor(chapter, doc, pos);
+            let (index, anchor, pos) = map.scroll_to(chapter, doc, *offset);
             (index, anchor, Some(pos))
         }
         PageTarget::LastPage | PageTarget::ChunkEnd(_) => {
             if let Some(map) = map {
-                let pos = map.position(u32::MAX);
-                let (_, anchor) = map.anchor(chapter, doc, pos);
+                let (_, anchor, pos) = map.scroll_to(chapter, doc, u32::MAX);
                 (last, anchor, Some(pos))
             } else {
                 (last, chapter.pages[last].first_anchor_in_doc(doc), None)
