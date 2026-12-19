@@ -11,3 +11,4 @@ workspace = true
 sepia-core.workspace = true
 parley.workspace = true
 fontique.workspace = true
+unicode-segmentation.workspace = true

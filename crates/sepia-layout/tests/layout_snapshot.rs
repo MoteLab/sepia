@@ -179,3 +179,44 @@ fn layout_snapshot() {
         );
     }
 }
+
+#[test]
+fn cached_reflow_matches_fresh_layout_across_viewports_and_books() {
+    use sepia_layout::ReflowCache;
+    use std::sync::Arc;
+
+    let mut engine = engine();
+    let mut cache = ReflowCache::default();
+    let mut params = params();
+    let mut doc = illustrated_paragraph();
+    // A small chunk exercises both inline images and reusable text without
+    // repeatedly shaping a full 200 KiB sample in a debug build.
+    doc.virtual_chunks = sepia_core::build_virtual_chunks(&doc.blocks, 12 * 1024);
+    let doc = Arc::new(doc);
+    let other = Arc::new(ChapterDoc::from_plain_text(
+        "illustrated",
+        "illustrated",
+        "另一本书",
+    ));
+    let mut compare = |doc: &Arc<ChapterDoc>, idx, params: &LayoutParams| {
+        let mut size = |_: &ImageBlockData| Some((600, 400));
+        let cached = cache.layout_chunk(&mut engine, doc, idx, params, &mut size);
+        let fresh = engine.layout_chunk_with_images(doc, idx, params, &mut size);
+        assert_eq!(snapshot(doc, &[cached]), snapshot(doc, &[fresh]));
+    };
+    compare(&doc, 0, &params);
+    params.viewport_height_px -= 240;
+    compare(&doc, 0, &params);
+    params.typography.line_height_ratio = 2.0;
+    compare(&doc, 0, &params);
+    params.viewport_width_px -= 350;
+    compare(&doc, 0, &params);
+    params.typography.font_size += 3.0;
+    compare(&doc, 0, &params);
+    params.typography.latin_font = "JetBrains Mono".to_owned();
+    compare(&doc, 0, &params);
+    params.scale_factor = 1.0;
+    compare(&doc, 0, &params);
+    compare(&doc, 1, &params);
+    compare(&other, 0, &params);
+}

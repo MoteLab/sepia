@@ -1,0 +1,120 @@
+//! Keep spacing in the layout, never in the text indexed by reading anchors.
+use parley::{BreakReason, Line, RangedBuilder, StyleProperty, TextWrapMode};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::RunColorKind;
+
+const OPEN: &str = "（〔［《〈【「『“‘";
+const CLOSE: &str = "）〕］》〉】」』”’，。、：；！？·…—";
+
+pub(super) fn han(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af)
+}
+
+fn western(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || (matches!(ch as u32, 0xc0..=0x24f | 0x1e00..=0x1eff) && ch.is_alphabetic())
+}
+
+fn needs_gap(a: char, b: char) -> bool {
+    (han(a) && western(b)) || (western(a) && han(b))
+}
+
+pub(super) fn apply_boundaries(
+    builder: &mut RangedBuilder<'_, RunColorKind>,
+    text: &str,
+    font_size: f32,
+) {
+    let mut inside_pair = false;
+    let mut pairs = text.grapheme_indices(true).peekable();
+    while let Some((start, left)) = pairs.next() {
+        let Some(&(end, right)) = pairs.peek() else {
+            break;
+        };
+        let a = left.chars().next().unwrap();
+        let b = right.chars().next().unwrap();
+        if a.is_whitespace() || b.is_whitespace() {
+            inside_pair = false;
+            continue;
+        }
+        // Parley checks the previous atom's wrap mode at a candidate break.
+        // Keep emergency breaks available in punctuation longer than a column.
+        inside_pair = !inside_pair && matches!(a, '…' | '—') && a == b;
+        if inside_pair
+            || (OPEN.contains(a) && !OPEN.contains(b))
+            || (CLOSE.contains(b) && !CLOSE.contains(a))
+            // Keep the first pair with preceding punctuation, but still
+            // allow a break between pairs in a long run.
+            || (matches!(b, '…' | '—') && !matches!(a, '…' | '—'))
+        {
+            builder.push(
+                StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
+                start..end,
+            );
+        }
+        if needs_gap(a, b) {
+            // Charge 1/8 em to the preceding grapheme before measuring the line.
+            builder.push(StyleProperty::LetterSpacing(font_size / 8.0), start..end);
+        }
+    }
+}
+
+// One shift per glyph in visual order. Never spread a grapheme, a Latin word
+// or a dash/ellipsis pair. Leave final and explicitly broken lines ragged.
+pub(super) fn justify(line: &Line<'_, RunColorKind>, text: &str, em: f32) -> Vec<f32> {
+    let m = line.metrics();
+    let mut spare =
+        m.inline_max_coord - m.inline_min_coord - m.indent - m.advance + m.hanging_advance;
+    // A gap charged before wrapping is not visible across two lines.
+    let end = line.text_range().end;
+    if let Some((a, b)) = text[..end]
+        .chars()
+        .next_back()
+        .zip(text[end..].chars().next())
+        && needs_gap(a, b)
+    {
+        spare += em / 8.0;
+    }
+    if spare <= 0.0
+        || matches!(
+            line.break_reason(),
+            BreakReason::None | BreakReason::Explicit
+        )
+    {
+        return Vec::new();
+    }
+    let mut shifts = Vec::new();
+    let mut gaps = 0;
+    let mut previous = None;
+    for run in line.runs() {
+        if run.is_rtl() {
+            return Vec::new();
+        }
+        for cluster in run.visual_clusters() {
+            let Some(ch) = text[cluster.text_range()].chars().next() else {
+                continue;
+            };
+            if let Some(prev) = previous
+                && !cluster.is_ligature_continuation()
+                && (han(prev) || han(ch))
+                && !OPEN.contains(prev)
+                && !CLOSE.contains(ch)
+                && !ch.is_whitespace()
+                && prev != '\u{fffc}'
+                && ch != '\u{fffc}'
+            {
+                gaps += 1;
+            }
+            shifts.extend(cluster.glyphs().map(|_| gaps as f32));
+            previous = Some(ch);
+        }
+    }
+    // Prefer a short line to a huge gap before an unbreakable token.
+    if gaps == 0 || spare > gaps as f32 * em * 0.5 {
+        return Vec::new();
+    }
+    for shift in &mut shifts {
+        *shift *= spare / gaps as f32;
+    }
+    shifts
+}

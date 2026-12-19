@@ -131,6 +131,11 @@ pub trait BookSource: Send + Sync {
         MAX_IMAGE_PIXELS
     }
 
+    /// Speculation should leave enough session budget for explicit navigation.
+    fn load_background_chapter(&self, index: usize) -> Result<ChapterDoc, BookError> {
+        self.load_chapter(index)
+    }
+
     /// Zero-decompression estimated chapter weights (uncompressed XHTML sizes from ZIP directory).
     fn estimated_chapter_weights(&self) -> Vec<u64> {
         self.spine()

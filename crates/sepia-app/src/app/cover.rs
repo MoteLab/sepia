@@ -1,18 +1,12 @@
-//! A separate queue keeps optional thumbnail work out of the page renderer.
-use std::sync::{Arc, Weak};
-use std::thread;
+//! Lazy, user-requested thumbnail lookup.
+use std::sync::Arc;
 
 use cpui::{Bitmap, Waker};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use sepia_core::BookSource;
 
+use crate::scheduler::Scheduler;
 use crate::worker::decode_cover_thumbnail;
-
-struct Job {
-    book: Weak<dyn BookSource>,
-    reply: Sender<Option<Bitmap>>,
-    waker: Waker,
-}
 
 #[derive(Default)]
 enum Cover {
@@ -24,7 +18,6 @@ enum Cover {
 
 #[derive(Default)]
 pub(super) struct CoverLoader {
-    jobs: Option<Sender<Job>>,
     cover: Cover,
 }
 
@@ -34,21 +27,27 @@ impl CoverLoader {
         self.cover = Cover::Idle;
     }
 
-    pub fn thumbnail(&mut self, book: &Arc<dyn BookSource>, waker: Waker) -> Option<&Bitmap> {
+    pub fn thumbnail(
+        &mut self,
+        book: &Arc<dyn BookSource>,
+        scheduler: &Scheduler,
+        waker: Waker,
+    ) -> Option<&Bitmap> {
         match &self.cover {
             Cover::Idle if book.metadata().cover_resource.is_some() => {
-                let jobs = self.jobs.get_or_insert_with(start_worker);
                 let (reply, rx) = bounded(1);
-                let job = Job {
-                    book: Arc::downgrade(book),
-                    reply,
-                    waker,
-                };
-                self.cover = if jobs.send(job).is_ok() {
-                    Cover::Loading(rx)
-                } else {
-                    Cover::Finished(None)
-                };
+                let book = Arc::downgrade(book);
+                scheduler.interactive(move || {
+                    let Some(book) = book.upgrade() else {
+                        return;
+                    };
+                    let cover = decode_cover_thumbnail(book.as_ref(), 140, 200)
+                        .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
+                    if reply.send(cover).is_ok() {
+                        waker.wake();
+                    }
+                });
+                self.cover = Cover::Loading(rx);
                 None
             }
             Cover::Loading(rx) => {
@@ -71,28 +70,6 @@ impl CoverLoader {
     }
 }
 
-fn start_worker() -> Sender<Job> {
-    let (tx, rx) = unbounded::<Job>();
-    let _ = thread::Builder::new()
-        .name("sepia-cover".into())
-        .spawn(move || {
-            while let Ok(mut job) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    job = newer;
-                }
-                let Some(book) = job.book.upgrade() else {
-                    continue;
-                };
-                let cover = decode_cover_thumbnail(book.as_ref(), 140, 200)
-                    .and_then(|(w, h, rgba)| Bitmap::from_rgba(w, h, rgba));
-                if job.reply.send(cover).is_ok() {
-                    job.waker.wake();
-                }
-            }
-        });
-    tx
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,7 +78,6 @@ mod tests {
     fn switching_books_disconnects_the_old_thumbnail_reply() {
         let (reply, rx) = bounded(1);
         let mut loader = CoverLoader {
-            jobs: None,
             cover: Cover::Loading(rx),
         };
         loader.reset();

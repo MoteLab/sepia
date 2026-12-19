@@ -390,8 +390,34 @@ impl PageRenderer {
         palette: ThemePalette,
         layout_generation: u64,
         paint_generation: u64,
-        mut resource_loader: Option<ResourceLoader<'_>>,
+        resource_loader: Option<ResourceLoader<'_>>,
     ) -> RenderedPage {
+        self.try_render_page(
+            chapter,
+            page_index,
+            palette,
+            (layout_generation, paint_generation),
+            resource_loader,
+            &|| false,
+        )
+        .expect("unconditional render")
+    }
+
+    /// Never publish a partly rendered page to the cache. Check the request
+    /// between images and lines so prefetch yields to foreground navigation.
+    pub fn try_render_page(
+        &mut self,
+        chapter: &ChapterLayout,
+        page_index: usize,
+        palette: ThemePalette,
+        generations: (u64, u64),
+        mut resource_loader: Option<ResourceLoader<'_>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<RenderedPage> {
+        if cancelled() {
+            return None;
+        }
+        let (layout_generation, paint_generation) = generations;
         let width = chapter.viewport_width_px.max(1);
         let height = chapter.viewport_height_px.max(1);
         let key = PageCacheKey {
@@ -403,7 +429,7 @@ impl PageRenderer {
         };
 
         if let Some(hit) = self.page_cache.get(&key) {
-            return hit;
+            return Some(hit);
         }
 
         let started = Instant::now();
@@ -416,14 +442,16 @@ impl PageRenderer {
         if let Some(page) = chapter.pages.get(page_index) {
             self.rasterize_page_into_scratch(
                 page,
-                chapter.margin_x_px,
-                width,
-                height,
+                chapter,
                 palette,
                 &mut resource_loader,
-            );
+                cancelled,
+            )?;
         }
 
+        if cancelled() {
+            return None;
+        }
         let rgba: Arc<[u8]> = Arc::from(self.scratch_rgba.as_slice());
         let rendered = RenderedPage {
             width,
@@ -433,18 +461,21 @@ impl PageRenderer {
             from_cache: false,
         };
         self.page_cache.insert(key, rendered.clone());
-        rendered
+        Some(rendered)
     }
 
     fn rasterize_page_into_scratch(
         &mut self,
         page: &PageLayout,
-        margin_x_px: f32,
-        width: u32,
-        height: u32,
+        chapter: &ChapterLayout,
         palette: ThemePalette,
         resource_loader: &mut Option<ResourceLoader<'_>>,
-    ) {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        let (width, height) = (
+            chapter.viewport_width_px.max(1),
+            chapter.viewport_height_px.max(1),
+        );
         // 1. Background decorations (code backdrop, blockquote bar, rules).
         for deco in &page.decorations {
             if matches!(
@@ -458,14 +489,20 @@ impl PageRenderer {
 
         // 2. Positioned images (raster & SVG, scaled & cached in 24 MiB LRU).
         for img in &page.images {
+            if cancelled() {
+                return None;
+            }
             self.draw_positioned_image(img, width, height, palette, resource_loader);
         }
 
         // 3. Text glyph runs.
         for line in &page.lines {
+            if cancelled() {
+                return None;
+            }
             self.draw_runs(
                 &line.runs,
-                margin_x_px + line.x_offset_px,
+                chapter.margin_x_px + line.x_offset_px,
                 line.baseline_px,
                 width,
                 height,
@@ -483,6 +520,7 @@ impl PageRenderer {
                 fill_rect_alpha(&mut self.scratch_rgba, width, height, deco, color);
             }
         }
+        Some(())
     }
 
     fn draw_runs(
@@ -824,6 +862,23 @@ mod tests {
             typography,
         };
         engine.layout_chapter(&doc, &params)
+    }
+
+    #[test]
+    fn cancelled_page_does_not_pollute_the_cache() {
+        let chapter = sample_layout("秋夜读书\n\n第二行", TypographyConfig::default());
+        let palette = ThemeKind::Sepia.palette();
+        let mut renderer = PageRenderer::default();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = renderer.try_render_page(&chapter, 0, palette, (1, 1), None, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        });
+        assert!(cancelled.is_none());
+        let complete = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!complete.from_cache);
+        assert!(inked_pixels(&complete, palette) > 0);
+        assert!(renderer.render_page(&chapter, 0, palette, 1, 1).from_cache);
     }
 
     fn inked_pixels(page: &RenderedPage, palette: ThemePalette) -> usize {

@@ -6,10 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sepia_core::{BookId, BookSource, Generations, ReadingAnchor};
 
 use crate::frame_log::Trace;
+use crate::presentation::ScrollPosition;
 use crate::worker::RenderResult;
 
 #[derive(Debug, Clone)]
 pub enum PageTarget {
+    Scroll {
+        chunk: usize,
+        offset: u32,
+    },
     Index {
         chunk: usize,
         page: usize,
@@ -37,6 +42,7 @@ pub struct ReadingSession {
     /// Zero while waiting for pagination, even an empty chunk has one page.
     pub page_count: usize,
     pub current_anchor: ReadingAnchor,
+    pub scroll: Option<ScrollPosition>,
     pub pending_target: PageTarget,
     pub pending_prefetch_dir: i8,
     pub latest_request: Arc<AtomicU64>,
@@ -54,6 +60,7 @@ impl ReadingSession {
             chunk_count: 1,
             page_index: 0,
             page_count: 0,
+            scroll: None,
             current_anchor: ReadingAnchor::start_of(""),
             pending_target: PageTarget::START,
             pending_prefetch_dir: 1,
@@ -93,6 +100,7 @@ impl ReadingSession {
     }
 
     fn reset_pagination(&mut self) {
+        self.scroll = None;
         self.chunk_index = 0;
         self.chunk_count = 1;
         self.page_index = 0;
@@ -132,6 +140,9 @@ impl ReadingSession {
                 anchor,
                 preserve_exact,
             } => !*preserve_exact || res.anchor == *anchor,
+            PageTarget::Scroll { chunk, offset } => {
+                res.chunk_index == *chunk && res.scroll.is_some_and(|pos| pos.offset == *offset)
+            }
             PageTarget::LastPage => {
                 res.chunk_index + 1 == res.chunk_count && res.page_index + 1 == res.page_count
             }
@@ -151,6 +162,7 @@ impl ReadingSession {
         self.chunk_count = res.chunk_count;
         self.page_index = res.page_index;
         self.page_count = res.page_count;
+        self.scroll = res.scroll;
         self.current_anchor = res.anchor.clone();
         // A theme repaint should retain the exact resolved anchor, even mid-page.
         self.pending_target = PageTarget::Anchor {
@@ -165,6 +177,7 @@ impl ReadingSession {
     }
 
     pub fn set_destination(&mut self, spine_index: usize, target: PageTarget) {
+        self.scroll = None;
         if self.spine_index != spine_index {
             self.spine_index = spine_index;
             self.gens.bump_layout();
@@ -190,11 +203,57 @@ impl ReadingSession {
         self.queued_turns.pop_front()
     }
 
+    pub fn reset_scroll(&mut self) {
+        // Pixel offsets are only valid for the old layout. Keep an explicit
+        // chapter jump intact when it races a mode switch.
+        self.scroll = None;
+        if matches!(self.pending_target, PageTarget::Scroll { .. }) {
+            self.pending_target = PageTarget::Anchor {
+                anchor: self.current_anchor.clone(),
+                preserve_exact: true,
+            };
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: i64) -> bool {
+        let Some(pos) = &mut self.scroll else {
+            return false;
+        };
+        if delta == 0 {
+            return false;
+        }
+        let offset = (i64::from(pos.offset) + delta).clamp(0, i64::from(pos.limit)) as u32;
+        if offset == pos.offset {
+            // A wheel burst must not skip the last screen before it is displayed.
+            return !matches!(self.pending_target, PageTarget::Scroll { .. })
+                && self.adjacent_chunk(delta > 0);
+        }
+        pos.offset = offset;
+        self.pending_target = PageTarget::Scroll {
+            chunk: self.chunk_index,
+            offset,
+        };
+        self.pending_prefetch_dir = 0;
+        true
+    }
+
     pub fn turn(&mut self, delta: isize) -> bool {
-        if delta > 0 {
-            if self.page_index + 1 < self.page_count {
-                self.set_page(self.page_index + 1, 1);
-            } else if self.chunk_index + 1 < self.chunk_count {
+        if let Some(pos) = self.scroll {
+            return self.scroll_by(delta.signum() as i64 * i64::from(pos.step));
+        }
+        if delta > 0 && self.page_index + 1 < self.page_count {
+            self.set_page(self.page_index + 1, 1);
+        } else if delta < 0 && self.page_index > 0 {
+            self.set_page(self.page_index - 1, -1);
+        } else {
+            return self.adjacent_chunk(delta > 0);
+        }
+        true
+    }
+
+    fn adjacent_chunk(&mut self, forward: bool) -> bool {
+        if forward {
+            if self.chunk_index + 1 < self.chunk_count {
                 self.set_destination(
                     self.spine_index,
                     PageTarget::Index {
@@ -207,8 +266,6 @@ impl ReadingSession {
             } else {
                 return false;
             }
-        } else if self.page_index > 0 {
-            self.set_page(self.page_index - 1, -1);
         } else if self.chunk_index > 0 {
             self.set_destination(self.spine_index, PageTarget::ChunkEnd(self.chunk_index - 1));
         } else if self.spine_index > 0 {
@@ -220,6 +277,7 @@ impl ReadingSession {
     }
 
     pub fn set_page(&mut self, target: usize, prefetch_dir: i8) {
+        self.scroll = None;
         self.page_index = target;
         self.pending_target = PageTarget::Index {
             chunk: self.chunk_index,

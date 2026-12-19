@@ -1,6 +1,6 @@
 use sepia_core::{
     BlockKind, BlockSpacing, BlockStyle, BookError, ChapterDoc, ImageBlockData, InlineSpan,
-    InlineStyle, TextAlign, TextBlock, has_cjk,
+    InlineStyle, ResourceLimitKind, TextAlign, TextBlock, has_cjk,
 };
 
 use crate::archive::EpubArchive;
@@ -48,8 +48,26 @@ pub fn parse_xhtml_chapter(
                         if is_css
                             && let Some(raw_href) = node.attr("href")
                             && let Ok((css_path, _)) = resolve_relative_href(spine_href, raw_href)
-                            && let Ok(css_bytes) = archive.read_resource(&css_path)
                         {
+                            // Missing CSS is optional. A budget-limited preview must
+                            // never cache an unstyled version of a readable chapter.
+                            let css_bytes = match archive.read_resource_with_budget(
+                                &css_path,
+                                limits.max_total_decompressed_bytes,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(
+                                    e @ BookError::ResourceLimitExceeded {
+                                        kind: ResourceLimitKind::TotalDecompressedBytes,
+                                        ..
+                                    },
+                                ) if limits.max_total_decompressed_bytes
+                                    < archive.limits().max_total_decompressed_bytes =>
+                                {
+                                    return Err(e);
+                                }
+                                Err(_) => continue,
+                            };
                             let css_text = decode_utf8_with_bom(&css_bytes);
                             stylesheet.parse_append(&css_text);
                         }

@@ -6,10 +6,11 @@ use std::thread;
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender};
 use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
-use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, discover_font_dir};
+use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, ReflowCache, discover_font_dir};
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
 use crate::frame_log::Trace;
+use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, pair_pages};
 use crate::session::PageTarget;
 
 pub struct RenderRequest {
@@ -22,6 +23,8 @@ pub struct RenderRequest {
     pub paint_generation: u64,
     pub params: LayoutParams,
     pub palette: ThemePalette,
+    pub mode: ReadingMode,
+    pub scroll: Option<ScrollPosition>,
     pub target: PageTarget,
     pub prefetch_dir: i8,
 }
@@ -39,6 +42,7 @@ pub struct RenderResult {
     /// Page numbers are local to the laid-out virtual chunk.
     pub page_index: usize,
     pub page_count: usize,
+    pub scroll: Option<ScrollPosition>,
     pub anchor: ReadingAnchor,
     pub layout_elapsed_us: u64,
     pub render_elapsed_us: u64,
@@ -51,16 +55,12 @@ pub struct RenderResult {
     pub error: Option<String>,
 }
 
-struct CachedDoc {
-    book_id: BookId,
-    spine_index: usize,
-    doc: Arc<ChapterDoc>,
-}
-
 struct CachedLayout {
     book_id: BookId,
     spine_index: usize,
-    layout_generation: u64,
+    viewport: LayoutParams,
+    spread: bool,
+    scroll_map: Option<ScrollMap>,
     chunk_index: usize,
     // Local page numbers repeat in each chunk, even within a single UI generation.
     cache_generation: u64,
@@ -95,6 +95,7 @@ pub fn decode_cover_thumbnail(
 }
 
 pub fn spawn_render_worker(
+    shared: crate::scheduler::Shared,
     cmd_rx: Receiver<RenderRequest>,
     res_tx: Sender<RenderResult>,
     latest_request: Arc<AtomicU64>,
@@ -106,7 +107,7 @@ pub fn spawn_render_worker(
             let font_dir = discover_font_dir();
             let mut layout_engine = LayoutEngine::new(font_dir.as_deref());
             let mut renderer = PageRenderer::default();
-            let mut doc_cache: Vec<CachedDoc> = Vec::new();
+            let mut reflow = ReflowCache::default();
             let mut cached_layout: Option<CachedLayout> = None;
             let mut dim_cache: HashMap<(BookId, String), Option<(u32, u32)>> = HashMap::new();
 
@@ -123,12 +124,7 @@ pub fn spawn_render_worker(
                 if let Some(trace) = &mut req.trace {
                     trace.worker_started();
                 }
-                let doc = match load_or_get_doc(
-                    &mut doc_cache,
-                    req.book_id,
-                    req.spine_index,
-                    req.book.as_ref(),
-                ) {
+                let doc = match shared.load(req.book_id, req.book.as_ref(), req.spine_index) {
                     Ok(doc) => doc,
                     Err(err_msg) => {
                         if let Some(trace) = &mut req.trace {
@@ -146,6 +142,7 @@ pub fn spawn_render_worker(
                             chunk_count: 1,
                             page_index: 0,
                             page_count: 1,
+                            scroll: None,
                             anchor: ReadingAnchor::start_of(""),
                             layout_elapsed_us: 0,
                             render_elapsed_us: 0,
@@ -183,18 +180,20 @@ pub fn spawn_render_worker(
                         doc.chunk_for_position(anchor.block_index, anchor.byte_offset)
                     }
                     PageTarget::LastPage => chunk_count - 1,
-                    PageTarget::Index { chunk, .. } | PageTarget::ChunkEnd(chunk) => {
-                        (*chunk).min(chunk_count - 1)
-                    }
+                    PageTarget::Scroll { chunk, .. }
+                    | PageTarget::Index { chunk, .. }
+                    | PageTarget::ChunkEnd(chunk) => (*chunk).min(chunk_count - 1),
                 };
 
                 let decoder = renderer.set_book(req.book_id, req.book.as_ref());
+                let spread = req.mode == ReadingMode::Spread;
                 let (layout_reused, layout_elapsed_us) = match &cached_layout {
                     Some(cl)
                         if cl.book_id == req.book_id
                             && cl.spine_index == req.spine_index
                             && cl.chunk_index == chunk_index
-                            && cl.layout_generation == req.layout_generation =>
+                            && cl.viewport == req.params
+                            && cl.spread == spread =>
                     {
                         (true, 0)
                     }
@@ -222,17 +221,26 @@ pub fn spawn_render_worker(
                                 dims
                             };
 
-                        let ch = layout_engine.layout_chunk_with_images(
+                        let Some(mut ch) = reflow.try_layout_chunk(
+                            &mut layout_engine,
                             &doc,
                             chunk_index,
-                            &req.params,
+                            &req.mode.column_params(&req.params),
                             &mut sizer,
-                        );
+                            &cancelled,
+                        ) else {
+                            continue;
+                        };
+                        if spread {
+                            pair_pages(&mut ch, req.params.viewport_width_px);
+                        }
                         let elapsed = ch.layout_elapsed_us;
                         cached_layout = Some(CachedLayout {
                             book_id: req.book_id,
                             spine_index: req.spine_index,
-                            layout_generation: req.layout_generation,
+                            viewport: req.params.clone(),
+                            spread,
+                            scroll_map: None,
                             chunk_index,
                             cache_generation: req.request_id,
                             layout: ch,
@@ -245,35 +253,44 @@ pub fn spawn_render_worker(
                     continue;
                 }
 
-                let cached = cached_layout.as_ref().unwrap();
+                let cached = cached_layout.as_mut().unwrap();
                 let chapter = &cached.layout;
                 let page_count = chapter.page_count();
-
-                let (page_index, anchor) = match req.target {
-                    PageTarget::Anchor { anchor, .. } => (chapter.page_for_anchor(&anchor), anchor),
-                    PageTarget::LastPage | PageTarget::ChunkEnd(_) => {
-                        let idx = page_count.saturating_sub(1);
-                        let a = chapter.pages[idx].first_anchor_in_doc(&doc);
-                        (idx, a)
-                    }
-                    PageTarget::Index { page, .. } => {
-                        let idx = page.min(page_count.saturating_sub(1));
-                        let a = chapter.pages[idx].first_anchor_in_doc(&doc);
-                        (idx, a)
-                    }
-                };
+                if req.mode == ReadingMode::Scroll {
+                    cached
+                        .scroll_map
+                        .get_or_insert_with(|| ScrollMap::new(chapter));
+                } else {
+                    cached.scroll_map = None;
+                }
+                let map = cached.scroll_map.as_mut();
+                let (page_index, anchor, scroll) =
+                    locate(&req.target, chapter, &doc, map.as_deref(), req.scroll);
 
                 renderer.retain_generation(cached.cache_generation, req.paint_generation);
                 let book_ref = req.book.as_ref();
                 let mut res_loader = |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
-                let rendered = renderer.render_page_with_resources(
-                    chapter,
-                    page_index,
-                    req.palette,
-                    cached.cache_generation,
-                    req.paint_generation,
-                    Some(&mut res_loader),
-                );
+                let mut render = |index| {
+                    renderer.try_render_page(
+                        chapter,
+                        index,
+                        req.palette,
+                        (cached.cache_generation, req.paint_generation),
+                        Some(&mut res_loader),
+                        &cancelled,
+                    )
+                };
+                let rendered = if let (Some(map), Some(pos)) = (map, scroll) {
+                    let Some(view) = map.render(chapter, pos, req.palette, &mut render) else {
+                        continue;
+                    };
+                    view
+                } else {
+                    let Some(view) = render(page_index) else {
+                        continue;
+                    };
+                    view
+                };
                 if cancelled() {
                     continue;
                 }
@@ -293,6 +310,7 @@ pub fn spawn_render_worker(
                     chunk_count,
                     page_index,
                     page_count,
+                    scroll,
                     anchor,
                     layout_elapsed_us,
                     render_elapsed_us: rendered.render_elapsed_us,
@@ -307,52 +325,67 @@ pub fn spawn_render_worker(
                 waker.wake();
 
                 // P2 prefetch: pre-render adjacent page into L2 cache if no newer request arrived.
-                if req.prefetch_dir != 0 && !cancelled() {
+                let skip_prefetch = || cancelled() || shared.interaction_pending();
+                if scroll.is_none() && req.prefetch_dir != 0 && !skip_prefetch() {
                     let next_page = (page_index as isize + req.prefetch_dir as isize)
                         .clamp(0, page_count.saturating_sub(1) as isize)
                         as usize;
                     if next_page != page_index {
                         let mut prefetch_loader =
                             |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
-                        let _ = renderer.render_page_with_resources(
+                        let _ = renderer.try_render_page(
                             chapter,
                             next_page,
                             req.palette,
-                            cached.cache_generation,
-                            req.paint_generation,
+                            (cached.cache_generation, req.paint_generation),
                             Some(&mut prefetch_loader),
+                            &skip_prefetch,
                         );
                     }
                 }
+                shared.finished_prefetch(req.request_id);
             }
         })
         .expect("spawn render worker");
 }
 
-fn load_or_get_doc(
-    cache: &mut Vec<CachedDoc>,
-    book_id: BookId,
-    spine_index: usize,
-    book: &dyn BookSource,
-) -> Result<Arc<ChapterDoc>, String> {
-    if let Some(pos) = cache
-        .iter()
-        .position(|c| c.book_id == book_id && c.spine_index == spine_index)
-    {
-        let entry = cache.remove(pos);
-        let doc = Arc::clone(&entry.doc);
-        cache.push(entry);
-        return Ok(doc);
+fn locate(
+    target: &PageTarget,
+    chapter: &ChapterLayout,
+    doc: &ChapterDoc,
+    map: Option<&ScrollMap>,
+    previous: Option<ScrollPosition>,
+) -> (usize, ReadingAnchor, Option<ScrollPosition>) {
+    let last = chapter.page_count() - 1;
+    match target {
+        PageTarget::Anchor { anchor, .. } => {
+            let index = chapter.page_for_anchor(anchor);
+            // Preserve sub-line scroll on a repaint. A reflow discards the
+            // old pixel offset and resolves the same UTF-8 position again.
+            let scroll =
+                map.map(|m| previous.unwrap_or_else(|| m.at_anchor(&chapter.pages[index], anchor)));
+            (index, anchor.clone(), scroll)
+        }
+        PageTarget::Scroll { offset, .. } => {
+            let map = map.expect("pixel offsets only apply to scroll mode");
+            let pos = map.position(*offset);
+            let (index, anchor) = map.anchor(chapter, doc, pos);
+            (index, anchor, Some(pos))
+        }
+        PageTarget::LastPage | PageTarget::ChunkEnd(_) => {
+            if let Some(map) = map {
+                let pos = map.position(u32::MAX);
+                let (_, anchor) = map.anchor(chapter, doc, pos);
+                (last, anchor, Some(pos))
+            } else {
+                (last, chapter.pages[last].first_anchor_in_doc(doc), None)
+            }
+        }
+        PageTarget::Index { page, .. } => {
+            let index = (*page).min(last);
+            let anchor = chapter.pages[index].first_anchor_in_doc(doc);
+            let scroll = map.map(|m| m.at_anchor(&chapter.pages[index], &anchor));
+            (index, anchor, scroll)
+        }
     }
-
-    let doc = Arc::new(book.load_chapter(spine_index).map_err(|e| e.to_string())?);
-    if cache.len() >= 3 {
-        cache.remove(0);
-    }
-    cache.push(CachedDoc {
-        book_id,
-        spine_index,
-        doc: Arc::clone(&doc),
-    });
-    Ok(doc)
 }

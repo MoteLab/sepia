@@ -36,6 +36,8 @@ fn input_to_paint() {
         assert!(!app.progress_error() && app.page_bitmap.is_some());
         let painted = ctx.frame(&mut surface, app);
         assert!(painted.drawn && painted.repaint);
+        // Run the deferred work normally started by the next native update.
+        app.start_after_paint();
         // Collect the completed paint via the one follow-up frame requested by FrameLog.
         let followup = ctx.frame(&mut surface, app);
         assert!(!followup.repaint, "idle benchmark requested another frame");

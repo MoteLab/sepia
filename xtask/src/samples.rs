@@ -16,6 +16,7 @@ pub fn generate(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let large_png = make_png(4096, 3072, [48, 120, 96, 255])?;
     Ok(vec![
         write_book(dir, "mixed", &mixed_chapters(), None)?,
+        write_book(dir, "spine-1000", &thousand_chapters(), None)?,
         write_book(dir, "equal-2mib", &[large_chapter(&[32])], None)?,
         write_book(
             dir,
@@ -116,6 +117,24 @@ fn large_chapter(lengths: &[usize]) -> Chapter {
     }
     assert_eq!(number * 64, 2 * 1024 * 1024);
     chapter
+}
+
+// Unlike the nested TOC sample, each entry here is a separate XHTML file.
+// Extra markup in the first half should disappear from calculated weights.
+fn thousand_chapters() -> Vec<Chapter> {
+    (0..1000)
+        .map(|index| {
+            let markup = if index < 500 {
+                "<!-- extra markup -->".repeat(20)
+            } else {
+                String::new()
+            };
+            Chapter {
+                body: format!("{markup}<p>沿溪水溯流而上，远山隐入雾中。</p>"),
+                sections: 0,
+            }
+        })
+        .collect()
 }
 
 fn toc_chapters() -> Vec<Chapter> {

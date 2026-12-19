@@ -59,8 +59,8 @@ impl ThemeKind {
     pub fn label(self) -> &'static str {
         match self {
             ThemeKind::Day => "纸白",
-            ThemeKind::Sepia => "暖黄",
-            ThemeKind::Sage => "护眼",
+            ThemeKind::Sepia => "暖纸",
+            ThemeKind::Sage => "青绿",
             ThemeKind::Night => "夜间",
         }
     }
@@ -68,28 +68,36 @@ impl ThemeKind {
     pub fn palette(self) -> ThemePalette {
         match self {
             ThemeKind::Day => ThemePalette {
-                bg: [252, 252, 250, 255],
-                fg: [28, 30, 33, 255],
-                muted: [115, 120, 128, 255],
-                accent: [66, 110, 165, 255],
+                bg: rgb(0xfcfcfa),
+                fg: rgb(0x1c1e21),
+                muted: rgb(0x626871),
+                accent: rgb(0x396598),
+                bar: rgb(0xf2f2ef),
+                panel: rgb(0xf6f6f3),
             },
             ThemeKind::Sepia => ThemePalette {
-                bg: [246, 239, 226, 255],
-                fg: [53, 42, 31, 255],
-                muted: [132, 114, 92, 255],
-                accent: [152, 92, 46, 255],
+                bg: rgb(0xf6f4ee),
+                fg: rgb(0x33312d),
+                muted: rgb(0x69645c),
+                accent: rgb(0x875332),
+                bar: rgb(0xeae8e2),
+                panel: rgb(0xefede7),
             },
             ThemeKind::Sage => ThemePalette {
-                bg: [232, 240, 230, 255],
-                fg: [36, 48, 39, 255],
-                muted: [102, 120, 106, 255],
-                accent: [56, 118, 78, 255],
+                bg: rgb(0xe8f0e6),
+                fg: rgb(0x243027),
+                muted: rgb(0x556659),
+                accent: rgb(0x306942),
+                bar: rgb(0xdce7d9),
+                panel: rgb(0xe0ebdd),
             },
             ThemeKind::Night => ThemePalette {
-                bg: [24, 26, 30, 255],
-                fg: [208, 212, 218, 255],
-                muted: [122, 128, 138, 255],
-                accent: [130, 174, 224, 255],
+                bg: rgb(0x181a1e),
+                fg: rgb(0xd0d4da),
+                muted: rgb(0x969eab),
+                accent: rgb(0x82aee0),
+                bar: rgb(0x1f2228),
+                panel: rgb(0x1c1e24),
             },
         }
     }
@@ -101,6 +109,13 @@ pub struct ThemePalette {
     pub fg: [u8; 4],
     pub muted: [u8; 4],
     pub accent: [u8; 4],
+    pub bar: [u8; 4],
+    pub panel: [u8; 4],
+}
+
+const fn rgb(hex: u32) -> [u8; 4] {
+    let [_, r, g, b] = hex.to_be_bytes();
+    [r, g, b, 255]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +150,37 @@ impl Default for TypographyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // WCAG 2.2 relative luminance for opaque sRGB colors, before anti-aliasing.
+    fn contrast(a: [u8; 4], b: [u8; 4]) -> f64 {
+        fn luminance([r, g, b, alpha]: [u8; 4]) -> f64 {
+            assert_eq!(alpha, 255);
+            let [r, g, b] = [r, g, b].map(|channel| {
+                let c = f64::from(channel) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn reading_text_and_controls_meet_contrast_targets() {
+        for theme in ThemeKind::ALL {
+            let p = theme.palette();
+            for bg in [p.bg, p.bar, p.panel] {
+                for (color, min) in [(p.fg, 7.0), (p.muted, 4.5), (p.accent, 4.5)] {
+                    let ratio = contrast(color, bg);
+                    assert!(ratio >= min, "{theme:?} {color:?} on {bg:?}: {ratio}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn splits_long_paragraph_preserving_original_offsets() {

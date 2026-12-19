@@ -39,7 +39,7 @@ pub(super) fn paginate_items(
         *cursor_y = margin_y;
     };
 
-    let mut iter = items.into_iter().peekable();
+    let mut iter = items.into_iter();
     while let Some(item) = iter.next() {
         let page_non_empty =
             !cur_lines.is_empty() || !cur_images.is_empty() || !cur_decos.is_empty();
@@ -121,11 +121,7 @@ pub(super) fn paginate_items(
                     0.0
                 };
                 let keep_with_next_h = if line.is_heading {
-                    match iter.peek() {
-                        Some(FlowItem::Line(next)) => line.space_after + next.line_height_px,
-                        Some(FlowItem::Image { height, .. }) => line.space_after + *height,
-                        _ => 0.0,
-                    }
+                    heading_following_height(&line, iter.as_slice(), content_h)
                 } else {
                     0.0
                 };
@@ -215,4 +211,47 @@ pub(super) fn paginate_items(
     }
 
     pages
+}
+
+// Keep a wrapped heading with up to two following lines. Stop at an explicit
+// page break and only reserve what would actually fit on a fresh page.
+fn heading_following_height(heading: &crate::RawLine, following: &[FlowItem], height: f32) -> f32 {
+    let mut reserved = 0.0;
+    let mut gap = heading.space_after;
+    let mut body_lines = 0;
+    for item in following {
+        let (needed, after) = match item {
+            FlowItem::Line(next) if !next.page_break_before => {
+                // All rows in a table share a block. Only the first row
+                // (including any wrapped lines) belongs to its heading.
+                if !next.is_heading || next.block_index != heading.block_index {
+                    body_lines += 1;
+                }
+                (
+                    gap + next.space_before + next.line_height_px,
+                    next.space_after,
+                )
+            }
+            FlowItem::Image {
+                height,
+                space_before,
+                keep_with_next_h,
+                page_break_before: false,
+                ..
+            } if body_lines == 0 => {
+                body_lines = 2;
+                (gap + space_before + height + keep_with_next_h, 0.0)
+            }
+            _ => break,
+        };
+        if heading.line_height_px + reserved + needed > height {
+            break;
+        }
+        reserved += needed;
+        if body_lines == 2 {
+            break;
+        }
+        gap = after;
+    }
+    reserved
 }

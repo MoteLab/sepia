@@ -21,6 +21,8 @@ use sepia_render::RenderCacheStats;
 
 use crate::cli::CliArgs;
 use crate::frame_log::{Action, FrameLog, Trace};
+use crate::presentation::ReadingMode;
+use crate::scheduler::{Plan, Scheduler};
 use crate::session::{PageTarget, ReadingSession};
 use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
 use cover::CoverLoader;
@@ -59,6 +61,12 @@ fn flatten_toc(items: &[TocItem], depth: u8, out: &mut Vec<FlatTocRow>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accuracy {
+    Estimated,
+    Calculated,
+}
+
 pub(crate) struct BookEntry {
     id: BookId,
     label: String,
@@ -66,7 +74,9 @@ pub(crate) struct BookEntry {
     book_key: Option<String>,
     pub(crate) book: Arc<dyn BookSource>,
     flat_toc: Vec<FlatTocRow>,
-    chapter_weights: Vec<u64>,
+    prefix: Vec<u64>,
+    accuracy: Accuracy,
+    painted: bool,
 }
 
 impl BookEntry {
@@ -79,24 +89,44 @@ impl BookEntry {
         let mut flat_toc = Vec::new();
         flatten_toc(book.toc(), 0, &mut flat_toc);
         let chapter_weights = book.estimated_chapter_weights();
+        // In a single chapter its weight cancels out of every fraction.
+        let accuracy = if chapter_weights.len() < 2 {
+            Accuracy::Calculated
+        } else {
+            Accuracy::Estimated
+        };
         Self {
             id,
             label: label.into(),
             book_key,
             book,
             flat_toc,
-            chapter_weights,
+            prefix: Self::prefix_sums(chapter_weights),
+            accuracy,
+            painted: false,
         }
     }
 
-    fn estimated_progress(&self, spine_index: usize, chapter_frac: f64) -> f32 {
-        let total: u64 = self.chapter_weights.iter().copied().sum();
-        if total == 0 {
-            return 0.0;
+    fn prefix_sums(mut weights: Vec<u64>) -> Vec<u64> {
+        let mut sum = 0u64;
+        for weight in &mut weights {
+            let current = *weight;
+            *weight = sum;
+            sum = sum.saturating_add(current.max(1));
         }
-        let before: u64 = self.chapter_weights.iter().take(spine_index).copied().sum();
-        let cur_weight = self.chapter_weights.get(spine_index).copied().unwrap_or(0);
-        let done = before as f64 + cur_weight as f64 * chapter_frac;
+        weights.push(sum);
+        weights
+    }
+
+    fn progress(&self, spine_index: usize, chapter_frac: f64) -> f32 {
+        let Some(&total) = self.prefix.last().filter(|&&n| n > 0) else {
+            return 0.0;
+        };
+        let Some([before, after, ..]) = self.prefix.get(spine_index..) else {
+            return 0.0;
+        };
+        let weight = after - before;
+        let done = *before as f64 + weight as f64 * chapter_frac;
         ((done / total as f64) * 100.0).clamp(0.0, 100.0) as f32
     }
 }
@@ -109,12 +139,16 @@ pub(crate) struct SepiaApp {
 
     pub(crate) typography: TypographyConfig,
     theme: ThemeKind,
+    mode: ReadingMode,
     pub(crate) session: ReadingSession,
     chapter_title: String,
     pub(crate) frame_log: Option<FrameLog>,
     viewport_phys: (u32, u32),
     scale_factor: f32,
 
+    scheduler: Scheduler,
+    presented: Option<u64>,
+    after_paint: Option<Plan>,
     cover: CoverLoader,
     show_toc: bool,
     show_settings: bool,
@@ -152,10 +186,14 @@ impl SepiaApp {
             is_sample_mode: true,
             typography: TypographyConfig::default(),
             theme: ThemeKind::Sepia,
+            mode: ReadingMode::default(),
             chapter_title: initial_title,
             frame_log: FrameLog::from_env(),
             viewport_phys: (0, 0),
             scale_factor: 1.0,
+            scheduler: Scheduler::default(),
+            presented: None,
+            after_paint: None,
             cover: CoverLoader::default(),
             show_toc: false,
             show_settings: false,
@@ -247,6 +285,8 @@ impl SepiaApp {
     }
 
     fn clear_page(&mut self, error: Option<String>) {
+        self.presented = None;
+        self.after_paint = None;
         self.page_bitmap = None;
         self.status_error = error;
         if let Some(log) = &mut self.frame_log {
@@ -280,6 +320,7 @@ impl SepiaApp {
         let (cmd_tx, cmd_rx) = unbounded();
         let (res_tx, res_rx) = unbounded();
         spawn_render_worker(
+            self.scheduler.shared.clone(),
             cmd_rx,
             res_tx,
             Arc::clone(&self.session.latest_request),
@@ -332,6 +373,8 @@ impl SepiaApp {
                 typography: self.typography.clone(),
             },
             palette: self.theme.palette(),
+            mode: self.mode.effective(w, self.scale_factor),
+            scroll: self.session.scroll,
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         });
@@ -358,6 +401,7 @@ impl SepiaApp {
         }
         self.status_error = None;
         self.session.adopt(&res);
+        self.presented = Some(res.request_id);
         if !res.chapter_title.is_empty() {
             self.chapter_title = res.chapter_title;
         }
@@ -375,6 +419,56 @@ impl SepiaApp {
 
         while let Some((delta, trace)) = self.session.next_queued_turn() {
             self.apply_turn(delta, trace);
+        }
+    }
+
+    fn schedule_background(&mut self, waker: Waker) {
+        let Some(request) = self.presented.take() else {
+            return;
+        };
+        let entry = self.active_entry();
+        let len = entry.book.spine().len();
+        if len < 2 || self.page_bitmap.is_none() {
+            return;
+        }
+        let index = self.session.spine_index;
+        let neighbor = if self.session.pending_prefetch_dir < 0 {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < len).then_some(index + 1)
+        };
+        let plan = Plan {
+            id: entry.id,
+            book: Arc::downgrade(&entry.book),
+            request,
+            latest: Arc::downgrade(&self.session.latest_request),
+            neighbor,
+            waker,
+        };
+        if entry.painted {
+            self.scheduler.presented(plan);
+        } else {
+            // CPUI can run several UI passes before painting. A wake runs
+            // App::update only after this frame, so no scan races first paint.
+            plan.waker.wake();
+            self.after_paint = Some(plan);
+        }
+    }
+
+    pub(crate) fn start_after_paint(&mut self) {
+        if let Some(plan) = self.after_paint.take() {
+            self.books[self.active_book_idx].painted = true;
+            self.scheduler.presented(plan);
+        }
+    }
+
+    fn poll_calculation(&mut self) {
+        while let Ok((id, weights)) = self.scheduler.calculated.try_recv() {
+            let entry = &mut self.books[self.active_book_idx];
+            if entry.id == id && weights.len() == entry.book.spine().len() {
+                entry.prefix = BookEntry::prefix_sums(weights);
+                entry.accuracy = Accuracy::Calculated;
+            }
         }
     }
 
@@ -408,7 +502,24 @@ impl SepiaApp {
         self.schedule(Action::Theme);
     }
 
+    fn set_mode(&mut self, mode: ReadingMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.request_reflow(Action::Reflow);
+        }
+    }
+
+    fn scroll_by(&mut self, logical_pixels: f32) {
+        if self
+            .session
+            .scroll_by((logical_pixels * self.scale_factor).round() as i64)
+        {
+            self.schedule(Action::Turn);
+        }
+    }
+
     fn request_reflow(&mut self, action: Action) {
+        self.session.reset_scroll();
         self.session.gens.bump_layout();
         // apply_result already set an exact anchor for a settled page. Until then
         // keep the original destination, including fragment and last-page jumps.
@@ -543,6 +654,7 @@ impl App for SepiaApp {
             app.quit();
             return;
         }
+        self.start_after_paint();
         if self.worker_tx.is_none() {
             self.start_worker(app.waker());
         }

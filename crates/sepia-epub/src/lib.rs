@@ -28,6 +28,7 @@ use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter};
 /// without decompressing any body chapters.
 pub struct EpubBook {
     archive: EpubArchive,
+    background_ceiling: u64,
     metadata: BookMetadata,
     manifest_by_href: HashMap<String, ManifestItem>,
     spine: Vec<SpineItem>,
@@ -124,14 +125,58 @@ impl EpubBook {
             toc = fallback_toc_from_spine(&parsed.spine);
         }
 
+        // Scanned chapters can be evicted before the reader reaches them.
+        // Reserve a full pass over the spine, including linked stylesheets
+        // which may be read once per chapter. Use ZIP metadata only.
+        let styles = manifest_by_href
+            .values()
+            .filter(|item| item.media_type.eq_ignore_ascii_case("text/css"))
+            .filter_map(|item| archive.uncompressed_size(&item.href))
+            .fold(0u64, u64::saturating_add);
+        let reserve = parsed.spine.iter().fold(0u64, |total, item| {
+            total
+                .saturating_add(item.uncompressed_bytes)
+                .saturating_add(styles)
+        });
+        let total = limits.max_total_decompressed_bytes;
+        let background_ceiling = (total / 2).min(total.saturating_sub(reserve));
+
         Ok(Self {
             archive,
+            background_ceiling,
             metadata: parsed.metadata,
             manifest_by_href,
             spine: parsed.spine,
             spine_by_href,
             toc,
         })
+    }
+
+    fn read_chapter(
+        &self,
+        spine_idx: usize,
+        limits: ResourceLimits,
+    ) -> Result<ChapterDoc, BookError> {
+        let item = self
+            .spine
+            .get(spine_idx)
+            .ok_or_else(|| BookError::NotFound(format!("spine index {spine_idx}")))?;
+        let raw_bytes = self
+            .archive
+            .read_xhtml_with_budget(&item.href, limits.max_total_decompressed_bytes)?;
+        let fallback_title = self
+            .toc
+            .iter()
+            .find(|t| t.spine_index == Some(spine_idx))
+            .map(|t| t.title.as_str())
+            .unwrap_or(&self.metadata.title);
+        parse_xhtml_chapter(
+            &item.href,
+            fallback_title,
+            &raw_bytes,
+            &self.archive,
+            limits,
+        )
     }
 }
 
@@ -153,24 +198,13 @@ impl BookSource for EpubBook {
     }
 
     fn load_chapter(&self, spine_idx: usize) -> Result<ChapterDoc, BookError> {
-        let item = self
-            .spine
-            .get(spine_idx)
-            .ok_or_else(|| BookError::NotFound(format!("spine index {spine_idx}")))?;
-        let raw_bytes = self.archive.read_xhtml(&item.href)?;
-        let fallback_title = self
-            .toc
-            .iter()
-            .find(|t| t.spine_index == Some(spine_idx))
-            .map(|t| t.title.as_str())
-            .unwrap_or(&self.metadata.title);
-        parse_xhtml_chapter(
-            &item.href,
-            fallback_title,
-            &raw_bytes,
-            &self.archive,
-            self.archive.limits(),
-        )
+        self.read_chapter(spine_idx, self.limits())
+    }
+
+    fn load_background_chapter(&self, index: usize) -> Result<ChapterDoc, BookError> {
+        let mut limits = self.limits();
+        limits.max_total_decompressed_bytes = self.background_ceiling;
+        self.read_chapter(index, limits)
     }
 
     fn load_resource(&self, key: &str) -> Result<ResourceData, BookError> {
@@ -236,6 +270,45 @@ mod tests {
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>"#;
+
+    #[test]
+    fn background_css_cannot_spend_the_foreground_reserve() {
+        let opf = br#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+          <manifest><item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest>
+          <spine><itemref idref="ch"/></spine></package>"#;
+        let chapter = br#"<html><head><link rel="stylesheet" href="style.css"/></head>
+            <body><p>Visible</p><p class="hidden">Hidden</p></body></html>"#;
+        let css = format!("{} .hidden {{ display: none }}", " ".repeat(1800));
+        let bytes = build_zip(&[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch.xhtml", chapter),
+            ("OEBPS/style.css", css.as_bytes()),
+        ]);
+        let book = EpubBook::from_bytes(
+            bytes,
+            ResourceLimits {
+                max_total_decompressed_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let opened = book.total_decompressed_bytes();
+        assert!(matches!(
+            book.load_background_chapter(0),
+            Err(BookError::ResourceLimitExceeded {
+                kind: ResourceLimitKind::TotalDecompressedBytes,
+                ..
+            })
+        ));
+        assert_eq!(
+            book.total_decompressed_bytes(),
+            opened + chapter.len() as u64
+        );
+        let doc = book.load_chapter(0).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].text, "Visible");
+    }
 
     #[test]
     fn opens_epub2_lazily_with_ncx_and_cover_wrapper() {
