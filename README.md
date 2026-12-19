@@ -12,7 +12,11 @@ cargo run --locked
 cargo run --locked --release -- example.epub
 ```
 
-不传文件时打开内置样本。书库、阅读位置和章节权重保存在应用本地数据目录的 `library.db`。首次使用书库时会在同一事务内导入旧版 `progress.json`，保留原文件。旧记录按原路径认领，第一次用新版打开后即可改名或移动文件。传入 `--progress-file target/demo-progress.json` 时仅使用指定的 JSON 试读记录。崩溃日志保存在同一数据目录的 `logs/panic.log`。
+不传文件时打开书架。可拖入 EPUB，或点击「打开 EPUB」选择本地文件。空书架下也可以试读内置样本。输入书名或作者可筛选书籍，列表支持按最近阅读、书名或作者排序。点击阅读器顶部的房屋图标返回书架。「从书架移除」保留原 EPUB、进度和书签。
+
+点击阅读器顶部的书签图标，在侧栏点击「＋」保存当前章节、原文位置和摘录。也可按 `Ctrl+D`（macOS 上为 `⌘D`）。点击书签可跳回原文，删除书签不影响阅读位置。
+
+书库、阅读位置和章节权重保存在应用本地数据目录的 `library.db`。首次使用书库时会在同一事务内导入旧版 `progress.json`，保留原文件。旧记录按原路径认领，第一次用新版打开后即可改名或移动文件。传入 `--progress-file target/demo-progress.json` 时仅使用指定的 JSON 试读记录。崩溃日志保存在同一数据目录的 `logs/panic.log`。
 
 ## 目录与设置
 

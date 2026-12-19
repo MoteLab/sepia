@@ -1,6 +1,8 @@
 //! Local library. Only verified content identities can modify a book's state.
 pub mod config;
 mod fingerprint;
+mod shelf;
+pub use shelf::{Bookmark, ShelfBook, Thumbnail};
 
 use std::io;
 use std::path::Path;
@@ -35,7 +37,7 @@ fn retry<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> 
     op()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub struct LibraryId(i64);
 
 pub struct Library {

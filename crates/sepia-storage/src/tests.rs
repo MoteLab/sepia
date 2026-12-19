@@ -163,3 +163,42 @@ fn busy_is_retried_but_never_indefinitely() {
     drop(lock);
     b.save_weights(id, &[7]).unwrap();
 }
+
+#[test]
+fn removing_shelf_entry_preserves_source_bookmarks_and_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.epub");
+    fs::write(&file, "untouched").unwrap();
+    let mut db = Library::open(dir.path()).unwrap();
+    let id = register(&mut db, &file);
+    let mut a = ReadingAnchor::at("a", 2, 7);
+    a.inline_offset = 3;
+    a.context = Some("上文".into());
+    db.save(id, 0, 1, &a).unwrap();
+    for _ in 0..2 {
+        db.bookmark(id, &a, "第三章", "摘录").unwrap();
+    }
+    db.cache_thumbnail(
+        id,
+        &Thumbnail {
+            width: 2,
+            height: 1,
+            rgba: vec![23; 8],
+        },
+    )
+    .unwrap();
+    db.remove_from_shelf(id).unwrap();
+    assert!(db.shelf().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "untouched");
+    drop(db);
+    let mut db = Library::open(dir.path()).unwrap();
+    assert_eq!(register(&mut db, &file), id);
+    assert_eq!(db.shelf().unwrap().len(), 1);
+    assert_eq!(db.thumbnail(id).unwrap().unwrap().rgba, vec![23; 8]);
+    let marks = db.bookmarks(id).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].anchor, a);
+    db.delete_bookmark(id, marks[0].id).unwrap();
+    assert!(db.bookmarks(id).unwrap().is_empty());
+    assert_eq!(db.position(id).unwrap().unwrap().anchor, a);
+}

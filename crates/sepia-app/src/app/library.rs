@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use sepia_core::{BookId, BookMetadata, ReadingAnchor};
+use sepia_epub::EpubBook;
+use sepia_storage::{Bookmark, ShelfBook, Thumbnail};
 use sepia_storage::{Library, LibraryId, Probe, interaction_time};
 
 use super::SepiaApp;
@@ -20,10 +22,19 @@ struct Opening {
     chapters: usize,
 }
 
+pub(super) enum MarkEdit {
+    List,
+    Add(ReadingAnchor, String),
+    Delete(i64),
+}
+
 enum Job {
     Open(Box<Opening>),
     Save(BookId, i64, ReadingAnchor),
     Weights(BookId, Vec<u64>),
+    Shelf(Option<LibraryId>, Sender<Vec<ShelfBook>>),
+    Cover(LibraryId, String, Sender<Option<cpui::Bitmap>>),
+    Marks(BookId, MarkEdit, Sender<Vec<Bookmark>>),
 }
 
 enum Command {
@@ -80,6 +91,46 @@ impl Worker {
                     && let Some(next) = self.library.save(*key, *revision, *at, anchor)?
                 {
                     *revision = next;
+                }
+            }
+            Job::Shelf(remove, reply) => {
+                if let Some(id) = *remove {
+                    self.library.remove_from_shelf(id)?;
+                }
+                let _ = reply.send(self.library.shelf()?);
+                self.waker.wake();
+            }
+            Job::Cover(id, path, reply) => {
+                let cover = self.library.thumbnail(*id).ok().flatten().or_else(|| {
+                    let book = EpubBook::open(path).ok()?;
+                    let (width, height, rgba) =
+                        crate::worker::decode_cover_thumbnail(&book, 180, 256)?;
+                    let thumb = Thumbnail {
+                        width,
+                        height,
+                        rgba: rgba.to_vec(),
+                    };
+                    let _ = self.library.cache_thumbnail(*id, &thumb);
+                    Some(thumb)
+                });
+                let _ = reply
+                    .send(cover.and_then(|c| cpui::Bitmap::from_rgba(c.width, c.height, c.rgba)));
+                self.waker.wake();
+            }
+            Job::Marks(id, edit, reply) => {
+                if let Some((active, key, _)) = self.active
+                    && *id == active
+                {
+                    match edit {
+                        MarkEdit::List => {}
+                        MarkEdit::Add(anchor, chapter) => {
+                            let excerpt = anchor.context.as_deref().unwrap_or("插图");
+                            self.library.bookmark(key, anchor, chapter, excerpt)?;
+                        }
+                        MarkEdit::Delete(mark) => self.library.delete_bookmark(key, *mark)?,
+                    }
+                    let _ = reply.send(self.library.bookmarks(key)?);
+                    self.waker.wake();
                 }
             }
             Job::Weights(id, weights) => {
@@ -195,6 +246,24 @@ impl Client {
         let (reply, rx) = bounded(1);
         self.send(Command::Flush(reply));
         rx.recv().unwrap_or(false)
+    }
+
+    pub fn shelf(&self, remove: Option<LibraryId>) -> Receiver<Vec<ShelfBook>> {
+        let (send, rx) = bounded(1);
+        self.send(Command::Queue(Job::Shelf(remove, send)));
+        rx
+    }
+
+    pub fn cover(&self, book: &ShelfBook) -> Receiver<Option<cpui::Bitmap>> {
+        let (send, rx) = bounded(1);
+        self.send(Command::Queue(Job::Cover(book.id, book.path.clone(), send)));
+        rx
+    }
+
+    pub fn marks(&self, id: BookId, edit: MarkEdit) -> Receiver<Vec<Bookmark>> {
+        let (send, rx) = bounded(1);
+        self.send(Command::Queue(Job::Marks(id, edit, send)));
+        rx
     }
 
     pub fn navigation(&mut self) {

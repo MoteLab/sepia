@@ -160,6 +160,8 @@ pub(crate) struct SepiaApp {
     presented: Option<u64>,
     after_paint: Option<Plan>,
     cover: CoverLoader,
+    shelf: Option<view::Shelf>,
+    marks: Option<view::Marks>,
     show_toc: bool,
     toc_sliding: bool,
     deferred_page: Option<RenderResult>,
@@ -214,6 +216,8 @@ impl SepiaApp {
             presented: None,
             after_paint: None,
             cover: CoverLoader::default(),
+            shelf: None,
+            marks: None,
             show_toc: false,
             toc_sliding: false,
             deferred_page: None,
@@ -342,13 +346,18 @@ impl SepiaApp {
                 let book_key = book_key_for_path(path);
                 let title = epub.metadata().title.clone();
                 let entry = BookEntry::from_source(id, title, Some(book_key), Arc::new(epub));
+                self.shelf = None;
                 self.books = vec![entry];
                 self.active_book_idx = 0;
                 self.is_sample_mode = false;
                 self.activate_book();
             }
             Err(e) => {
-                self.clear_page(Some(format!("打开 EPUB 失败：{e}")));
+                if self.shelf.is_some() {
+                    self.notice = Some("无法打开这本书，请检查文件位置或格式");
+                } else {
+                    self.clear_page(Some(format!("打开 EPUB 失败：{e}")));
+                }
             }
         }
     }
@@ -356,7 +365,11 @@ impl SepiaApp {
     fn start_worker(&mut self, waker: Waker) {
         if let Some(dir) = self.library_dir.take() {
             self.library = Some(library::Client::start(dir, waker.clone()));
-            self.open_library_entry();
+            if self.shelf.is_some() {
+                self.show_shelf();
+            } else {
+                self.open_library_entry();
+            }
         }
         if let Some(writer) = &mut self.progress {
             writer.waker = Some(waker.clone());
@@ -560,6 +573,7 @@ impl SepiaApp {
 
     fn activate_book(&mut self) {
         self.close_failed = false;
+        self.marks = None;
         self.cover.reset();
         self.clear_page(None);
         let book = &self.books[self.active_book_idx].book;
@@ -864,6 +878,9 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
     if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
         if app.progress.is_none() {
             app.library_dir = Some(dirs.data_local_dir().to_owned());
+            if cli.epub_path.is_none() {
+                app.shelf = Some(view::Shelf::default());
+            }
         }
         app.load_settings(dirs.config_dir().join("config.toml"));
         if app

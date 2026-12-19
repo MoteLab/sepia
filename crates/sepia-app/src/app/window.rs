@@ -164,7 +164,9 @@ impl Windows {
 
 impl SepiaApp {
     pub(super) fn window_title(&self) -> String {
-        if self.is_sample_mode {
+        if self.shelf.is_some() {
+            format!("书架 — {TITLE}")
+        } else if self.is_sample_mode {
             format!("{TITLE} — 轻量桌面 EPUB 阅读器")
         } else {
             format!("{} — {TITLE}", self.active_entry().book.metadata().title)

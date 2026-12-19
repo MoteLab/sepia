@@ -1990,3 +1990,106 @@ fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_js
         app.session.current_anchor
     );
 }
+
+#[test]
+fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(640., 520., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "返回书架");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    let tree = ctx.accessibility();
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some("搜索书架"))
+        .unwrap();
+    let id = *id;
+    for (text, shown) in [("无匹配", false), ("小溪", true), ("海边", true)] {
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: Some(ActionData::Value(text.into()))
+        }));
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(bounds(&ctx, "海边手记").is_some(), shown);
+    }
+    click_control(&mut ctx, "海边手记");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "从书架移除");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "试读样本").is_some());
+    assert!(EpubBook::open(&path).is_ok());
+    ctx.input.dropped.push(path);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert_eq!(app.active_entry().book.metadata().title, "海边手记");
+}
+
+#[test]
+fn bookmark_drawer_survives_reflow_jump_and_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    app.turn_page(1);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(532., 424., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    if app.session.page_count == 0 {
+        app.apply_result(receive_page(&app));
+    }
+    let saved = app.session.current_anchor.clone();
+    click_control(&mut ctx, "书签");
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "添加书签");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "删除书签").is_some());
+    let title = app.chapter_title.clone();
+    app.adjust_font_size(4.);
+    app.set_mode(ReadingMode::Spread);
+    let mut surface = cpui::Offscreen::new(972., 692., 1.).unwrap();
+    app.jump_to_chapter(0, None, PageTarget::START);
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.spine_index, 0);
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, &title);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert!(matches!(&app.session.pending_target,PageTarget::Anchor{anchor,..} if *anchor==saved));
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.current_anchor, saved);
+    app.show_toc = true;
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "删除书签");
+    let before = app.session.current_anchor.clone();
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "删除书签").is_none());
+    assert_eq!(app.session.current_anchor, before);
+}
