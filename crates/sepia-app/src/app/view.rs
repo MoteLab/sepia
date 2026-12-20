@@ -1,4 +1,11 @@
 mod contents;
+mod find;
+mod marks;
+mod note;
+pub(super) use note::Note;
+mod shelf;
+pub(super) use marks::Marks;
+pub(super) use shelf::Shelf;
 mod settings;
 mod theme_tile;
 
@@ -54,7 +61,7 @@ pub(crate) fn initial_client_size(work_width: f32, work_height: f32) -> (f32, f3
     )
 }
 
-pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
+pub(super) fn fit_initial_window(ui: &mut Ui<'_>, requested: (f32, f32)) {
     if !ui.local_mut("first_frame", || true, std::mem::take) || ui.window_maximized() {
         return;
     }
@@ -67,8 +74,15 @@ pub(super) fn fit_initial_window(ui: &mut Ui<'_>) {
         return;
     };
     let area = monitor.work_area;
-    let (width, height) = initial_client_size(area.w, area.h);
-    if (width, height) != DEFAULT_SIZE {
+    let (width, height) = if requested == DEFAULT_SIZE {
+        initial_client_size(area.w, area.h)
+    } else {
+        (
+            requested.0.min(area.w - 32.).max(MIN_SIZE.0),
+            requested.1.min(area.h - 64.).max(MIN_SIZE.1),
+        )
+    };
+    if (width, height) != requested {
         ui.set_window_size(width, height);
     }
 }
@@ -92,19 +106,50 @@ impl SepiaApp {
             }
             return;
         }
+        let drop = ui
+            .dropped_files()
+            .iter()
+            .find(|p| {
+                p.extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
+            })
+            .cloned();
+        if let Some(path) = drop.or_else(|| {
+            ui.file_dialog_result("open-epub")
+                .and_then(|paths| paths.first().cloned())
+        }) {
+            self.open_epub_file(&path);
+            ui.set_title(self.window_title());
+        }
+        if self.shelf.is_some() {
+            self.shelf_window(ui);
+            return;
+        }
         if let Some(log) = &mut self.frame_log {
             log.begin(ui);
         }
         self.poll_calculation();
-        if let Some([path]) = ui.file_dialog_result("open-epub") {
-            self.open_epub_file(path);
-            ui.set_title(self.window_title());
-        }
-        if ui.key_pressed(Key::Escape) {
+        if self.note.is_none() && ui.key_pressed(Key::Escape) {
             self.show_toc = false;
+            self.search = None;
+            self.selection = None;
+            self.regions.highlights.clear();
         }
-        self.reader_keys(ui);
+        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('f')) {
+            self.open_find();
+        }
+        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark()
+        {
+            self.open_marks(true);
+        }
+        if self.search.is_none() && self.note.is_none() {
+            self.reader_keys(ui);
+        }
         self.reader_window(ui);
+        self.note_popup(ui);
+        if !self.show_toc {
+            self.search = None;
+        }
         // A resize or the last frame of a drawer slide can adopt a page in
         // this pass. Changing the global theme makes CPUI rebuild before paint.
         let current = self.page_theme.unwrap_or(self.settings.theme);
@@ -342,6 +387,8 @@ impl SepiaApp {
                 if toggle.clicked() || ui.shortcut_pressed(contents_shortcut()) {
                     release_pointer_focus(ui);
                     self.show_toc = !self.show_toc;
+                    self.marks = None;
+                    self.search = None;
                 } else if (toggle.hovered() || toggle.focused())
                     && ui.input().keys.contains(&Key::Escape)
                 {
@@ -360,7 +407,36 @@ impl SepiaApp {
         } else {
             3.0 * ui.theme().control_height + 14.0
         };
-        let width = total - start;
+        let mut start = start;
+        if !self.show_toc && (self.library.is_some() || !self.is_sample_mode) {
+            ui.row()
+                .absolute()
+                .left(INSET + start)
+                .top(INSET)
+                .h(height)
+                .gap(2)
+                .children(|ui| {
+                    if self.library.is_some() {
+                        if icon_button(ui, "返回书架", IconName::Home) {
+                            self.show_shelf();
+                            ui.set_title(self.window_title());
+                            ui.waker().wake();
+                        }
+                        start += ui.theme().control_height + 2.;
+                    }
+                    if icon_button(ui, "搜索本书", IconName::Search) {
+                        self.open_find();
+                    }
+                    start += ui.theme().control_height + 2.;
+                    if self.can_bookmark() {
+                        if icon_button(ui, "书签", IconName::Bookmark) {
+                            self.open_marks(false);
+                        }
+                        start += ui.theme().control_height + 2.;
+                    }
+                });
+        }
+        let width = (total - start).max(0.);
         let available = (width - inset).max(0.0);
         let theme = ui.theme();
         // Limit damage to the moving text, leaving the rest of the draggable
@@ -389,7 +465,7 @@ impl SepiaApp {
             .w(available.min(label_width))
             .overflow_hidden()
             .when(!focused, |row| row.opacity(0.7))
-            .children(|ui| self.book_title(ui, width));
+            .children(|ui| self.book_title(ui, available));
         if !self.settings.system_title_bar {
             ui.row()
                 .absolute()
@@ -488,6 +564,19 @@ impl SepiaApp {
                                 .pointer_events_none()
                                 .aria_role(cpui::accesskit::Role::Image)
                                 .aria_label("Sepia reading page");
+                            if self.selection.is_some() {
+                                let scale = self.scale_factor;
+                                for r in &self.regions.highlights {
+                                    ui.column()
+                                        .absolute()
+                                        .left(r.x / scale)
+                                        .top(r.y / scale)
+                                        .size(r.w / scale, r.h / scale)
+                                        .rounded(2)
+                                        .bg(Color::hex(0xe5aa25).alpha(0.38))
+                                        .children(|_| {});
+                                }
+                            }
                         } else {
                             ui.text("正在排版渲染中…").muted();
                         }
@@ -509,6 +598,23 @@ impl SepiaApp {
         let mut exposed = page.rect();
         exposed.x += visible;
         exposed.w -= visible;
+        if self.note.is_some() {
+            return;
+        }
+        if let Some((x, y)) = ui.pointer()
+            && exposed.contains(x, y)
+            && page.hovered()
+        {
+            let px = (x - page.rect().x - left) * self.scale_factor;
+            let py = (y - page.rect().y - top) * self.scale_factor;
+            if let Some((_, target)) = self.regions.notes.iter().find(|(r, _)| r.contains(px, py)) {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+                if page.clicked() {
+                    self.open_note(ui, target.clone());
+                    return;
+                }
+            }
+        }
         if page.clicked() && self.show_toc && overlay {
             self.show_toc = false;
         } else if page.clicked()
@@ -848,6 +954,6 @@ pub(crate) struct EmptyWindow;
 
 impl App for EmptyWindow {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        fit_initial_window(ui);
+        fit_initial_window(ui, DEFAULT_SIZE);
     }
 }

@@ -76,6 +76,14 @@ impl SepiaApp {
                     .rounded_lg()
                     .disabled(!self.show_toc)
                     .children(|ui| {
+                        if self.search.is_some() {
+                            self.find_panel(ui, toolbar_h);
+                            return;
+                        }
+                        if self.marks.is_some() {
+                            self.bookmark_panel(ui, toolbar_h);
+                            return;
+                        }
                         let locate =
                             self.contents_header(ui, width, visible, toolbar_h, current.is_some());
                         self.contents_list(ui, height - toolbar_h, current, reveal || locate);
@@ -261,11 +269,15 @@ fn open_book_button(ui: &mut Ui<'_>) {
         icon_control(ui, "打开", IconName::FolderOpen).clicked()
     }) {
         release_pointer_focus(ui);
-        ui.show_file_dialog(
-            "open-epub",
-            FileDialog::open_file()
-                .title("打开 EPUB 电子书")
-                .filter("EPUB 电子书", &["epub"]),
-        );
+        choose_book(ui);
     }
+}
+
+pub(super) fn choose_book(ui: &mut Ui<'_>) {
+    ui.show_file_dialog(
+        "open-epub",
+        FileDialog::open_file()
+            .title("打开 EPUB 电子书")
+            .filter("EPUB 电子书", &["epub"]),
+    );
 }

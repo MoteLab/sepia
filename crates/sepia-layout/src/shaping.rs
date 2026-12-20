@@ -262,6 +262,7 @@ impl Shaper<'_> {
                 }
             }
             out.push(RawLine {
+                clusters: text_clusters(&line, &[], |byte| base_byte_offset + byte as u32),
                 line_height_px: metrics.line_height,
                 baseline_in_line,
                 x_offset_px: 0.0,
@@ -421,4 +422,36 @@ fn fit_image_box(natural: Option<(u32, u32)>, max_w: f32, max_h: f32, scale: f32
     let w = (nw * ratio).round().clamp(16.0, max_w);
     let h = (nh * ratio).round().clamp(16.0, max_h);
     (w, h)
+}
+
+fn text_clusters(
+    line: &parley::Line<'_, RunColorKind>,
+    shifts: &[f32],
+    source: impl Fn(usize) -> u32,
+) -> Vec<crate::TextCluster> {
+    let mut x = line.metrics().inline_min_coord + line.metrics().offset;
+    let mut glyph = 0;
+    let mut result = Vec::new();
+    for run in line.runs() {
+        for cluster in run.visual_clusters() {
+            let range = cluster.text_range();
+            let start = source(range.start);
+            let end = source(range.end);
+            let width = cluster.advance();
+            let shift = shifts.get(glyph).copied().unwrap_or_default();
+            if start < end && width > 0. {
+                result.push(crate::TextCluster {
+                    start,
+                    end,
+                    x: x + shift,
+                    width,
+                });
+            }
+            x += width;
+            if !shifts.is_empty() {
+                glyph += cluster.glyphs().count();
+            }
+        }
+    }
+    result
 }

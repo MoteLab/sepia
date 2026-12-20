@@ -145,6 +145,11 @@ pub trait BookSource: Send + Sync {
     }
 
     fn load_chapter(&self, spine_idx: usize) -> Result<ChapterDoc, BookError>;
+    /// Read a normalized internal noteref target, including files outside the spine.
+    fn load_footnote(&self, target: &str) -> Result<String, BookError> {
+        Err(BookError::NotFound(target.to_owned()))
+    }
+
     fn load_resource(&self, key: &str) -> Result<ResourceData, BookError>;
     fn resolve_href(&self, from_spine: usize, href: &str) -> Option<ResolvedHref>;
 

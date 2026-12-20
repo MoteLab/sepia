@@ -10,7 +10,9 @@ mod frame_bench;
 mod frame_log;
 mod panic_log;
 mod presentation;
+mod regions;
 mod scheduler;
+mod search;
 mod session;
 mod worker;
 

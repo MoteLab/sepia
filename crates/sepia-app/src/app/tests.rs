@@ -865,7 +865,7 @@ fn status_bar_slides_both_ways_without_moving_or_repaginating_the_page() {
 #[test]
 fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("config.toml");
     let mut app = SepiaApp::from_samples(load_samples(), None);
     app.load_settings(path.clone());
     assert!(app.settings.status_bar && app.settings.motion);
@@ -1844,4 +1844,458 @@ fn settings_text_keeps_contrast_across_themes() {
             assert!(ratio >= 4.5, "{kind:?} {label} contrast {ratio}");
         }
     }
+}
+
+#[test]
+fn independent_preference_edits_merge_without_touching_legacy_or_window_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("settings.json");
+    let old = br#"{"zoom_percent":125,"theme":"Sage"}"#;
+    std::fs::write(&legacy, old).unwrap();
+    let config = dir.path().join("config.toml");
+    let window = dir.path().join("window_state.toml");
+    let load = || {
+        let mut app = SepiaApp::from_samples(load_samples(), None);
+        app.load_settings(config.clone());
+        app.windows.load(window.clone()).unwrap();
+        app
+    };
+    let mut first = load();
+    let mut second = load();
+    assert_eq!(first.settings.zoom_percent, 125);
+    first.save_settings();
+    assert!(!config.exists());
+    first.settings.typography.font_size = 27.;
+    first.settings.theme = ThemeKind::Night;
+    second.settings.typography.margin_x = 34.;
+    first.save_settings();
+    second.save_settings();
+    assert!(!window.exists());
+    let mut restored = load();
+    assert_eq!(restored.settings.theme, ThemeKind::Night);
+    assert_eq!(restored.settings.typography.font_size, 27.);
+    assert_eq!(restored.settings.typography.margin_x, 34.);
+    assert_eq!(restored.settings.zoom_percent, 125);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(920., 680., 1.).unwrap();
+    ctx.frame(&mut target, &mut restored);
+    assert!(restored.close_requested(Window::MAIN));
+    assert_eq!(load().window_options().size, (920., 680.));
+    assert_eq!(std::fs::read(&legacy).unwrap(), old);
+    std::fs::write(&config, "broken = [").unwrap();
+    second.settings.motion = false;
+    second.save_settings();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "broken = [");
+}
+
+fn write_library_book(path: &Path) {
+    let cover = images::make_png(360, 512, [24, 64, 88, 255]).unwrap();
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>海边手记</dc:title><dc:creator>陈小溪</dc:creator></metadata>
+        <manifest>
+            <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="a"/><itemref idref="b"/></spine>
+    </package>"#;
+    let body = format!(
+        "<html><body>{}</body></html>",
+        "<p>潮水渐涨，没过了脚边的礁石。</p>".repeat(150)
+    );
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+            ("OEBPS/a.xhtml", b"<html><body><p>Intro</p></body></html>"),
+            ("OEBPS/b.xhtml", body.as_bytes()),
+        ],
+    )
+    .unwrap();
+}
+
+fn open_with_library(path: &Path) -> SepiaApp {
+    let mut app = SepiaApp::from_epub_path(path, None).unwrap();
+    app.library_dir = Some(path.parent().unwrap().to_path_buf());
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    render(&mut app);
+    app
+}
+
+#[test]
+fn sqlite_reopens_renamed_book_and_late_reflow_in_old_window_never_reverts_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.epub");
+    write_library_book(&path);
+    let legacy = JsonProgressStore::new(dir.path().join("progress.json"));
+    legacy
+        .save_anchor(
+            book_key_for_path(&path),
+            "旧标题",
+            ReadingAnchor::start_of("OEBPS/b.xhtml"),
+        )
+        .unwrap();
+    let mut old = open_with_library(&path);
+    assert_eq!(old.session.spine_index, 1);
+    let mut new = open_with_library(&path);
+    new.turn_page(1);
+    render(&mut new);
+    let anchor = new.session.current_anchor.clone();
+    assert_ne!(anchor, old.session.current_anchor);
+    new.library
+        .as_ref()
+        .unwrap()
+        .cache(new.active_entry().id, &[7, 93]);
+    assert!(new.close_requested(Window::MAIN));
+    drop(new);
+    old.adjust_font_size(4.);
+    render(&mut old);
+    assert!(old.close_requested(Window::MAIN));
+    drop(old);
+    let renamed = dir.path().join("new.epub");
+    std::fs::rename(path, &renamed).unwrap();
+    let app = open_with_library(&renamed);
+    assert_eq!(app.session.current_anchor, anchor);
+    assert_eq!(app.active_entry().accuracy, Accuracy::Calculated);
+    assert_eq!(app.active_entry().prefix, [0, 7, 100]);
+    assert_eq!(legacy.load_all().unwrap().books.len(), 1);
+}
+
+#[test]
+fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.epub");
+    write_library_book(&path);
+    let json = dir.path().join("progress.json");
+    std::fs::write(&json, "damaged").unwrap();
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    app.library_dir = Some(dir.path().to_owned());
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert!(!app.close_requested(Window::MAIN));
+    assert!(app.progress_error());
+    assert_eq!(std::fs::read_to_string(&json).unwrap(), "damaged");
+    std::fs::rename(json, dir.path().join("preserved.json")).unwrap();
+    app.retry_progress();
+    assert!(app.close_requested(Window::MAIN));
+    assert!(!app.progress_error());
+    assert_eq!(
+        open_with_library(&path).session.current_anchor,
+        app.session.current_anchor
+    );
+}
+
+#[test]
+fn empty_shelf_opens_sample_without_registering_it_as_a_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.library_dir = Some(dir.path().to_owned());
+    app.shelf = Some(view::Shelf::default());
+    attach_worker(&mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "打开 EPUB").is_some());
+    click_control(&mut ctx, "试读样本");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert!(app.is_sample_mode);
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert!(app.page_bitmap.is_some());
+    assert!(app.library.as_ref().unwrap().flush());
+    assert!(
+        sepia_storage::Library::open(dir.path())
+            .unwrap()
+            .shelf()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(640., 520., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "返回书架");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    let db = sepia_storage::Library::open(dir.path()).unwrap();
+    let thumbnail = db.thumbnail(db.shelf().unwrap()[0].id).unwrap().unwrap();
+    assert_eq!((thumbnail.width, thumbnail.height), (180, 256));
+    assert_eq!(thumbnail.rgba.len(), 180 * 256 * 4);
+    let tree = ctx.accessibility();
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some("搜索书架"))
+        .unwrap();
+    let id = *id;
+    for (text, shown) in [("无匹配", false), ("小溪", true), ("海边", true)] {
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: Some(ActionData::Value(text.into()))
+        }));
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(bounds(&ctx, "海边手记").is_some(), shown);
+    }
+    click_control(&mut ctx, "海边手记");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "从书架移除");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "试读样本").is_some());
+    assert!(EpubBook::open(&path).is_ok());
+    ctx.input.dropped.push(path);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert_eq!(app.active_entry().book.metadata().title, "海边手记");
+}
+
+#[test]
+fn bookmark_drawer_survives_reflow_jump_and_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    app.turn_page(1);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(532., 424., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    if app.session.page_count == 0 {
+        app.apply_result(receive_page(&app));
+    }
+    let saved = app.session.current_anchor.clone();
+    click_control(&mut ctx, "书签");
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "添加书签");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "删除书签").is_some());
+    let title = app.chapter_title.clone();
+    app.adjust_font_size(4.);
+    app.set_mode(ReadingMode::Spread);
+    let mut surface = cpui::Offscreen::new(972., 692., 1.).unwrap();
+    app.jump_to_chapter(0, None, PageTarget::START);
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.spine_index, 0);
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, &title);
+    ctx.frame(&mut surface, &mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert!(matches!(&app.session.pending_target,PageTarget::Anchor{anchor,..} if *anchor==saved));
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.current_anchor, saved);
+    app.show_toc = true;
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "删除书签");
+    let before = app.session.current_anchor.clone();
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "删除书签").is_none());
+    assert_eq!(app.session.current_anchor, before);
+}
+
+fn tool_reader(path: &Path) -> (SepiaApp, cpui::Context, cpui::Offscreen) {
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>潮汐</dc:title></metadata>
+        <manifest>
+        <item id="first" href="first.xhtml" media-type="application/xhtml+xml"/>
+        <item id="second" href="second.xhtml" media-type="application/xhtml+xml"/>
+        <item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="first"/><itemref idref="second"/></spine></package>"#;
+    let first = r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        <p>山海之间<a epub:type="noteref" href="#here">注解</a>，风景如画<a href="notes.xhtml#there">[2]</a>。</p>
+        <aside id="here" epub:type="footnote"><p>章内的注释。</p></aside></body></html>"##;
+    let second =
+        "<html><body><p>İstanbul 的海<strong>Ab</strong><em>C</em>风吹来了。</p></body></html>";
+    let notes = r##"<html><body><p>无关</p><aside id="there"><p>独立文件的注释。</p><p>第二段。</p><a role="doc-backlink" href="first.xhtml">返回</a></aside></body></html>"##;
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/first.xhtml", first.as_bytes()),
+            ("OEBPS/second.xhtml", second.as_bytes()),
+            ("OEBPS/notes.xhtml", notes.as_bytes()),
+        ],
+    )
+    .unwrap();
+    let mut app = SepiaApp::from_epub_path(path, None).unwrap();
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(820., 500., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    attach_worker(&mut app);
+    render(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    (app, ctx, surface)
+}
+
+fn click_note(
+    app: &mut SepiaApp,
+    ctx: &mut cpui::Context,
+    surface: &mut cpui::Offscreen,
+    i: usize,
+) {
+    let area = bounds(ctx, "Sepia reading page").unwrap();
+    let rect = app.regions.notes[i].0;
+    ctx.input.pointer = Some((
+        area.x0 as f32 + rect.x + rect.w / 2.,
+        area.y0 as f32 + rect.y + rect.h / 2.,
+    ));
+    ctx.frame(surface, app);
+    ctx.input.down = true;
+    ctx.input.pressed = true;
+    ctx.frame(surface, app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(surface, app);
+    assert!(app.note.is_some());
+}
+
+#[test]
+fn footnotes_open_internal_and_non_spine_targets_and_cancel_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut ctx, mut surface) = tool_reader(&dir.path().join("notes.epub"));
+    let before = app.session.current_anchor.clone();
+    let revision = app.page_revision;
+    assert_eq!(app.regions.notes.len(), 2);
+    for (i, text) in ["章内的注释。", "独立文件的注释。 第二段。"]
+        .into_iter()
+        .enumerate()
+    {
+        click_note(&mut app, &mut ctx, &mut surface, i);
+        let (send, rx) = crossbeam_channel::bounded(1);
+        app.scheduler.interactive(move || send.send(()).unwrap());
+        rx.recv_timeout(TIMEOUT).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.note.as_ref().unwrap().text, text);
+        click_control(&mut ctx, "返回正文");
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.note.is_none());
+        assert_eq!(app.session.current_anchor, before);
+        assert_eq!(app.page_revision, revision);
+    }
+    let (release, block) = crossbeam_channel::bounded(1);
+    app.scheduler.interactive(move || {
+        let _ = block.recv_timeout(TIMEOUT);
+    });
+    click_note(&mut app, &mut ctx, &mut surface, 0);
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    release.send(()).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.note.is_none());
+    assert_eq!(app.session.current_anchor, before);
+    assert_eq!(app.page_revision, revision);
+}
+
+#[test]
+fn find_cancels_older_queries_jumps_and_highlights_only_the_matching_text() {
+    use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut ctx, mut surface) = tool_reader(&dir.path().join("find.epub"));
+    let (wake, rx) = unbounded();
+    ctx.set_waker(Waker::new(move || {
+        let _ = wake.send(());
+    }));
+    let (release, blocked) = crossbeam_channel::bounded(1);
+    app.scheduler.interactive(move || {
+        let _ = blocked.recv_timeout(TIMEOUT);
+    });
+    ctx.input.shortcuts.push(cpui::Shortcut::command('f'));
+    ctx.frame(&mut surface, &mut app);
+    for query in ["山海", "海abc风"] {
+        let tree = ctx.accessibility();
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some("搜索本书"))
+            .unwrap();
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: Some(ActionData::Value(query.into()))
+        }));
+        ctx.frame(&mut surface, &mut app);
+    }
+    release.send(()).unwrap();
+    while app.search.as_ref().unwrap().matches.is_empty() {
+        rx.recv_timeout(TIMEOUT).unwrap();
+        ctx.frame(&mut surface, &mut app);
+    }
+    let hits = &app.search.as_ref().unwrap().matches;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].selection.spine, 1);
+    click_control(&mut ctx, "定位第 1 处");
+    ctx.frame(&mut surface, &mut app);
+    app.apply_result(receive_page(&app));
+    assert_eq!(app.session.spine_index, 1);
+    assert_eq!(
+        app.session.current_anchor.byte_offset,
+        "İstanbul 的".len() as u32
+    );
+    for mode in [
+        ReadingMode::Single,
+        ReadingMode::Spread,
+        ReadingMode::Scroll,
+    ] {
+        if mode != app.settings.mode {
+            app.set_mode(mode);
+            render(&mut app);
+        }
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.regions.highlights.len(), 1);
+        let r = app.regions.highlights[0];
+        assert!(r.x > 100. && r.w > 40. && r.w < 120. && r.h > 10.);
+    }
+    let marked = surface.snapshot().pixels.to_vec();
+    let revision = app.page_revision;
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut surface, &mut app);
+    let changed = marked
+        .iter()
+        .zip(surface.snapshot().pixels.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 100 && changed < 6000, "{changed} changed pixels");
+    assert_eq!(app.page_revision, revision);
 }

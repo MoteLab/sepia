@@ -15,6 +15,7 @@ use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, pair_pages};
 use crate::session::PageTarget;
 
 pub struct RenderRequest {
+    pub selection: Option<crate::search::Selection>,
     pub request_id: u64,
     pub trace: Trace,
     pub book_id: BookId,
@@ -33,6 +34,7 @@ pub struct RenderRequest {
 }
 
 pub struct RenderResult {
+    pub regions: crate::regions::Regions,
     pub request_id: u64,
     pub trace: Trace,
     pub book_id: BookId,
@@ -155,6 +157,7 @@ pub fn spawn_render_worker(
                             width: 0,
                             height: 0,
                             rgba: Arc::from([]),
+                            regions: Default::default(),
                             error: Some(err_msg),
                         });
                         waker.wake();
@@ -272,6 +275,15 @@ pub fn spawn_render_worker(
                 let map = cached.scroll_map.as_mut();
                 let (page_index, anchor, scroll) = locate(&req, chapter, &doc, map.as_deref());
 
+                let regions = crate::regions::Regions::visible(
+                    &doc,
+                    chapter,
+                    page_index,
+                    map.as_deref().zip(scroll),
+                    req.selection
+                        .as_ref()
+                        .filter(|s| s.spine == req.spine_index),
+                );
                 renderer.retain_generation(cached.cache_generation, req.paint_generation);
                 let book_ref = req.book.as_ref();
                 let mut res_loader = |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
@@ -325,6 +337,7 @@ pub fn spawn_render_worker(
                     width: rendered.width,
                     height: rendered.height,
                     rgba: rendered.rgba,
+                    regions,
                     error: None,
                 });
                 waker.wake();

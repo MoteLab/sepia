@@ -183,6 +183,7 @@ pub(super) fn paginate_items(
                 }
 
                 cur_lines.push(PositionedLine {
+                    clusters: line.clusters,
                     top_px,
                     baseline_px,
                     line_height_px: line.line_height_px,

@@ -1014,6 +1014,67 @@ fn apply_text_emphasis(style: &mut InlineStyle, css: &CssProps) {
     }
 }
 
+/// Read just the referenced subtree, even for hidden notes in a separate
+/// manifest document. Never follow backlinks or include executable text.
+pub(crate) fn footnote_text(
+    path: &str,
+    id: &str,
+    bytes: &[u8],
+    limits: ResourceLimits,
+) -> Result<String, BookError> {
+    let html = decode_utf8_with_bom(bytes);
+    let dom = parse_html(&html, limits, path)?;
+    let mut root = dom
+        .nodes
+        .iter()
+        .position(|n| {
+            if id.is_empty() {
+                n.tag_name() == Some("body")
+            } else {
+                n.id() == Some(id) || n.attr("name") == Some(id)
+            }
+        })
+        .ok_or_else(|| BookError::NotFound(id.to_owned()))?;
+    // Publishers often place the fragment on a small or empty inline marker.
+    if matches!(dom.node(root).tag_name(), Some("a" | "span" | "sup")) {
+        let mut parent = dom.node(root).parent;
+        while let Some(i) = parent {
+            let node = dom.node(i);
+            if matches!(node.tag_name(), Some("p" | "li" | "aside" | "dd")) {
+                root = i;
+                break;
+            }
+            parent = node.parent;
+        }
+    }
+    let mut stack = vec![root];
+    let mut text = String::new();
+    while let Some(index) = stack.pop() {
+        let node = dom.node(index);
+        if let NodeData::Text(s) = &node.data {
+            text.push_str(s);
+        } else if let Some(tag) = node.tag_name() {
+            if is_ignored_tag(tag)
+                || node
+                    .attr_local("type")
+                    .is_some_and(|t| t.split_whitespace().any(|v| v == "backlink"))
+                || node.attr("role") == Some("doc-backlink")
+            {
+                continue;
+            }
+            if matches!(tag, "p" | "div" | "li" | "br") {
+                text.push(' ');
+            }
+            stack.extend(node.children.iter().rev());
+        }
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return Err(BookError::NotFound(id.to_owned()));
+    }
+    Ok(text)
+}
+
 fn looks_like_footnote_label(label: &str, is_sup: bool) -> bool {
     if label.is_empty() || label.chars().count() > 8 {
         return false;
