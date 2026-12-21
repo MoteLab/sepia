@@ -32,3 +32,7 @@ tempfile.workspace = true
 [dev-dependencies]
 zip.workspace = true
 png.workspace = true
+
+[build-dependencies]
+image = { workspace = true, features = ["ico"] }
+winresource = { version = "0.1", default-features = false }

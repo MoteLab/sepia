@@ -1010,6 +1010,7 @@ fn custom_window_controls_request_native_actions_and_preserve_restored_size() {
     };
     assert_ne!(*reader, Window::MAIN);
     assert_ne!(*reader, *settings);
+    assert!(options.icon.is_some() && options.icon == panel_options.icon);
     assert!(options.decorations && options.maximized && panel_options.decorations);
     assert_eq!(options.size, (880.0, 640.0));
     assert_eq!(options.position, Some((45.0, 60.0)));

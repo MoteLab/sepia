@@ -63,6 +63,8 @@ cargo run --locked --release -- example.epub
 
 ## 开发检查
 
+主图标使用[纸翼 · 暖金](assets/icons/paper-wing-warm-gold.png)。添加配色时，将带透明圆角的正方形 PNG 放入 `assets/icons/`，把 [build.rs](crates/sepia-app/build.rs) 中的 `ICON` 指向新文件。重新构建会生成窗口图标，Windows 构建还会把多尺寸图标嵌入 `sepia.exe`。
+
 `sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-storage` 管理 SQLite 书库、文件指纹与配置写入，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。
 
 ```sh

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Bitmap, Frame, Options, Rect, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use directories::ProjectDirs;
 use sepia_core::{
@@ -869,7 +869,7 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
     let progress_store = cli.progress_file.map(JsonProgressStore::new);
 
     if cli.empty_window {
-        let options = Options::new(format!("{TITLE} — 空窗基线"))
+        let options = window::app_options(format!("{TITLE} — 空窗基线"))
             .size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
             .min_size(MIN_SIZE.0, MIN_SIZE.1)
             .centered();

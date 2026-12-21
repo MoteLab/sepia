@@ -1,10 +1,11 @@
 //! CPUI chooses decorations at creation time. A replacement pair shares
 //! the reader session, rendered page and settings with the original windows.
-use cpui::{AppControl, Locale, Options, Rect, Ui, Window};
+use cpui::{AppControl, Bitmap, Locale, Options, Rect, Ui, Window};
 
 use sepia_storage::config;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use super::SepiaApp;
 use super::view::{DEFAULT_SIZE, MIN_SIZE, fit_initial_window};
@@ -12,6 +13,14 @@ use super::view::{DEFAULT_SIZE, MIN_SIZE, fit_initial_window};
 pub(super) const TITLE: &str = concat!("Sepia v", env!("CARGO_PKG_VERSION"));
 const SETTINGS_SIZE: (f32, f32) = (800.0, 560.0);
 const SETTINGS_MIN: (f32, f32) = (560.0, 420.0);
+
+pub(super) fn app_options(title: impl Into<String>) -> Options {
+    static ICON: LazyLock<Bitmap> = LazyLock::new(|| {
+        Bitmap::from_png(include_bytes!(concat!(env!("OUT_DIR"), "/window.png")))
+            .expect("valid embedded Sepia icon")
+    });
+    Options::new(title).icon(ICON.clone())
+}
 
 #[derive(Clone, Copy)]
 struct Pair {
@@ -174,7 +183,7 @@ impl SepiaApp {
     }
 
     pub(super) fn window_options(&self) -> Options {
-        let options = Options::new(self.window_title())
+        let options = app_options(self.window_title())
             .min_size(MIN_SIZE.0, MIN_SIZE.1)
             .locale(Locale::zh_cn())
             .zoom(self.settings.zoom())
@@ -184,7 +193,7 @@ impl SepiaApp {
 
     fn settings_options(&self) -> Options {
         let zoom = self.settings.zoom();
-        let options = Options::new("设置 — Sepia")
+        let options = app_options("设置 — Sepia")
             .min_size(SETTINGS_MIN.0, SETTINGS_MIN.1)
             .decorations(self.settings.system_title_bar);
         self.windows
