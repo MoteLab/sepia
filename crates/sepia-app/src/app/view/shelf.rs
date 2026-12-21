@@ -310,7 +310,7 @@ impl Shelf {
         }
     }
 
-    fn grid(&mut self, ui: &mut Ui<'_>, client: &Client, width: f32) -> Option<PathBuf> {
+    fn grid(&mut self, ui: &mut Ui<'_>, client: &Client, width: f32) -> Option<(PathBuf, bool)> {
         // Reserve the scrollbar gutter even when the last row fits.
         let available = width - 12.0;
         let layout = card::Layout::for_window(ui);
@@ -348,7 +348,10 @@ impl Shelf {
                                         ui.key(book.id, |ui| layout.book_card(ui, book, cover));
                                     match action {
                                         Some(BookAction::Open) => {
-                                            open = Some(PathBuf::from(&book.path))
+                                            open = Some((PathBuf::from(&book.path), false))
+                                        }
+                                        Some(BookAction::OpenNewWindow) => {
+                                            open = Some((PathBuf::from(&book.path), true))
                                         }
                                         Some(BookAction::Remove) => remove = Some(book.id),
                                         None => {}
@@ -677,8 +680,12 @@ impl SepiaApp {
             ui,
             Rect::new(width - 34.0, height - footer_h, 26.0, footer_h),
         );
-        if let Some(path) = open {
-            self.open_epub_file(&path);
+        if let Some((path, new_window)) = open {
+            if new_window {
+                self.open_in_new_window(Some(&path));
+            } else {
+                self.open_epub_file(&path);
+            }
         }
         if self.shelf.is_none() || self.notice.is_some() {
             ui.waker().wake();

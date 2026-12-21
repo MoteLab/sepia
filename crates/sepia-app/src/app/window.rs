@@ -78,9 +78,13 @@ impl Placement {
         self.maximized = ui.window_maximized();
         if !self.maximized {
             // Zoom affects the contents, not the native window coordinates.
+            // Ignore collapsed/minimized client rects (e.g. Windows WS_MINIMIZE 0x0).
             let (w, h) = ui.window_size();
-            self.size = Some((w * ui.zoom(), h * ui.zoom()));
-            self.position = ui.window_position();
+            let (native_w, native_h) = (w * ui.zoom(), h * ui.zoom());
+            if native_w >= MIN_SIZE.0 * 0.5 && native_h >= MIN_SIZE.1 * 0.5 {
+                self.size = Some((native_w, native_h));
+                self.position = ui.window_position();
+            }
         }
     }
 

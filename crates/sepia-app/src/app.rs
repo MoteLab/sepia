@@ -748,15 +748,33 @@ impl SepiaApp {
         }
     }
 
+    pub(super) fn open_in_new_window(&mut self, path: Option<&Path>) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.notice = Some("无法打开新窗口");
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(book) = path {
+            cmd.arg(book);
+        }
+        if cmd.spawn().is_err() {
+            self.notice = Some("无法打开新窗口");
+        }
+    }
+
     pub(crate) fn set_viewport(&mut self, size: (u32, u32), scale: f32) {
         if size == self.viewport_phys && (scale - self.scale_factor).abs() <= 0.001 {
             return;
         }
         let had_viewport = self.viewport_phys != (0, 0);
+        let old_scale = self.scale_factor;
         if had_viewport {
             // A native resize can trigger a redraw before the worker's wake.
             // Present a completed frame before superseding its request.
             self.poll_render_results();
+            if (scale - old_scale).abs() > 0.001 && old_scale > 0.0 {
+                self.session.rescale_scroll_anchor(scale / old_scale);
+            }
         }
         self.viewport_phys = size;
         self.scale_factor = scale;

@@ -5,6 +5,7 @@ pub(super) const CARD_PAD: f32 = 8.0;
 
 pub(super) enum BookAction {
     Open,
+    OpenNewWindow,
     Remove,
 }
 
@@ -168,6 +169,13 @@ fn card_actions(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) -> Option<BookA
 fn book_menu(ui: &mut Ui<'_>) -> Option<BookAction> {
     if ui.menu_item("打开书籍").icon(IconName::FileOpen).clicked() {
         return Some(BookAction::Open);
+    }
+    if ui
+        .menu_item("在新窗口打开")
+        .icon(IconName::ExternalLink)
+        .clicked()
+    {
+        return Some(BookAction::OpenNewWindow);
     }
     if ui
         .menu_item("从书架移除")

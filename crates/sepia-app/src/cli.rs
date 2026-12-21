@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct CliArgs {
     pub(crate) bench: bool,
     pub(crate) empty_window: bool,
@@ -9,22 +10,49 @@ pub(crate) struct CliArgs {
 }
 
 pub(crate) fn parse_cli_args() -> CliArgs {
+    parse_cli_args_from(std::env::args_os().skip(1))
+}
+
+fn parse_cli_args_from(args: impl IntoIterator<Item = OsString>) -> CliArgs {
     let mut cli = CliArgs::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bench" => cli.bench = true,
-            "--empty-window" => cli.empty_window = true,
-            "--progress-file" => {
-                if let Some(p) = args.next() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--bench") => cli.bench = true,
+            Some("--empty-window") => cli.empty_window = true,
+            Some("--progress-file") => {
+                if let Some(p) = iter.next() {
                     cli.progress_file = Some(PathBuf::from(p));
                 }
             }
-            other if !other.starts_with('-') && cli.epub_path.is_none() => {
-                cli.epub_path = Some(PathBuf::from(other));
+            Some(flag) if flag.starts_with('-') => {}
+            _ if cli.epub_path.is_none() => {
+                cli.epub_path = Some(PathBuf::from(arg));
             }
             _ => {}
         }
     }
     cli
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chinese_paths_and_flags() {
+        let cli = parse_cli_args_from([
+            OsString::from("--progress-file"),
+            OsString::from("测试目录/阅读进度.json"),
+            OsString::from("中文书架/红楼梦·第一卷.epub"),
+        ]);
+        assert_eq!(
+            cli.progress_file,
+            Some(PathBuf::from("测试目录/阅读进度.json"))
+        );
+        assert_eq!(
+            cli.epub_path,
+            Some(PathBuf::from("中文书架/红楼梦·第一卷.epub"))
+        );
+    }
 }

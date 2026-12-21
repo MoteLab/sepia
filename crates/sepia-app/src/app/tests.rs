@@ -2775,3 +2775,303 @@ fn cache_budgets_stay_within_88_mib_during_4k_flips_and_zoom() {
         assert!(app.last_layout_cache_bytes <= DEFAULT_LAYOUT_CACHE_BYTES);
     }
 }
+
+#[test]
+fn chinese_path_drag_drop_hover_and_non_epub_feedback() {
+    use cpui::accesskit::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("中文书库（测试）");
+    std::fs::create_dir_all(&nested).unwrap();
+    let book_path = nested.join("红楼梦·第一卷.epub");
+    let txt_path = nested.join("说明文档.txt");
+    write_library_book(&book_path);
+    std::fs::write(&txt_path, "plain text").unwrap();
+
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    app.library_dir = Some(dir.path().to_owned());
+    app.shelf = Some(view::Shelf::default());
+    attach_worker(&mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(900., 620., 1.25).unwrap();
+    ctx.frame(&mut surface, &mut app);
+
+    // Drag hover displays shelf drop hint.
+    ctx.input.file_hover = true;
+    ctx.frame(&mut surface, &mut app);
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("松开以导入 EPUB 到书架"))
+    );
+    ctx.input.file_hover = false;
+
+    // Dropping a non-EPUB shows warning toast instead of silently failing.
+    ctx.input.dropped.push(txt_path.clone());
+    ctx.frame(&mut surface, &mut app);
+    ctx.frame(&mut surface, &mut app);
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Status
+                && node.label() == Some("仅支持打开或导入 EPUB 文件"))
+    );
+
+    // Dropping a Chinese-path EPUB onto the shelf imports it cleanly.
+    ctx.input.dropped.push(book_path.clone());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "海边手记").is_some());
+
+    // Open the book, then drag hover displays reader drop hint and dropping reopens cleanly.
+    click_control(&mut ctx, "海边手记");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    ctx.input.file_hover = true;
+    ctx.frame(&mut surface, &mut app);
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some("松开以打开 EPUB"))
+    );
+    ctx.input.file_hover = false;
+
+    let second_path = nested.join("第二卷·副本.epub");
+    std::fs::copy(&book_path, &second_path).unwrap();
+    ctx.input.dropped.push(second_path.clone());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert_eq!(
+        app.active_entry().book_key,
+        Some(book_key_for_path(&second_path))
+    );
+}
+
+#[test]
+fn keyboard_navigation_supports_shift_space_arrows_page_keys_and_font_shortcuts() {
+    use cpui::Shortcut;
+
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
+    app.switch_sample(3);
+    let _wakes = attach_worker(&mut app);
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(540., 440., 1.0).unwrap();
+
+    let settle = |ctx: &mut cpui::Context, surface: &mut cpui::Offscreen, app: &mut SepiaApp| {
+        let before = app
+            .session
+            .latest_request
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ctx.frame(surface, app);
+        if app.session.dirty {
+            ctx.frame(surface, app);
+        }
+        if app
+            .session
+            .latest_request
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > before
+        {
+            let result = receive_page(app);
+            app.apply_result(result);
+            ctx.frame(surface, app);
+        }
+    };
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.session.page_index, 0);
+    assert!(app.session.page_count >= 4);
+
+    // Forward keys: Right, PageDown, Down, Space.
+    for (expected, key) in [
+        (1, Key::Right),
+        (2, Key::PageDown),
+        (3, Key::Down),
+        (4, Key::Space),
+    ] {
+        ctx.input.keys.push(key);
+        settle(&mut ctx, &mut surface, &mut app);
+        assert_eq!(app.session.page_index, expected, "after {key:?}");
+    }
+
+    // Backward keys: Shift+Space, Up, PageUp, Left.
+    ctx.input.shortcuts.push(Shortcut::new(Key::Space).shift());
+    ctx.input.keys.push(Key::Space);
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.session.page_index, 3, "after Shift+Space");
+
+    for (expected, key) in [(2, Key::Up), (1, Key::PageUp), (0, Key::Left)] {
+        ctx.input.keys.push(key);
+        settle(&mut ctx, &mut surface, &mut app);
+        assert_eq!(app.session.page_index, expected, "after {key:?}");
+    }
+
+    // Font size shortcuts: Ctrl+=, Ctrl+-, Ctrl+0.
+    let base_font = app.settings.typography.font_size;
+    ctx.input.shortcuts.push(Shortcut::command('='));
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, base_font + 1.0);
+    ctx.input.shortcuts.push(Shortcut::command('='));
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, base_font + 2.0);
+    ctx.input.shortcuts.push(Shortcut::command('-'));
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, base_font + 1.0);
+    ctx.input.shortcuts.push(Shortcut::command('0'));
+    settle(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.settings.typography.font_size, base_font);
+}
+
+#[test]
+fn multi_monitor_dpi_switch_and_side_by_side_widths_preserve_anchor_and_scroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let win_state = dir.path().join("window_state.toml");
+    let (mut app, _wakes) = reader((1200, 800));
+    app.windows.load(win_state.clone()).unwrap();
+    app.set_mode(ReadingMode::Spread);
+    render(&mut app);
+    app.turn_page(1);
+    render(&mut app);
+    let anchor = app.session.current_anchor.clone();
+    assert!(anchor.byte_offset > 0);
+
+    // Simulate side-by-side Windows Snap (narrow half-screen) and multi-monitor DPI switches.
+    for (w, h, scale, expected_mode) in [
+        (560, 800, 1.0, ReadingMode::Single),
+        (1440, 1080, 1.5, ReadingMode::Spread),
+        (1920, 1200, 2.0, ReadingMode::Spread),
+        (1125, 900, 1.25, ReadingMode::Spread),
+    ] {
+        app.set_viewport((w, h), scale);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        assert_eq!(app.settings.mode.effective(w, scale), expected_mode);
+        let bmp = app.page_bitmap.as_ref().unwrap();
+        assert_eq!(bmp.size(), (w, h));
+    }
+
+    // Continuous scroll sub-line offset scales cleanly when dragging across 100% <-> 200% monitors.
+    app.set_mode(ReadingMode::Scroll);
+    app.set_viewport((900, 600), 1.0);
+    render(&mut app);
+    app.scroll_by(17.0);
+    render(&mut app);
+    let scroll_anchor = app.session.current_anchor.clone();
+    let delta_1x = app.session.scroll_anchor_delta();
+    app.set_viewport((1800, 1200), 2.0);
+    assert_eq!(app.session.scroll_anchor_delta(), delta_1x * 2);
+    render(&mut app);
+    assert_eq!(app.session.current_anchor, scroll_anchor);
+
+    // Collapsed/minimized client rect (0x0 on Windows WS_MINIMIZE) must not overwrite window_state.
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut normal = cpui::Offscreen::new(960., 700., 1.0).unwrap();
+    ctx.frame(&mut normal, &mut app);
+    app.windows.save().unwrap();
+    let saved_normal = std::fs::read_to_string(&win_state).unwrap();
+    let mut tiny = cpui::Offscreen::new(1., 1., 1.0).unwrap();
+    ctx.frame(&mut tiny, &mut app);
+    app.windows.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&win_state).unwrap(), saved_normal);
+}
+
+#[test]
+fn same_book_dual_window_exit_order_preserves_latest_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let book_dir = dir.path().join("中文书架");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    let book_path = book_dir.join("同书双开测试.epub");
+    let long = "<p>海风吹过灯塔与长堤，夜色渐深。</p>".repeat(80);
+    let ch1 = format!(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第一章</h1>{long}</body></html>"#
+    );
+    let ch2 = format!(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第二章</h1>{long}</body></html>"#
+    );
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>同书双开测试</dc:title>
+        </metadata>
+        <manifest>
+            <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+    </package>"#;
+    epub::write_archive(
+        std::fs::File::create(&book_path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/c1.xhtml", ch1.as_bytes()),
+            ("OEBPS/c2.xhtml", ch2.as_bytes()),
+        ],
+    )
+    .unwrap();
+
+    let open_window = |lib_dir: &Path, path: &Path| {
+        let mut app = SepiaApp::from_epub_path(path, None).unwrap();
+        app.library_dir = Some(lib_dir.to_owned());
+        let _wakes = attach_worker(&mut app);
+        assert!(app.library.as_ref().unwrap().flush());
+        app.poll_library();
+        app.set_viewport((720, 540), 1.0);
+        render(&mut app);
+        app
+    };
+
+    // Case 1: Window A turns early, Window B turns later and closes FIRST;
+    // Window A then resizes, switches theme, and closes SECOND -> B's newer progress MUST win.
+    let mut win_a = open_window(dir.path(), &book_path);
+    win_a.turn_page(1);
+    render(&mut win_a);
+    assert!(win_a.library.as_ref().unwrap().flush());
+    let anchor_a = win_a.session.current_anchor.clone();
+
+    std::thread::sleep(Duration::from_millis(2));
+    let mut win_b = open_window(dir.path(), &book_path);
+    assert_eq!(win_b.session.current_anchor, anchor_a);
+    win_b.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut win_b);
+    win_b.turn_page(1);
+    render(&mut win_b);
+    assert!(win_b.library.as_ref().unwrap().flush());
+    let anchor_b = win_b.session.current_anchor.clone();
+    assert_ne!(anchor_b, anchor_a);
+
+    // B closes first, then A performs non-reading actions and closes second.
+    drop(win_b);
+    win_a.set_theme(ThemeKind::Night);
+    render(&mut win_a);
+    win_a.set_viewport((900, 620), 1.5);
+    render(&mut win_a);
+    drop(win_a);
+
+    let verify_1 = open_window(dir.path(), &book_path);
+    assert_eq!(verify_1.session.current_anchor, anchor_b);
+    drop(verify_1);
+
+    // Case 2: Re-open A & B; B advances further, A closes FIRST, B closes SECOND -> B's progress wins.
+    let mut win_a2 = open_window(dir.path(), &book_path);
+    let mut win_b2 = open_window(dir.path(), &book_path);
+    std::thread::sleep(Duration::from_millis(2));
+    win_b2.turn_page(1);
+    render(&mut win_b2);
+    assert!(win_b2.library.as_ref().unwrap().flush());
+    let anchor_b2 = win_b2.session.current_anchor.clone();
+    assert_ne!(anchor_b2, anchor_b);
+    win_a2.set_theme(ThemeKind::Day);
+    render(&mut win_a2);
+    drop(win_a2);
+    drop(win_b2);
+
+    let verify_2 = open_window(dir.path(), &book_path);
+    assert_eq!(verify_2.session.current_anchor, anchor_b2);
+}
