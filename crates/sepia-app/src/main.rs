@@ -18,12 +18,24 @@ mod search;
 mod session;
 mod worker;
 
-fn main() -> Result<(), cpui::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = cli::parse_cli_args();
     if cli.bench {
+        #[cfg(all(windows, not(debug_assertions)))]
+        {
+            use std::os::windows::io::AsRawHandle;
+
+            // Keep inherited pipes and files. AsRawHandle maps INVALID_HANDLE_VALUE to null.
+            if std::io::stdout().as_raw_handle().is_null() {
+                winsafe::AttachConsole(winsafe::PidParent::Parent).map_err(|error| {
+                    format!("cannot attach parent console for --bench: {error}")
+                })?;
+            }
+        }
         benchmark::run_benchmark(cli.epub_path.as_deref());
-        return Ok(());
+    } else {
+        panic_log::install();
+        app::run(cli)?;
     }
-    panic_log::install();
-    app::run(cli)
+    Ok(())
 }

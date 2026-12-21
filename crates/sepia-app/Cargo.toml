@@ -29,6 +29,9 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["kernel"] }
+
 [dev-dependencies]
 zip.workspace = true
 png.workspace = true
