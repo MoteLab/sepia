@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -262,11 +263,14 @@ struct ArenaSink {
     nodes: RefCell<Vec<DomNode>>,
     limits: ResourceLimits,
     text_bytes: Cell<usize>,
-    limit_exceeded: Cell<Option<(ResourceLimitKind, u64, u64)>>,
+    limit_exceeded: Rc<Cell<Option<(ResourceLimitKind, u64, u64)>>>,
 }
 
 impl ArenaSink {
-    fn new(limits: ResourceLimits) -> Self {
+    fn new(
+        limits: ResourceLimits,
+        limit_exceeded: Rc<Cell<Option<(ResourceLimitKind, u64, u64)>>>,
+    ) -> Self {
         let root = DomNode {
             parent: None,
             children: Vec::new(),
@@ -276,22 +280,21 @@ impl ArenaSink {
             nodes: RefCell::new(vec![root]),
             limits,
             text_bytes: Cell::new(0),
-            limit_exceeded: Cell::new(None),
+            limit_exceeded,
         }
     }
 
     fn alloc(&self, data: NodeData) -> NodeId {
         let mut nodes = self.nodes.borrow_mut();
-        if nodes.len() >= self.limits.max_dom_nodes {
-            if self.limit_exceeded.get().is_none() {
-                self.limit_exceeded.set(Some((
-                    ResourceLimitKind::DomNodeCount,
-                    self.limits.max_dom_nodes as u64,
-                    nodes.len() as u64 + 1,
-                )));
-            }
-            return 0;
+        if nodes.len() >= self.limits.max_dom_nodes && self.limit_exceeded.get().is_none() {
+            self.limit_exceeded.set(Some((
+                ResourceLimitKind::DomNodeCount,
+                self.limits.max_dom_nodes as u64,
+                nodes.len() as u64 + 1,
+            )));
         }
+        // Keep issuing distinct handles with valid element names until the current
+        // bounded parse chunk ends so html5ever never loses open-element invariants.
         let id = nodes.len();
         nodes.push(DomNode {
             parent: None,
@@ -366,16 +369,20 @@ impl TreeSink for ArenaSink {
         } else {
             None
         };
-        let converted_attrs: Vec<(String, String)> = attrs
-            .into_iter()
-            .map(|a| {
-                let key = match a.name.prefix {
-                    Some(prefix) => format!("{}:{}", prefix, a.name.local),
-                    None => a.name.local.to_string(),
-                };
-                (key, a.value.to_string())
-            })
-            .collect();
+        let converted_attrs: Vec<(String, String)> = if self.limit_exceeded.get().is_some() {
+            Vec::new()
+        } else {
+            attrs
+                .into_iter()
+                .map(|a| {
+                    let key = match a.name.prefix {
+                        Some(prefix) => format!("{}:{}", prefix, a.name.local),
+                        None => a.name.local.to_string(),
+                    };
+                    (key, a.value.to_string())
+                })
+                .collect()
+        };
         self.alloc(NodeData::Element {
             name,
             attrs: converted_attrs,
@@ -529,6 +536,9 @@ impl TreeSink for ArenaSink {
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        if self.limit_exceeded.get().is_some() {
+            return;
+        }
         let mut nodes = self.nodes.borrow_mut();
         if let NodeData::Element {
             attrs: existing, ..
@@ -552,7 +562,7 @@ impl TreeSink for ArenaSink {
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        if node == new_parent {
+        if self.limit_exceeded.get().is_some() || node == new_parent {
             return;
         }
         let mut nodes = self.nodes.borrow_mut();
@@ -575,14 +585,35 @@ impl TreeSink for ArenaSink {
     }
 }
 
+const PARSE_CHUNK_BYTES: usize = 2048;
+
 /// Fault-tolerant HTML5 parsing into a flat arena DOM with node-count & text-size guards.
 pub fn parse_html(
     input: &str,
     limits: ResourceLimits,
     context: &str,
 ) -> Result<DomTree, BookError> {
-    let sink = ArenaSink::new(limits);
-    let tree = parse_document(sink, ParseOpts::default()).one(input);
+    let limit_exceeded = Rc::new(Cell::new(None));
+    let sink = ArenaSink::new(limits, Rc::clone(&limit_exceeded));
+    let mut parser = parse_document(sink, ParseOpts::default());
+    let mut offset = 0usize;
+    while offset < input.len() {
+        let mut end = (offset + PARSE_CHUNK_BYTES).min(input.len());
+        while end < input.len() && !input.is_char_boundary(end) {
+            end += 1;
+        }
+        parser.process(StrTendril::from(&input[offset..end]));
+        if let Some((kind, limit, actual)) = limit_exceeded.get() {
+            return Err(BookError::ResourceLimitExceeded {
+                kind,
+                limit,
+                actual: Some(actual),
+                context: context.to_string(),
+            });
+        }
+        offset = end;
+    }
+    let tree = parser.finish();
     if let Some((kind, limit, actual)) = tree.limit_exceeded {
         return Err(BookError::ResourceLimitExceeded {
             kind,
