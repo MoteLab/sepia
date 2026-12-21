@@ -315,7 +315,12 @@ impl SepiaApp {
         }
         let entry = &self.books[self.active_book_idx];
         if let Some(client) = &mut self.library {
-            client.adopted(entry.id, &self.session.current_anchor);
+            let queued = client.adopted(entry, &self.session);
+            if queued && let Some(shelf) = &mut self.shelf {
+                // The reader can return to the shelf before a turn finishes.
+                // Read after the save, including any newer position from another window.
+                shelf.refresh(client, None);
+            }
         }
         if let Some(writer) = &mut self.progress
             && let Some(key) = &entry.book_key
@@ -602,6 +607,9 @@ impl SepiaApp {
             return;
         }
         self.settings.theme = theme;
+        if self.shelf.is_some() {
+            return;
+        }
         // Theme change ONLY bumps paint_generation — layout is reused verbatim.
         self.session.gens.bump_paint();
         self.session.pending_prefetch_dir = 0;
@@ -625,6 +633,9 @@ impl SepiaApp {
     }
 
     fn request_reflow(&mut self, action: Action) {
+        if self.shelf.is_some() {
+            return;
+        }
         self.session.reset_scroll();
         self.session.gens.bump_layout();
         // apply_result already set an exact anchor for a settled page. Until then
@@ -758,12 +769,8 @@ impl SepiaApp {
 }
 
 impl App for SepiaApp {
-    fn close_requested(&mut self, window: Window) -> bool {
+    fn close_requested(&mut self, _window: Window) -> bool {
         self.save_settings();
-        if self.windows.is_settings(window) {
-            self.settings_view.dismiss();
-            return true;
-        }
         if self.windows.save().is_err() {
             self.notice = Some("窗口尺寸未能保存到本地");
         }
@@ -786,18 +793,6 @@ impl App for SepiaApp {
 
         self.poll_library();
 
-        // Windows skips UI passes for a minimized reader. Its settings
-        // window still needs the new palette when the repaint completes.
-        if self
-            .page_theme
-            .is_some_and(|kind| kind != self.settings.theme)
-            && app.is_window_minimized(self.windows.reader())
-        {
-            self.set_toc_sliding(false);
-            if self.session.dirty {
-                self.dispatch_render();
-            }
-        }
         self.poll_render_results();
     }
 

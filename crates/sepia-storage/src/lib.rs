@@ -15,7 +15,7 @@ use sepia_core::{
     TEXT_NORMALIZATION_VERSION,
 };
 
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
 
 /// Microseconds since the epoch. Capture this at input, not at flush or exit.
 pub fn interaction_time() -> i64 {
@@ -87,11 +87,16 @@ impl Library {
         if mode != "wal" {
             return Err(io::Error::other("SQLite WAL unavailable"));
         }
-        if current == 0 {
-            let legacy = JsonProgressStore::new(directory.join("progress.json")).load_all()?;
+        if current < SCHEMA {
+            let legacy = if current == 0 {
+                JsonProgressStore::new(directory.join("progress.json")).load_all()?
+            } else {
+                Default::default()
+            };
             retry(|| {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if version(&tx)? == 0 {
+                let previous = version(&tx)?;
+                if previous == 0 {
                     tx.execute_batch(include_str!("schema.sql"))?;
                     for (path, book) in &legacy.books {
                         let time = book.updated_at_unix_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
@@ -104,7 +109,13 @@ impl Library {
                             params![tx.last_insert_rowid(),a.spine_href,a.block_index,a.byte_offset,a.inline_offset,
                                     a.element_id,a.context,book.document_model_version,book.text_normalization_version,time])?;
                     }
-                    tx.pragma_update(None,"user_version",SCHEMA)?;
+                }
+                if previous < 2 {
+                    // An anchor alone doesn't identify the old pagination or chapter weights.
+                    tx.execute_batch(
+                        "ALTER TABLE reading_state ADD COLUMN progress REAL CHECK(progress BETWEEN 0 AND 1)"
+                    )?;
+                    tx.pragma_update(None, "user_version", SCHEMA)?;
                 }
                 tx.commit()
             }).map_err(io::Error::other)?;
@@ -203,23 +214,35 @@ impl Library {
         at: i64,
         a: &ReadingAnchor,
     ) -> rusqlite::Result<Option<i64>> {
+        self.save_with_progress(id, revision, at, a, None)
+    }
+
+    /// Save the visible fraction alongside the anchor, subject to the same revision check.
+    pub fn save_with_progress(
+        &self,
+        id: LibraryId,
+        revision: i64,
+        at: i64,
+        a: &ReadingAnchor,
+        progress: Option<f32>,
+    ) -> rusqlite::Result<Option<i64>> {
         retry(|| {
             self.db.query_row(
                 "INSERT INTO reading_state
                  (book_id,spine_href,block_index,byte_offset,inline_offset,element_id,context,
-                  document_model_version,text_normalization_version,session_id,revision,last_interaction_at,updated_at)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)
+                  document_model_version,text_normalization_version,session_id,revision,last_interaction_at,updated_at,progress)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)
                  ON CONFLICT(book_id) DO UPDATE SET
                  spine_href=excluded.spine_href,block_index=excluded.block_index,byte_offset=excluded.byte_offset,
                  inline_offset=excluded.inline_offset,element_id=excluded.element_id,context=excluded.context,
                  document_model_version=excluded.document_model_version,text_normalization_version=excluded.text_normalization_version,
                  session_id=excluded.session_id,revision=reading_state.revision+1,
-                 last_interaction_at=excluded.last_interaction_at,updated_at=excluded.updated_at
+                 last_interaction_at=excluded.last_interaction_at,updated_at=excluded.updated_at,progress=excluded.progress
                  WHERE excluded.last_interaction_at > reading_state.last_interaction_at OR
                  (reading_state.revision=? AND excluded.last_interaction_at=reading_state.last_interaction_at)
                  RETURNING revision",
                 params![id.0,a.spine_href,a.block_index,a.byte_offset,a.inline_offset,a.element_id,a.context,
-                        DOCUMENT_MODEL_VERSION,TEXT_NORMALIZATION_VERSION,self.session,at,interaction_time(),revision],
+                        DOCUMENT_MODEL_VERSION,TEXT_NORMALIZATION_VERSION,self.session,at,interaction_time(),progress,revision],
                 |row|row.get(0)).optional()
         })
     }

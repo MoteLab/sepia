@@ -60,7 +60,7 @@ impl SepiaApp {
         ui.row().w_fill().px(14).h(32).children(|ui| {
             ui.text(search.status()).text_sm().muted().truncate();
         });
-        let mut selected = if ui.key_pressed(Key::Enter) {
+        let mut selected = if !self.settings_view.visible() && ui.key_pressed(Key::Enter) {
             search.matches.first().map(|m| m.selection.clone())
         } else {
             None

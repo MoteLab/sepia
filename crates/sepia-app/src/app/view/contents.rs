@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cpui::{FileDialog, Font, IconName, Scrollbar, Theme, Ui};
 
-use super::{INSET, SepiaApp, TocLayout, icon_button, icon_control, release_pointer_focus};
+use super::{INSET, SepiaApp, TOOLBAR_GAP, TocLayout, release_pointer_focus, toolbar_button};
 
 const WIDTH: f32 = 291.0;
 const PADDING: f32 = 8.0;
@@ -130,7 +130,7 @@ impl SepiaApp {
     ) -> bool {
         // Keep Open beside the fixed toggle. Fade each action in only
         // after it clears the preceding button.
-        let left = PADDING + ui.theme().control_height + 2.0;
+        let left = PADDING + ui.theme().control_height + TOOLBAR_GAP;
         let travel = width + INSET - visible;
         let fade = |start: f32| ((visible - start) / 40.0).clamp(0.0, 1.0);
         ui.row()
@@ -149,7 +149,7 @@ impl SepiaApp {
                     .opacity(fade(112.0))
                     .disabled(visible < 112.0)
                     .children(|ui| {
-                        can_locate && icon_button(ui, "定位到当前章节", IconName::Locate)
+                        can_locate && toolbar_button(ui, "定位到当前章节", IconName::Locate)
                     })
             })
     }
@@ -260,15 +260,7 @@ impl SepiaApp {
 }
 
 fn open_book_button(ui: &mut Ui<'_>) {
-    let theme = ui.theme();
-    let icons = Theme {
-        foreground: theme.muted_foreground,
-        ..theme
-    };
-    if ui.with_theme(icons, |ui| {
-        icon_control(ui, "打开", IconName::FolderOpen).clicked()
-    }) {
-        release_pointer_focus(ui);
+    if toolbar_button(ui, "打开", IconName::FolderOpen) {
         choose_book(ui);
     }
 }

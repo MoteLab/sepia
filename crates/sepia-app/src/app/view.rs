@@ -25,6 +25,7 @@ use crate::session::PageTarget;
 const INSET: f32 = 6.0;
 pub(super) const PAGE: u32 = 1;
 const TOOLBAR_H: f32 = 40.0;
+const TOOLBAR_GAP: f32 = 2.0;
 pub(crate) const STATUSBAR_H: f32 = 26.0;
 pub(crate) const DEFAULT_SIZE: (f32, f32) = (1040.0, 760.0);
 pub(crate) const MIN_SIZE: (f32, f32) = (520.0, 420.0);
@@ -90,21 +91,71 @@ pub(super) fn fit_initial_window(ui: &mut Ui<'_>, requested: (f32, f32)) {
 impl SepiaApp {
     pub(super) fn draw(&mut self, ui: &mut Ui<'_>) {
         self.windows.observe(ui);
-        // Both windows follow the displayed page while its repaint is in flight.
-        let kind = self.page_theme.unwrap_or(self.settings.theme);
-        apply_theme(ui, kind, self.settings.motion);
+        // The reader follows the displayed bitmap until a repaint arrives.
+        // The shelf has no page to wait for, even when returning from a book.
+        let kind = self.display_theme();
+        let motion = self.settings.motion;
+        apply_theme(ui, kind, motion);
         if let Some(message) = self.notice.take() {
             ui.toast(message).warning();
         }
-        if self.windows.is_settings(ui.window()) {
-            let previous = self.session.gens;
-            self.settings_window(ui);
-            // Holding a stepper repeats on a timer, without a new input event
-            // that would otherwise wake the reader's window.
-            if self.session.gens != previous {
-                ui.waker().wake();
-            }
+        let modal = self.settings_view.visible();
+        if !modal && self.note.is_none() {
+            self.handle_files(ui);
+        }
+        let shelf = self.shelf.is_some();
+        let mut theme = ui.theme();
+        if modal {
+            // The scrim supplies the dimming for the entire background.
+            theme.disabled_opacity = 1.0;
+        }
+        ui.with_theme(theme, |ui| {
+            ui.column().fill().disabled(modal).children(|ui| {
+                if shelf {
+                    self.shelf_window(ui);
+                } else {
+                    self.draw_reader(ui);
+                }
+            });
+        });
+        let layout = self.session.gens.layout;
+        self.settings_popup(ui);
+        let current = self.display_theme();
+        if current != kind || self.settings.motion != motion {
+            apply_theme(ui, current, self.settings.motion);
+        }
+        if shelf || self.shelf.is_some() {
             return;
+        }
+        // A toolbar action in this pass can replace the book after the
+        // page was declared. Only time a bitmap that still reaches paint.
+        if self.page_bitmap.is_some()
+            && let Some(log) = &mut self.frame_log
+        {
+            log.draw_page(ui);
+        }
+        if self.session.gens.layout != layout {
+            // Settings are drawn last. Recompute the viewport with the new
+            // typography before sending work, especially with a line-width cap.
+            ui.request_repaint();
+        } else if self.session.dirty {
+            self.dispatch_render();
+        } else if self.presented.is_some() {
+            self.schedule_background(ui.waker());
+        }
+    }
+
+    fn display_theme(&self) -> ThemeKind {
+        if self.shelf.is_some() {
+            self.settings.theme
+        } else {
+            self.page_theme.unwrap_or(self.settings.theme)
+        }
+    }
+
+    fn handle_files(&mut self, ui: &mut Ui<'_>) {
+        if ui.shortcut_pressed(Shortcut::command('o')) {
+            contents::choose_book(ui);
         }
         let drop = ui
             .dropped_files()
@@ -121,52 +172,33 @@ impl SepiaApp {
             self.open_epub_file(&path);
             ui.set_title(self.window_title());
         }
-        if self.shelf.is_some() {
-            self.shelf_window(ui);
-            return;
-        }
+    }
+
+    fn draw_reader(&mut self, ui: &mut Ui<'_>) {
         if let Some(log) = &mut self.frame_log {
             log.begin(ui);
         }
         self.poll_calculation();
-        if self.note.is_none() && ui.key_pressed(Key::Escape) {
+        let shortcuts = self.note.is_none() && !self.settings_view.visible();
+        if shortcuts && ui.key_pressed(Key::Escape) {
             self.show_toc = false;
             self.search = None;
             self.selection = None;
             self.regions.highlights.clear();
         }
-        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('f')) {
+        if shortcuts && ui.shortcut_pressed(Shortcut::command('f')) {
             self.open_find();
         }
-        if self.note.is_none() && ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark()
-        {
+        if shortcuts && ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark() {
             self.open_marks(true);
         }
-        if self.search.is_none() && self.note.is_none() {
+        if shortcuts && self.search.is_none() {
             self.reader_keys(ui);
         }
         self.reader_window(ui);
         self.note_popup(ui);
         if !self.show_toc {
             self.search = None;
-        }
-        // A resize or the last frame of a drawer slide can adopt a page in
-        // this pass. Changing the global theme makes CPUI rebuild before paint.
-        let current = self.page_theme.unwrap_or(self.settings.theme);
-        if current != kind {
-            apply_theme(ui, current, self.settings.motion);
-        }
-        // A toolbar action in this pass can replace the book after the
-        // page was declared. Only time a bitmap that still reaches paint.
-        if self.page_bitmap.is_some()
-            && let Some(log) = &mut self.frame_log
-        {
-            log.draw_page(ui);
-        }
-        if self.session.dirty {
-            self.dispatch_render();
-        } else if self.presented.is_some() {
-            self.schedule_background(ui.waker());
         }
     }
 
@@ -366,12 +398,8 @@ impl SepiaApp {
     fn contents_toggle(&mut self, ui: &mut Ui<'_>, toolbar_h: f32) -> f32 {
         let theme = ui.theme();
         let y = INSET + (toolbar_h - theme.control_height) / 2.0;
-        let icons = Theme {
-            foreground: theme.muted_foreground,
-            ..theme
-        };
         ui.overlay(Place::At(INSET + 8.0, y)).children(|ui| {
-            ui.with_theme(icons, |ui| {
+            ui.with_theme(toolbar_icons(theme), |ui| {
                 let (icon, action, key) = if self.show_toc {
                     (IconName::Sidebar, "收起目录", Shortcut::new(Key::Escape))
                 } else {
@@ -384,6 +412,9 @@ impl SepiaApp {
                     .ghost()
                     .tooltip(format_args!("{action}　{key}"))
                     .response();
+                if self.settings_view.visible() {
+                    return;
+                }
                 if toggle.clicked() || ui.shortcut_pressed(contents_shortcut()) {
                     release_pointer_focus(ui);
                     self.show_toc = !self.show_toc;
@@ -397,7 +428,7 @@ impl SepiaApp {
                 }
             });
         });
-        8.0 + theme.control_height + 4.0
+        8.0 + theme.control_height + TOOLBAR_GAP
     }
 
     fn toolbar(&mut self, ui: &mut Ui<'_>, total: f32, start: f32, height: f32) {
@@ -408,31 +439,32 @@ impl SepiaApp {
             3.0 * ui.theme().control_height + 14.0
         };
         let mut start = start;
+        let step = ui.theme().control_height + TOOLBAR_GAP;
         if !self.show_toc && (self.library.is_some() || !self.is_sample_mode) {
             ui.row()
                 .absolute()
                 .left(INSET + start)
                 .top(INSET)
                 .h(height)
-                .gap(2)
+                .gap(TOOLBAR_GAP)
                 .children(|ui| {
                     if self.library.is_some() {
-                        if icon_button(ui, "返回书架", IconName::Home) {
+                        if toolbar_button(ui, "返回书架", IconName::Home) {
                             self.show_shelf();
                             ui.set_title(self.window_title());
                             ui.waker().wake();
                         }
-                        start += ui.theme().control_height + 2.;
+                        start += step;
                     }
-                    if icon_button(ui, "搜索本书", IconName::Search) {
+                    if toolbar_button(ui, "搜索本书", IconName::Search) {
                         self.open_find();
                     }
-                    start += ui.theme().control_height + 2.;
+                    start += step;
                     if self.can_bookmark() {
-                        if icon_button(ui, "书签", IconName::Bookmark) {
+                        if toolbar_button(ui, "书签", IconName::Bookmark) {
                             self.open_marks(false);
                         }
-                        start += ui.theme().control_height + 2.;
+                        start += step;
                     }
                 });
         }
@@ -598,7 +630,7 @@ impl SepiaApp {
         let mut exposed = page.rect();
         exposed.x += visible;
         exposed.w -= visible;
-        if self.note.is_some() {
+        if self.note.is_some() || self.settings_view.visible() {
             return;
         }
         if let Some((x, y)) = ui.pointer()
@@ -697,11 +729,6 @@ impl SepiaApp {
             self.turn_page(-1);
         }
         let session = self.session.displayed_pagination(mode);
-        let fraction = match session.scroll {
-            Some(pos) if pos.limit > 0 => f64::from(pos.offset) / f64::from(pos.limit),
-            Some(_) => 1.0,
-            None => (session.page_index + 1) as f64 / session.page_count.max(1) as f64,
-        };
         if session.page_count == 0 {
             ui.text("排版中…").text_sm().muted();
         } else {
@@ -715,7 +742,9 @@ impl SepiaApp {
                 .muted();
             }
             match session.mode {
-                ReadingMode::Scroll => ui.text(format_args!("滚动 {:.1}%", fraction * 100.0)),
+                ReadingMode::Scroll => {
+                    ui.text(format_args!("滚动 {:.1}%", session.fraction() * 100.0))
+                }
                 ReadingMode::Spread => ui.text(format_args!(
                     "双页 {} / {}",
                     session.page_index + 1,
@@ -734,9 +763,7 @@ impl SepiaApp {
         let entry = self.active_entry();
         let total = entry.book.spine().len();
         if total > 1 && session.page_count > 0 {
-            let chapter_fraction =
-                (session.chunk_index as f64 + fraction) / session.chunk_count as f64;
-            let progress = entry.progress(session.spine_index, chapter_fraction);
+            let progress = entry.progress(session.spine_index, session.chapter_fraction());
             let estimate = if entry.accuracy == Accuracy::Estimated {
                 "约 "
             } else {
@@ -858,6 +885,26 @@ fn icon_control<'u, 'a>(
     ui.button(label).icon(icon).icon_only().tooltip(tip).ghost()
 }
 
+fn toolbar_icons(theme: Theme) -> Theme {
+    // CPUI sizes button icons two logical pixels above the font size.
+    // A 16px icon stays on whole pixel sizes at quarter-step display scales.
+    Theme {
+        font_size: theme.text_size(14),
+        foreground: theme.muted_foreground,
+        ..theme
+    }
+}
+
+fn toolbar_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
+    let clicked = ui.with_theme(toolbar_icons(ui.theme()), |ui| {
+        icon_control(ui, label, icon).clicked()
+    });
+    if clicked {
+        release_pointer_focus(ui);
+    }
+    clicked
+}
+
 fn window_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
     let maximize = matches!(icon, IconName::WindowMaximize | IconName::WindowRestore);
     let clicked = icon_control(ui, label, icon)
@@ -880,8 +927,7 @@ fn icon_button(ui: &mut Ui<'_>, label: &str, icon: IconName) -> bool {
 fn apply_theme(ui: &mut Ui<'_>, kind: ThemeKind, motion: bool) {
     let theme = reader_theme(kind, motion);
     // CPUI's palette fade loses text contrast between light and dark.
-    // Cancel even a fade inherited from another window, then restore motion
-    // globally for controls and wheel scrolling before building the UI.
+    // Swap the palette immediately and keep motion for controls and scrolling.
     if theme.motion > 0.0 && ui.theme().surface != theme.surface {
         ui.set_theme(Theme {
             motion: 0.0,
@@ -932,7 +978,7 @@ pub(super) fn reader_theme(kind: ThemeKind, motion: bool) -> Theme {
         radius_lg: 10.0,
         ..base
     }
-    .with_accent(Color::hex(if dark { 0x86afff } else { 0x2a62c8 }))
+    .with_accent(rgba_to_color(palette.accent))
 }
 
 fn release_pointer_focus(ui: &mut Ui<'_>) {

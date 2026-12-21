@@ -12,8 +12,9 @@ use sepia_epub::EpubBook;
 use sepia_storage::{Bookmark, ShelfBook, Thumbnail};
 use sepia_storage::{Library, LibraryId, Probe, interaction_time};
 
-use super::SepiaApp;
+use super::{BookEntry, SepiaApp};
 use crate::frame_log::Action;
+use crate::session::ReadingSession;
 
 struct Opening {
     id: BookId,
@@ -30,7 +31,7 @@ pub(super) enum MarkEdit {
 
 enum Job {
     Open(Box<Opening>),
-    Save(BookId, i64, ReadingAnchor),
+    Save(BookId, i64, ReadingAnchor, Option<f32>),
     Weights(BookId, Vec<u64>),
     Shelf(Option<LibraryId>, Sender<Vec<ShelfBook>>),
     Cover(LibraryId, String, Sender<Option<cpui::Bitmap>>),
@@ -85,10 +86,12 @@ impl Worker {
                     weights: self.library.weights(key, open.chapters).unwrap_or_default(),
                 });
             }
-            Job::Save(id, at, anchor) => {
+            Job::Save(id, at, anchor, progress) => {
                 if let Some((active, key, revision)) = &mut self.active
                     && active == id
-                    && let Some(next) = self.library.save(*key, *revision, *at, anchor)?
+                    && let Some(next) = self
+                        .library
+                        .save_with_progress(*key, *revision, *at, anchor, *progress)?
                 {
                     *revision = next;
                 }
@@ -271,11 +274,22 @@ impl Client {
         self.input = Some(interaction_time());
     }
 
-    pub fn adopted(&mut self, id: BookId, anchor: &ReadingAnchor) {
+    /// Returns whether navigation queued a new reading position.
+    pub fn adopted(&mut self, entry: &BookEntry, session: &ReadingSession) -> bool {
         // Opening, repainting, resizing and closing are not reading actions.
-        if let Some(at) = self.input.take() {
-            self.send(Command::Queue(Job::Save(id, at, anchor.clone())));
-        }
+        let Some(at) = self.input.take() else {
+            return false;
+        };
+        let progress = session
+            .last_pagination()
+            .map(|page| entry.progress(page.spine_index, page.chapter_fraction()) / 100.0);
+        self.send(Command::Queue(Job::Save(
+            entry.id,
+            at,
+            session.current_anchor.clone(),
+            progress,
+        )));
+        true
     }
 
     pub fn cache(&self, id: BookId, weights: &[u64]) {
