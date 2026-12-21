@@ -44,6 +44,20 @@ pub struct Pagination {
     pub scroll: Option<ScrollPosition>,
 }
 
+impl Pagination {
+    pub fn fraction(self) -> f64 {
+        match self.scroll {
+            Some(pos) if pos.limit > 0 => f64::from(pos.offset) / f64::from(pos.limit),
+            Some(_) => 1.0,
+            None => (self.page_index + 1) as f64 / self.page_count.max(1) as f64,
+        }
+    }
+
+    pub fn chapter_fraction(self) -> f64 {
+        (self.chunk_index as f64 + self.fraction()) / self.chunk_count as f64
+    }
+}
+
 pub struct ReadingSession {
     pub gens: Generations,
     pub spine_index: usize,
@@ -132,6 +146,11 @@ impl ReadingSession {
             page_count: self.page_count,
             scroll: self.scroll,
         }
+    }
+
+    /// The pagination corresponding to the accepted anchor, excluding pending turns.
+    pub fn last_pagination(&self) -> Option<Pagination> {
+        self.last_pagination
     }
 
     // Keep the status bar in sync with the visible bitmap during reflow.
@@ -356,6 +375,8 @@ mod tests {
         });
         let visible = session.pagination(mode);
         session.last_pagination = Some(visible);
+        assert_eq!(visible.fraction(), 0.25);
+        assert_eq!(visible.chapter_fraction(), 1.25 / 3.0);
 
         // A pending wheel event has not reached the screen yet.
         assert!(session.scroll_by(40));
@@ -384,6 +405,7 @@ mod tests {
         session.page_count = 8;
         let spread = session.pagination(ReadingMode::Spread);
         session.last_pagination = Some(spread);
+        assert_eq!(spread.chapter_fraction(), 1.0 / 8.0);
         let narrow = ReadingMode::Spread.effective(560, 1.0);
         session.page_count = 0;
         assert_eq!(session.displayed_pagination(narrow), spread);

@@ -6,7 +6,7 @@ use cpui::{Context, Key, Offscreen, Theme};
 
 use crate::app::{
     SepiaApp,
-    tests::{attach_worker, click_control, settings_context, step_font},
+    tests::{attach_worker, click_control, step_font},
 };
 use sepia_core::JsonProgressStore;
 
@@ -62,15 +62,13 @@ fn input_to_paint() {
     app.settings.motion = false;
     click_control(&mut ctx, "设置");
     ctx.frame(&mut surface, &mut app);
-    let (mut settings, mut panel) = settings_context(&mut app);
-    click_control(&mut settings, "排版");
-    settings.frame(&mut panel, &mut app);
+    click_control(&mut ctx, "排版");
+    ctx.frame(&mut surface, &mut app);
     let anchor = app.session.current_anchor.clone();
     let mut font_sizes = Vec::new();
     for increase in [true, false].into_iter().cycle().take(34) {
         let old_size = app.settings.typography.font_size;
-        step_font(&mut settings, increase);
-        settings.frame(&mut panel, &mut app);
+        step_font(&mut ctx, increase);
         font_sizes.push(frame(&mut app, &mut ctx, &mut surface));
         assert_ne!(app.settings.typography.font_size, old_size);
         assert_eq!(app.session.current_anchor, anchor);

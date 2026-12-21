@@ -8,6 +8,8 @@ pub struct ShelfBook {
     pub path: String,
     pub title: String,
     pub authors: String,
+    /// Fraction of the book visible at the last navigation, or unknown for older anchors.
+    pub progress: Option<f32>,
 }
 
 pub struct Thumbnail {
@@ -25,8 +27,22 @@ pub struct Bookmark {
 
 impl Library {
     pub fn shelf(&self) -> rusqlite::Result<Vec<ShelfBook>> {
-        self.db.prepare("SELECT id,path,title,authors FROM books WHERE on_shelf=1 ORDER BY last_opened_at DESC,id DESC")?
-            .query_map([],|r|Ok(ShelfBook{id: LibraryId(r.get(0)?),path:r.get(1)?,title:r.get(2)?,authors:r.get(3)?}))?.collect()
+        self.db
+            .prepare(
+                "SELECT b.id, b.path, b.title, b.authors, r.progress
+                 FROM books b LEFT JOIN reading_state r ON r.book_id = b.id
+                 WHERE b.on_shelf = 1 ORDER BY b.last_opened_at DESC, b.id DESC",
+            )?
+            .query_map([], |row| {
+                Ok(ShelfBook {
+                    id: LibraryId(row.get(0)?),
+                    path: row.get(1)?,
+                    title: row.get(2)?,
+                    authors: row.get(3)?,
+                    progress: row.get(4)?,
+                })
+            })?
+            .collect()
     }
 
     /// Keep progress and bookmarks for a later reopen. Never touch the EPUB.

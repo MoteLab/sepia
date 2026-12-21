@@ -1,4 +1,4 @@
-use cpui::{Font, Key, Painter, Rect, Sizing, Ui, accesskit::Role};
+use cpui::{Font, Key, Painter, Path, Rect, Sizing, StrokeStyle, Ui, accesskit::Role};
 use sepia_core::ThemeKind;
 
 use super::rgba_to_color;
@@ -33,8 +33,10 @@ pub(super) fn theme_tile(ui: &mut Ui<'_>, kind: ThemeKind, selected: bool, heigh
                 } else {
                     theme.muted_foreground
                 };
-                p.rounded(outer, 9.0, ring);
-                p.rounded(outer.inset(2.0, 2.0), 7.0, theme.secondary);
+                // A filled accent layer would flash through the fading preview.
+                let mut outline = Path::new();
+                outline.rounded_rect(outer.inset(1.0, 1.0), 8.0);
+                p.stroke_path(&outline, StrokeStyle::new(2.0), ring);
             }
             mini_reader(p, outer.inset(3.0, 3.0), kind);
             let x = (w - p.measure(font, label)) / 2.0;
@@ -60,8 +62,10 @@ fn mini_reader(p: &mut Painter<'_>, area: Rect, kind: ThemeKind) {
     let s = area.h / 64.0;
     let rect =
         |x: f32, y: f32, w: f32, h: f32| Rect::new(area.x + x * s, area.y + y * s, w * s, h * s);
-    p.rounded(area, 6.0, bar.mix(muted, 0.20));
-    p.rounded(area.inset(1.0, 1.0), 5.0, bar);
+    p.rounded(area, 6.0, bar);
+    let mut outline = Path::new();
+    outline.rounded_rect(area.inset(0.5, 0.5), 5.5);
+    p.stroke_path(&outline, StrokeStyle::new(1.0), bar.mix(muted, 0.20));
     for x in [5.0, 9.5, 14.0] {
         p.rounded(rect(x, 3.0, 2.4, 2.4), 1.2 * s, muted.alpha(0.4));
     }

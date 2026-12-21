@@ -1,18 +1,62 @@
-use std::collections::{HashMap, HashSet};
+mod card;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
-use cpui::{Bitmap, Color, IconName, Key, Rect, Scrollbar, Ui};
+use cpui::{
+    Align, Bitmap, ButtonVariant, Color, FileDialog, FillRule, IconName, Key, Painter, Path, Rect,
+    Response, Scrollbar, Shortcut, Theme, Ui,
+};
 use crossbeam_channel::Receiver;
 use sepia_storage::{LibraryId, ShelfBook};
 
-use super::{SepiaApp, contents::choose_book, icon_button, settings_shortcut, window_buttons};
-use crate::app::library::Client;
+use super::{INSET, STATUSBAR_H, SepiaApp, TOOLBAR_H, window_buttons};
+use crate::app::{
+    library::{Client, ImportOutcome},
+    window::app_icon,
+};
+
+use card::{BookAction, CARD_PAD};
+
+const SORTS: [&str; 3] = ["最近阅读", "按书名", "按作者"];
+
+enum PendingUpdate {
+    Load(Receiver<Vec<ShelfBook>>),
+    Remove(Receiver<Vec<ShelfBook>>),
+    Import(Receiver<ImportOutcome>),
+}
+
+enum UpdateEffect {
+    None,
+    Removed,
+    Imported { imported: usize, failed: usize },
+}
+
+impl PendingUpdate {
+    fn try_recv(&self) -> Option<(Vec<ShelfBook>, UpdateEffect)> {
+        match self {
+            Self::Load(rx) => rx.try_recv().ok().map(|books| (books, UpdateEffect::None)),
+            Self::Remove(rx) => rx
+                .try_recv()
+                .ok()
+                .map(|books| (books, UpdateEffect::Removed)),
+            Self::Import(rx) => rx.try_recv().ok().map(|outcome| {
+                (
+                    outcome.books,
+                    UpdateEffect::Imported {
+                        imported: outcome.imported,
+                        failed: outcome.failed,
+                    },
+                )
+            }),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Shelf {
     books: Vec<ShelfBook>,
-    loading: Option<Receiver<Vec<ShelfBook>>>,
-    removing: bool,
+    updates: VecDeque<PendingUpdate>,
     query: String,
     sort: usize,
     filtered: Vec<usize>,
@@ -22,8 +66,16 @@ pub(crate) struct Shelf {
 
 impl Shelf {
     pub(in crate::app) fn refresh(&mut self, client: &Client, remove: Option<LibraryId>) {
-        self.removing = remove.is_some();
-        self.loading = Some(client.shelf(remove));
+        let rx = client.shelf(remove);
+        self.updates.push_back(if remove.is_some() {
+            PendingUpdate::Remove(rx)
+        } else {
+            PendingUpdate::Load(rx)
+        });
+    }
+
+    pub(super) fn track_import(&mut self, update: Receiver<ImportOutcome>) {
+        self.updates.push_back(PendingUpdate::Import(update));
     }
 
     fn filter(&mut self) {
@@ -52,14 +104,32 @@ impl Shelf {
     }
 
     fn poll(&mut self, ui: &mut Ui<'_>) {
-        if let Some(rx) = &self.loading
-            && let Ok(books) = rx.try_recv()
-        {
+        while let Some((books, effect)) = self.updates.front().and_then(PendingUpdate::try_recv) {
+            self.updates.pop_front();
             self.books = books;
-            self.loading = None;
+            if self.books.is_empty()
+                || matches!(effect, UpdateEffect::Imported { imported, .. } if imported > 0)
+            {
+                self.query.clear();
+            }
             self.filter();
-            if std::mem::take(&mut self.removing) {
-                ui.toast("已从书架移除，原文件和阅读记录已保留");
+            match effect {
+                UpdateEffect::None => {}
+                UpdateEffect::Removed => {
+                    ui.toast("已从书架移除");
+                }
+                UpdateEffect::Imported { imported, failed } => {
+                    if failed > 0 {
+                        let message = if imported > 0 {
+                            format!("已导入 {imported} 本，另有 {failed} 本导入失败")
+                        } else if failed == 1 {
+                            "无法导入这本书，请检查文件位置或格式".to_owned()
+                        } else {
+                            "无法导入所选书籍，请检查文件位置或格式".to_owned()
+                        };
+                        ui.toast(message).warning();
+                    }
+                }
             }
         }
         self.pending.retain(|&id, rx| {
@@ -72,86 +142,222 @@ impl Shelf {
         });
     }
 
+    fn title_bar(&mut self, ui: &mut Ui<'_>, system: bool, modal: bool) {
+        let theme = ui.theme();
+        let width = ui.window_size().0;
+        let side = (3.0 * theme.control_height + 12.0).max(96.0);
+        let search_width = (width - 2.0 * (side + 10.0)).clamp(100.0, 360.0);
+        ui.row()
+            .w_fill()
+            .h(TOOLBAR_H.max(theme.control_height + 10.0))
+            .px(10)
+            .when(!system, |row| row.drag_window())
+            .children(|ui| {
+                ui.row().w_fill().pl(4).gap(7).children(|ui| {
+                    ui.image(app_icon()).size(18, 18);
+                    if width >= 390.0 {
+                        ui.text("Sepia").font_semibold();
+                    }
+                });
+                if !self.books.is_empty() {
+                    self.search(ui, search_width, modal);
+                }
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if !system {
+                        window_buttons(ui, "关闭");
+                    }
+                });
+            });
+    }
+
+    fn search(&mut self, ui: &mut Ui<'_>, width: f32, modal: bool) {
+        let theme = ui.theme();
+        let shortcut = Shortcut::command('k');
+        let focus = !modal
+            && (ui.shortcut_pressed(shortcut) || ui.shortcut_pressed(Shortcut::command('f')));
+        let clear = !modal && ui.key_pressed(Key::Escape) && !self.query.is_empty();
+        if clear {
+            self.query.clear();
+        }
+        let (input, bar) = ui
+            .row()
+            .w(width)
+            .h(theme.control_height)
+            .px(7)
+            .gap(4)
+            .bg_surface()
+            .rounded_md()
+            .border(1, theme.border)
+            .focus_within(|s| s.border(1, theme.accent))
+            .children_with_response(|ui| {
+                let input = ui
+                    .text_input(&mut self.query)
+                    .unframed()
+                    .w_fill()
+                    .icon(IconName::Search)
+                    .placeholder(if width < 210.0 {
+                        "搜索书架"
+                    } else {
+                        "搜索书名或作者"
+                    })
+                    .aria_label("搜索书架")
+                    .clearable()
+                    .max_length(128)
+                    .response();
+                if width >= 240.0 && self.query.is_empty() && !input.focused() {
+                    ui.kbd(shortcut);
+                }
+                input
+            });
+        if focus || bar.clicked() {
+            ui.focus(&input);
+        }
+        if clear || input.changed() {
+            self.filter();
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui<'_>, pad: f32, failed: bool) {
+        let compact = ui.window_size().0 < 470.0 * ui.theme().text_scale;
+        ui.row().w_fill().px(pad).h(60).gap(10).children(|ui| {
+            ui.text("我的书架")
+                .text_size(if compact { 17 } else { 20 })
+                .font_semibold();
+            if !self.books.is_empty() {
+                let total = self.books.len();
+                let group = ui.theme().secondary;
+                ui.row().px(7).py(1).rounded(9).bg(group).children(|ui| {
+                    if self.query.trim().is_empty() {
+                        ui.text(format_args!("{total} 本")).text_sm().muted();
+                    } else {
+                        ui.text(format_args!("{} / {total} 本", self.filtered.len()))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+            }
+            ui.spacer();
+            if !self.books.is_empty() {
+                self.sort_menu(ui, compact);
+            }
+            let label = if failed {
+                "打开书籍"
+            } else {
+                "导入书籍"
+            };
+            let button = if compact {
+                compact_button(
+                    ui,
+                    label,
+                    IconName::FolderOpen,
+                    ButtonVariant::Outline,
+                    None,
+                )
+            } else {
+                ui.button(label)
+                    .outline()
+                    .icon(IconName::FolderOpen)
+                    .response()
+            };
+            if button.clicked() {
+                if failed {
+                    super::contents::choose_book(ui);
+                } else {
+                    import_books(ui);
+                }
+            }
+        });
+    }
+
+    fn sort_menu(&mut self, ui: &mut Ui<'_>, compact: bool) {
+        let selected = SORTS[self.sort];
+        let trigger = if compact {
+            compact_button(
+                ui,
+                "书架排序",
+                IconName::Sort,
+                ButtonVariant::Ghost,
+                Some(selected),
+            )
+        } else {
+            ui.button(selected)
+                .ghost()
+                .icon_end(IconName::ChevronDown)
+                .aria_label("书架排序")
+                .aria_description(selected)
+                .response()
+        };
+        let chosen = ui.dropdown_menu(&trigger).align(Align::End).children(|ui| {
+            let mut next = self.sort;
+            for (index, name) in SORTS.iter().enumerate() {
+                if ui
+                    .menu_item(name)
+                    .when(index == self.sort, |item| {
+                        item.icon(IconName::Check).aria_description("当前排序")
+                    })
+                    .clicked()
+                {
+                    next = index;
+                }
+            }
+            next
+        });
+        if let Some(sort) = chosen
+            && sort != self.sort
+        {
+            self.sort = sort;
+            self.filter();
+        }
+    }
+
     fn grid(&mut self, ui: &mut Ui<'_>, client: &Client, width: f32) -> Option<PathBuf> {
-        let cols = ((width / 170.).floor() as usize).max(1);
-        let slot = (width - 12.) / cols as f32;
+        // Reserve the scrollbar gutter even when the last row fits.
+        let available = width - 12.0;
+        let layout = card::Layout::for_window(ui);
+        let cols = ((available / (layout.width + 8.0)).floor() as usize).max(1);
+        let gap = (available / cols as f32 - layout.width).max(0.0);
         let mut visible = HashSet::new();
         let mut open = None;
         let mut remove = None;
-        ui.key((self.query.as_str(), self.sort, cols), |ui| {
-            ui.list(self.filtered.len().div_ceil(cols))
-                .row_height(266.)
-                .fill()
-                .scrollbar(Scrollbar::Auto)
-                .scrollbar_gutter()
-                .show(|ui, row| {
-                    ui.row().w_fill().h(266.).children(|ui| {
-                        for &i in self.filtered.iter().skip(row * cols).take(cols) {
-                            let book = &self.books[i];
-                            visible.insert(book.id);
-                            if self.pending.len() < 3
-                                && !self.pending.contains_key(&book.id)
-                                && !self.covers.contains_key(&book.id)
-                            {
-                                self.pending.insert(book.id, client.cover(book));
-                            }
-                            let cover = self.covers.get(&book.id).and_then(Option::as_ref);
-                            ui.key(book.id, |ui| {
-                                let theme = ui.theme();
-                                let (_, card) = ui
-                                    .column()
-                                    .w(slot)
-                                    .h(254)
-                                    .p(10)
-                                    .gap(5)
-                                    .rounded(8)
-                                    .hover(|s| s.bg(theme.secondary))
-                                    .children_with_response(|ui| {
-                                        ui.row().w_fill().h(170).center().children(|ui| {
-                                            if let Some(image) = cover {
-                                                let (w, h) = image.size();
-                                                let scale =
-                                                    (170. / h as f32).min((slot - 24.) / w as f32);
-                                                ui.image(image)
-                                                    .size(w as f32 * scale, h as f32 * scale)
-                                                    .alt("封面");
-                                            } else {
-                                                cloth_cover(ui, book, slot);
-                                            }
-                                        });
-                                        if ui
-                                            .button(&book.title)
-                                            .ghost()
-                                            .small()
-                                            .w_fill()
-                                            .aria_label(&book.title)
-                                            .clicked()
-                                        {
-                                            open = Some(PathBuf::from(&book.path));
+        ui.key(
+            (self.query.as_str(), self.sort, cols, layout.compact),
+            |ui| {
+                ui.list(self.filtered.len().div_ceil(cols))
+                    .row_height(layout.row_height)
+                    .fill()
+                    .scrollbar(Scrollbar::Auto)
+                    .scrollbar_gutter()
+                    .show(|ui, row| {
+                        ui.row()
+                            .w_fill()
+                            .h(layout.row_height)
+                            .gap(gap)
+                            .items_start()
+                            .children(|ui| {
+                                for &i in self.filtered.iter().skip(row * cols).take(cols) {
+                                    let book = &self.books[i];
+                                    visible.insert(book.id);
+                                    if self.pending.len() < 3
+                                        && !self.pending.contains_key(&book.id)
+                                        && !self.covers.contains_key(&book.id)
+                                    {
+                                        self.pending.insert(book.id, client.cover(book));
+                                    }
+                                    let cover = self.covers.get(&book.id).and_then(Option::as_ref);
+                                    let action =
+                                        ui.key(book.id, |ui| layout.book_card(ui, book, cover));
+                                    match action {
+                                        Some(BookAction::Open) => {
+                                            open = Some(PathBuf::from(&book.path))
                                         }
-                                        ui.row().w_fill().pl(6).children(|ui| {
-                                            let author = if book.authors.is_empty() {
-                                                "佚名"
-                                            } else {
-                                                &book.authors
-                                            };
-                                            ui.text(author).text_sm().muted().w_fill().truncate();
-                                            if icon_button(ui, "从书架移除", IconName::Trash) {
-                                                remove = Some(book.id);
-                                            }
-                                        });
-                                    });
-                                if card.clicked() {
-                                    open = Some(PathBuf::from(&book.path));
-                                }
-                                if card.hovered() {
-                                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                                        Some(BookAction::Remove) => remove = Some(book.id),
+                                        None => {}
+                                    }
                                 }
                             });
-                        }
                     });
-                });
-        });
+            },
+        );
         self.covers.retain(|id, _| visible.contains(id));
         if let Some(id) = remove {
             self.refresh(client, Some(id));
@@ -161,73 +367,222 @@ impl Shelf {
     }
 }
 
-fn cloth_cover(ui: &mut Ui<'_>, book: &ShelfBook, slot: f32) {
-    let colors = [0x52645b, 0x825444, 0x485d75, 0x775a67, 0x716549];
-    let index = book.title.bytes().fold(0usize, |n, c| n + c as usize) % colors.len();
-    let paper = Color::hex(0xfff5df);
-    ui.column()
-        .size(118f32.min(slot - 24.), 166)
-        .rounded(3)
-        .bg(Color::hex(colors[index]))
-        .px(13)
-        .py(18)
-        .gap(8)
-        .overflow_hidden()
-        .children(|ui| {
-            ui.column()
-                .absolute()
-                .left(5)
-                .top(0)
-                .bottom(0)
-                .w(1)
-                .bg(paper.alpha(0.32))
-                .children(|_| {});
-            ui.column()
-                .w(22)
-                .h(2)
-                .bg(paper.alpha(0.72))
-                .children(|_| {});
-            ui.text(&book.title)
-                .text_size(16)
-                .text_color(paper)
-                .font_semibold()
-                .line_clamp(4);
-            ui.spacer();
-            ui.text("EPUB").text_sm().text_color(paper.alpha(0.8));
-        });
+fn compact_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: IconName,
+    variant: ButtonVariant,
+    description: Option<&str>,
+) -> Response {
+    // CPUI's icon_only requires a tooltip. Use a regular square button with
+    // an accessible name and no spacing between the icon and the empty text.
+    let theme = Theme {
+        spacing: 0.0,
+        ..ui.theme()
+    };
+    ui.with_theme(theme, |ui| {
+        ui.button("")
+            .w(theme.control_height)
+            .icon(icon)
+            .variant(variant)
+            .aria_label(label)
+            .when_some(description, |button, text| button.aria_description(text))
+            .response()
+    })
 }
 
-fn empty(ui: &mut Ui<'_>, sample: &mut bool) {
+pub(super) fn import_books(ui: &mut Ui<'_>) {
+    ui.show_file_dialog(
+        "import-epub",
+        FileDialog::open_files()
+            .title("导入书籍")
+            .filter("EPUB 电子书", &["epub"]),
+    );
+}
+
+fn empty(ui: &mut Ui<'_>) {
     let t = ui.theme();
     ui.column().fill().center().gap(14).children(|ui| {
-        ui.canvas(122, 80).paint(|p| {
-            for (x, h, w, c) in [
-                (14., 54., 17., 0x52645b),
-                (34., 64., 18., 0x976248),
-                (55., 48., 15., 0x52647c),
-            ] {
-                p.rounded(Rect::new(x, 69. - h, w, h), 2., Color::hex(c));
-                for y in [59., 62.] {
-                    p.rect(Rect::new(x + 3., y, w - 6., 1.), Color::hex(0xffefcb));
-                }
-            }
-            p.line((76., 14.), (99., 66.), 14., Color::hex(0xb68b56));
-            p.rounded(Rect::new(6., 69., 110., 3.), 1., t.foreground);
-        });
-        ui.text("打开第一本书").text_size(21).font_semibold();
+        ui.canvas(122, 80).paint(|p| paint_empty_shelf(p, t));
+        ui.text("导入第一本书").text_size(21).font_semibold();
         ui.text("将 EPUB 拖到这里，或从本地选择文件").muted();
-        ui.row().gap(8).justify_center().children(|ui| {
-            if ui
-                .button("打开 EPUB")
-                .primary()
-                .icon(IconName::FolderOpen)
-                .clicked()
-            {
-                choose_book(ui);
-            }
-            *sample = ui.button("试读样本").ghost().clicked();
-        });
+        if ui
+            .button("导入书籍")
+            .primary()
+            .icon(IconName::FolderOpen)
+            .clicked()
+        {
+            import_books(ui);
+        }
     });
+}
+
+struct BookTransform {
+    ox: f32,
+    oy: f32,
+    sin: f32,
+    cos: f32,
+}
+
+impl BookTransform {
+    fn pt(&self, u: f32, v: f32) -> (f32, f32) {
+        (
+            self.ox + u * self.cos - v * self.sin,
+            self.oy - u * self.sin - v * self.cos,
+        )
+    }
+
+    fn rect(&self, u0: f32, v0: f32, u1: f32, v1: f32) -> Path {
+        let mut path = Path::new();
+        let [a, b, c, d] = [
+            self.pt(u0, v0),
+            self.pt(u1, v0),
+            self.pt(u1, v1),
+            self.pt(u0, v1),
+        ];
+        path.move_to(a.0, a.1)
+            .line_to(b.0, b.1)
+            .line_to(c.0, c.1)
+            .line_to(d.0, d.1)
+            .close();
+        path
+    }
+
+    fn rounded_rect(&self, u0: f32, v0: f32, w: f32, h: f32, r: f32) -> Path {
+        let r = r.min(w * 0.5).min(h * 0.5);
+        let k = r * 0.552_284_8;
+        let (u1, v1) = (u0 + w, v0 + h);
+        let mut path = Path::new();
+        let p = self.pt(u0 + r, v0);
+        path.move_to(p.0, p.1);
+        let p = self.pt(u1 - r, v0);
+        path.line_to(p.0, p.1);
+        let (c1, c2, end) = (
+            self.pt(u1 - r + k, v0),
+            self.pt(u1, v0 + r - k),
+            self.pt(u1, v0 + r),
+        );
+        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
+        let p = self.pt(u1, v1 - r);
+        path.line_to(p.0, p.1);
+        let (c1, c2, end) = (
+            self.pt(u1, v1 - r + k),
+            self.pt(u1 - r + k, v1),
+            self.pt(u1 - r, v1),
+        );
+        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
+        let p = self.pt(u0 + r, v1);
+        path.line_to(p.0, p.1);
+        let (c1, c2, end) = (
+            self.pt(u0 + r - k, v1),
+            self.pt(u0, v1 - r + k),
+            self.pt(u0, v1 - r),
+        );
+        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
+        let p = self.pt(u0, v0 + r);
+        path.line_to(p.0, p.1);
+        let (c1, c2, end) = (
+            self.pt(u0, v0 + r - k),
+            self.pt(u0 + r - k, v0),
+            self.pt(u0 + r, v0),
+        );
+        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
+        path.close();
+        path
+    }
+}
+
+struct BookSpine {
+    ox: f32,
+    w: f32,
+    h: f32,
+    angle_deg: f32,
+    color: u32,
+    title_plate: bool,
+}
+
+impl BookSpine {
+    fn paint(&self, p: &mut Painter<'_>, shelf_y: f32) {
+        let r = 2.5;
+        let (sin, cos) = self.angle_deg.to_radians().sin_cos();
+        // Place the tangent of the bottom-left rounded corner flush on the shelf.
+        let xf = BookTransform {
+            ox: self.ox,
+            oy: shelf_y + r * (sin + cos - 1.0),
+            sin,
+            cos,
+        };
+        let body = xf.rounded_rect(0.0, 0.0, self.w, self.h, r);
+        p.fill_path(&body, FillRule::NonZero, Color::hex(self.color));
+
+        // Subtle spine sheen along the left edge without touching the corner arcs.
+        let highlight = xf.rect(1.6, 3.5, 2.6, self.h - 3.5);
+        p.fill_path(
+            &highlight,
+            FillRule::NonZero,
+            Color::hex(0xffffff).alpha(0.10),
+        );
+
+        let foil = Color::hex(0xffefcb);
+        for v in [7.5, 10.5] {
+            let band = xf.rect(3.4, v, self.w - 3.4, v + 1.2);
+            p.fill_path(&band, FillRule::NonZero, foil.alpha(0.86));
+        }
+        if self.title_plate {
+            let plate = xf.rounded_rect(3.6, self.h - 15.5, self.w - 7.2, 4.8, 1.0);
+            p.fill_path(&plate, FillRule::NonZero, foil.alpha(0.82));
+        } else {
+            let top_band = xf.rect(3.4, self.h - 8.5, self.w - 3.4, self.h - 7.3);
+            p.fill_path(&top_band, FillRule::NonZero, foil.alpha(0.75));
+        }
+    }
+}
+
+fn paint_empty_shelf(p: &mut Painter<'_>, theme: Theme) {
+    let shelf_y = 68.0;
+    let books = [
+        BookSpine {
+            ox: 17.3,
+            w: 17.0,
+            h: 52.0,
+            angle_deg: 0.0,
+            color: 0x52645b,
+            title_plate: false,
+        },
+        BookSpine {
+            ox: 36.8,
+            w: 19.0,
+            h: 60.0,
+            angle_deg: 0.0,
+            color: 0x976248,
+            title_plate: true,
+        },
+        BookSpine {
+            ox: 58.3,
+            w: 15.5,
+            h: 46.0,
+            angle_deg: 0.0,
+            color: 0x52647c,
+            title_plate: false,
+        },
+        BookSpine {
+            ox: 90.6,
+            w: 15.0,
+            h: 52.0,
+            angle_deg: 19.0,
+            color: 0xb68b56,
+            title_plate: false,
+        },
+    ];
+    for book in &books {
+        book.paint(p, shelf_y);
+    }
+    let plank = theme
+        .foreground
+        .mix(theme.surface, if theme.is_dark() { 0.45 } else { 0.25 });
+    let shadow = Color::hex(0x000000).alpha(if theme.is_dark() { 0.28 } else { 0.08 });
+    p.rounded(Rect::new(12.0, shelf_y + 3.0, 98.0, 2.0), 1.0, shadow);
+    p.rounded(Rect::new(6.0, shelf_y, 110.0, 3.0), 1.5, plank);
 }
 
 impl SepiaApp {
@@ -247,113 +602,76 @@ impl SepiaApp {
         let Some(shelf) = &mut self.shelf else { return };
         let Some(client) = &self.library else { return };
         shelf.poll(ui);
-        let width = ui.window_size().0;
-        let pad = if width < 620. { 16. } else { 36. };
-        let mut open = None;
-        let mut sample = false;
-        let mut settings = ui.shortcut_pressed(settings_shortcut());
+        let (width, height) = ui.window_size();
+        let pad = if width < 620.0 { 16.0 } else { 24.0 };
         let theme = ui.theme();
+        let footer_h = STATUSBAR_H.max(theme.control_height_sm + 2.0);
+        let mut open = None;
         let failed = client.failed();
-        ui.column().fill().bg(theme.surface).children(|ui| {
-            ui.row()
-                .w_fill()
-                .h(46)
-                .px(10)
-                .gap(6)
-                .when(!self.settings.system_title_bar, |r| r.drag_window())
-                .children(|ui| {
-                    ui.text("Sepia").font_semibold().text_color(theme.accent);
-                    ui.spacer();
-                    settings |= icon_button(ui, "设置", IconName::Gear);
-                    if !self.settings.system_title_bar {
-                        window_buttons(ui, "关闭");
-                    }
-                });
-            ui.column().fill().px(pad).pb(12).gap(14).children(|ui| {
-                ui.row().w_fill().h(46).gap(10).children(|ui| {
-                    ui.text("我的书架").font_semibold().text_size(24);
-                    ui.text(format_args!("{} 本", shelf.books.len())).muted();
-                    ui.spacer();
-                    if (!shelf.books.is_empty() || failed)
-                        && ui
-                            .button("打开 EPUB")
-                            .primary()
-                            .icon(IconName::FolderOpen)
-                            .clicked()
-                    {
-                        choose_book(ui);
-                    }
-                });
-                if failed {
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text("书库读写失败").muted();
-                        if ui.button("重试").small().clicked() {
-                            client.retry();
+        ui.column().fill().bg(theme.background).children(|ui| {
+            shelf.title_bar(
+                ui,
+                self.settings.system_title_bar,
+                self.settings_view.visible(),
+            );
+            ui.column().fill().px(INSET).children(|ui| {
+                ui.column()
+                    .fill()
+                    .bg_surface()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        if !shelf.books.is_empty() || failed {
+                            shelf.toolbar(ui, pad, failed);
                         }
-                        if self.close_failed && ui.button("仍然退出").small().ghost().clicked()
-                        {
-                            ui.close_window();
+                        if failed {
+                            ui.row().w_fill().px(pad).gap(8).children(|ui| {
+                                ui.text("书库读写失败").muted();
+                                if ui.button("重试").small().clicked() {
+                                    client.retry();
+                                }
+                                if self.close_failed
+                                    && ui.button("仍然退出").small().ghost().clicked()
+                                {
+                                    ui.close_window();
+                                }
+                            });
+                        }
+                        if shelf.books.is_empty() {
+                            if !failed && shelf.updates.is_empty() {
+                                empty(ui);
+                            } else if !failed {
+                                let label = if shelf
+                                    .updates
+                                    .iter()
+                                    .any(|update| matches!(update, PendingUpdate::Import(_)))
+                                {
+                                    "正在导入书籍…"
+                                } else {
+                                    "正在读取书架…"
+                                };
+                                ui.column().fill().center().children(|ui| {
+                                    ui.text(label).muted();
+                                });
+                            }
+                        } else if shelf.filtered.is_empty() {
+                            ui.column().fill().center().children(|ui| {
+                                ui.text("没有匹配的书籍").muted();
+                            });
+                        } else {
+                            let gutter = pad - CARD_PAD;
+                            ui.column().fill().px(gutter).children(|ui| {
+                                open = shelf.grid(ui, client, width - 2.0 * (INSET + gutter));
+                            });
                         }
                     });
-                }
-                if shelf.books.is_empty() {
-                    if shelf.loading.is_none() {
-                        empty(ui, &mut sample);
-                    } else if !failed {
-                        ui.text("正在读取书架…").muted();
-                    }
-                    return;
-                }
-                ui.row().w_fill().gap(12).children(|ui| {
-                    let changed = ui
-                        .text_input(&mut shelf.query)
-                        .w_fill()
-                        .icon(IconName::Search)
-                        .placeholder("按书名或作者筛选")
-                        .aria_label("搜索书架")
-                        .clearable()
-                        .max_length(128)
-                        .changed();
-                    let sort = ui
-                        .select(
-                            &mut shelf.sort,
-                            &[(0, "最近阅读"), (1, "按书名"), (2, "按作者")],
-                        )
-                        .w(114)
-                        .aria_label("书架排序")
-                        .changed();
-                    if changed || sort || ui.key_pressed(Key::Escape) {
-                        if ui.key_pressed(Key::Escape) {
-                            shelf.query.clear();
-                        }
-                        shelf.filter();
-                    }
-                });
-                if shelf.filtered.is_empty() {
-                    ui.column().fill().center().children(|ui| {
-                        ui.text("没有匹配的书籍").muted();
-                    });
-                } else {
-                    open = shelf.grid(ui, client, width - pad * 2.);
-                }
             });
+            ui.row().w_fill().h(footer_h).children(|_| {});
         });
-        if settings {
-            self.open_settings(ui);
-        }
-        if sample {
-            if !self.is_sample_mode {
-                self.books = crate::app::load_samples();
-                for entry in &mut self.books {
-                    entry.id = sepia_core::BookId(self.next_book_id);
-                    self.next_book_id += 1;
-                }
-                self.active_book_idx = 0;
-                self.is_sample_mode = true;
-            }
-            self.shelf = None;
-            self.activate_book();
-        }
+        self.settings_button(
+            ui,
+            Rect::new(width - 34.0, height - footer_h, 26.0, footer_h),
+        );
         if let Some(path) = open {
             self.open_epub_file(&path);
         }

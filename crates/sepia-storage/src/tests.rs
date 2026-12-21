@@ -58,6 +58,33 @@ fn migration_is_atomic_repeatable_and_preserves_every_anchor_field() {
 }
 
 #[test]
+fn upgrading_v1_keeps_existing_anchors_without_guessing_a_percentage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("library.db")).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version = 1;
+         INSERT INTO books(id,path,title,last_opened_at) VALUES(1,'old.epub','旧书',1);
+         INSERT INTO reading_state VALUES(1,'chapter',2,9,0,NULL,NULL,1,1,'old',3,10,10);",
+    )
+    .unwrap();
+    drop(db);
+    // A previous version has already imported the old JSON file.
+    fs::write(dir.path().join("progress.json"), "invalid").unwrap();
+    let db = Library::open(dir.path()).unwrap();
+    let book = &db.shelf().unwrap()[0];
+    assert_eq!(book.progress, None);
+    let saved = db.position(book.id).unwrap().unwrap();
+    assert_eq!(saved.anchor, ReadingAnchor::at("chapter", 2, 9));
+    assert_eq!(saved.revision, 3);
+    db.save_with_progress(book.id, 3, 11, &saved.anchor, Some(0.375))
+        .unwrap();
+    drop(db);
+    let reopened = Library::open(dir.path()).unwrap();
+    assert_eq!(reopened.shelf().unwrap()[0].progress, Some(0.375));
+}
+
+#[test]
 fn invalid_json_can_be_repaired_and_future_databases_are_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("progress.json");
@@ -119,6 +146,36 @@ fn renamed_book_keeps_progress_but_same_edges_do_not_share_state_or_weights() {
 }
 
 #[test]
+fn reimport_refreshes_metadata_but_only_open_changes_recent_reading_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Library::open(dir.path()).unwrap();
+    let path = dir.path().join("old.epub");
+    let other = dir.path().join("recent.epub");
+    fs::write(&path, "old").unwrap();
+    fs::write(&other, "recent").unwrap();
+    let old = register(&mut db, &path);
+    let recent = register(&mut db, &other);
+    // Make both timestamps distinct and in the past, independent of clock resolution.
+    db.db
+        .execute("UPDATE books SET last_opened_at=id", [])
+        .unwrap();
+
+    let file = Probe::open(&path).unwrap().verify().unwrap();
+    let meta = BookMetadata {
+        title: "新标题".into(),
+        ..Default::default()
+    };
+    assert_eq!(db.import(&file, &meta).unwrap(), old);
+    let shelf = db.shelf().unwrap();
+    assert_eq!(shelf[0].id, recent);
+    assert_eq!(shelf[1].id, old);
+    assert_eq!(shelf[1].title, meta.title);
+
+    assert_eq!(db.register(&file, &meta).unwrap(), old);
+    assert_eq!(db.shelf().unwrap()[0].id, old);
+}
+
+#[test]
 fn old_or_delayed_window_cannot_overwrite_newer_actions() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Library::open(dir.path()).unwrap();
@@ -139,12 +196,17 @@ fn old_or_delayed_window_cannot_overwrite_newer_actions() {
     let early = ReadingAnchor::at("chap", 4, 10);
     let late = ReadingAnchor::at("chap", 2, 8);
     assert_eq!(a.save(id, 0, 10, &early).unwrap(), Some(1));
-    assert_eq!(b.save(id, 1, 20, &late).unwrap(), Some(2));
+    assert_eq!(
+        b.save_with_progress(id, 1, 20, &late, Some(0.25)).unwrap(),
+        Some(2)
+    );
     assert_eq!(a.save(id, 1, 15, &early).unwrap(), None);
     assert_eq!(a.save(id, 1, 20, &early).unwrap(), None);
     assert_eq!(a.position(id).unwrap().unwrap().anchor, late);
+    assert_eq!(a.shelf().unwrap()[0].progress, Some(0.25));
     assert_eq!(a.save(id, 1, 21, &early).unwrap(), Some(3));
     assert_eq!(b.position(id).unwrap().unwrap().anchor, early);
+    assert_eq!(b.shelf().unwrap()[0].progress, None);
 }
 
 #[test]

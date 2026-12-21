@@ -1,4 +1,4 @@
-use super::{PageTarget, SepiaApp, icon_button};
+use super::{PageTarget, SepiaApp, icon_button, toolbar_button};
 use crate::app::library::MarkEdit;
 use cpui::{IconName, Scrollbar, Ui};
 use crossbeam_channel::Receiver;
@@ -49,7 +49,7 @@ impl SepiaApp {
                 ui.text("书签").font_semibold().truncate();
                 ui.spacer();
                 if self.page_bitmap.is_some() {
-                    add = icon_button(ui, "添加书签", IconName::Plus);
+                    add = toolbar_button(ui, "添加书签", IconName::Plus);
                 }
             });
         if add {

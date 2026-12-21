@@ -1,16 +1,17 @@
 mod controls;
 
-use cpui::{Color, IconName, Key, Rect, Scrollbar, Theme, Ui, accesskit::Role};
+use cpui::{
+    Color, FillRule, IconName, Key, Motion, Path, Place, Rect, Scrollbar, Theme, Ui,
+    accesskit::Role,
+};
 use sepia_core::ThemeKind;
 
-use super::{
-    SepiaApp, contents_shortcut, release_pointer_focus, settings_shortcut, theme_tile::theme_tile,
-    window_buttons,
-};
+use super::{SepiaApp, contents_shortcut, icon_control, settings_shortcut, theme_tile::theme_tile};
 use crate::app::settings::{Settings, TocLayout, ZOOM_LEVELS};
 use crate::presentation::ReadingMode;
 use controls::{choice, group, number, reset_button, toggle};
 
+const PANEL_SIZE: (f32, f32) = (800.0, 560.0);
 const HEADER_H: f32 = 52.0;
 const NAV_W: f32 = 200.0;
 const GROUP_INSET: f32 = 14.0;
@@ -52,6 +53,8 @@ impl Section {
 
 #[derive(Default)]
 pub(crate) struct SettingsView {
+    open: bool,
+    shown: f32,
     section: Section,
     pub query: String,
     // Kept across native title-bar changes, which create a new CPUI surface.
@@ -59,9 +62,35 @@ pub(crate) struct SettingsView {
 }
 
 impl SettingsView {
-    pub(in crate::app) fn dismiss(&mut self) {
-        self.query.clear();
-        self.scroll_offset = 0.0;
+    pub(super) fn visible(&self) -> bool {
+        self.open || self.shown > 0.0
+    }
+
+    fn search(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let search = Theme {
+            muted_foreground: control_text(theme),
+            ..theme
+        };
+        ui.with_theme(search, |ui| {
+            ui.row()
+                .w_fill()
+                .min_h(28)
+                .px(6)
+                .bg_muted()
+                .rounded(6)
+                .focus_within(|style| style.bg(theme.surface).ring(1, theme.accent))
+                .children(|ui| {
+                    ui.text_input(&mut self.query)
+                        .unframed()
+                        .w_fill()
+                        .icon(IconName::Search)
+                        .placeholder("搜索设置")
+                        .clearable()
+                        .max_length(64)
+                        .aria_label("搜索设置");
+                });
+        });
     }
 
     fn sidebar(&mut self, ui: &mut Ui<'_>, width: f32) {
@@ -74,29 +103,7 @@ impl SettingsView {
             .gap(8)
             .bg(theme.secondary)
             .children(|ui| {
-                let search = Theme {
-                    muted_foreground: control_text(theme),
-                    ..theme
-                };
-                ui.with_theme(search, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .min_h(28)
-                        .px(6)
-                        .bg_muted()
-                        .rounded(6)
-                        .focus_within(|style| style.bg(theme.surface).ring(1, theme.accent))
-                        .children(|ui| {
-                            ui.text_input(&mut self.query)
-                                .unframed()
-                                .w_fill()
-                                .icon(IconName::Search)
-                                .placeholder("搜索设置")
-                                .clearable()
-                                .max_length(64)
-                                .aria_label("搜索设置");
-                        });
-                });
+                self.search(ui);
                 let nav = Theme {
                     radius_sm: 8.0,
                     muted_foreground: theme.foreground,
@@ -171,107 +178,180 @@ impl SepiaApp {
         let shortcut = settings_shortcut();
         ui.tooltip_with(&button, format_args!("打开设置　{shortcut}"))
             .delay(std::time::Duration::from_millis(500));
+        if self.settings_view.visible() || self.note.is_some() {
+            return;
+        }
         if button.clicked()
             || ui.shortcut_pressed(shortcut)
             || ui.key_pressed_on(&button, Key::Enter)
             || ui.key_pressed_on(&button, Key::Space)
         {
-            release_pointer_focus(ui);
-            self.open_settings(ui);
+            ui.clear_focus();
+            self.settings_view.open = true;
+            ui.request_repaint();
         }
     }
 
-    pub(super) fn settings_window(&mut self, ui: &mut Ui<'_>) {
-        if ui.key_pressed(Key::Escape) {
+    fn close_settings(&mut self, ui: &mut Ui<'_>) {
+        self.settings_view.open = false;
+        ui.clear_focus();
+        self.save_settings();
+        ui.request_repaint();
+    }
+
+    pub(super) fn settings_popup(&mut self, ui: &mut Ui<'_>) {
+        if self.settings_view.open && ui.key_pressed(Key::Escape) {
             if self.settings_view.query.is_empty() {
-                ui.request_close();
+                self.close_settings(ui);
             } else {
                 self.settings_view.query.clear();
             }
         }
+        let open = self.settings_view.open;
+        let shown = ui.animate_with(
+            "settings-panel",
+            f32::from(open),
+            Motion::new(0.18).ease_in_out(),
+        );
+        let previous = std::mem::replace(&mut self.settings_view.shown, shown);
+        if shown <= 0.0 {
+            // Keep the last page intact during fade-out. Re-enable the background
+            // only after the scrim has finished intercepting input.
+            if previous > 0.0 {
+                self.settings_view.query.clear();
+                self.settings_view.scroll_offset = 0.0;
+                ui.request_repaint();
+            }
+            return;
+        }
 
-        let base = ui.theme();
         let theme = Theme {
             radius_lg: 12.0,
-            accent_foreground: Color::hex(0xffffff),
-            ..base
+            disabled_opacity: 1.0,
+            ..ui.theme()
         };
-        let first = ui.local_mut("settings-open", || true, std::mem::take);
-        let width = ui.window_size().0;
-        // Leave enough space for the controls at high zoom on a small monitor.
-        let sidebar_width = (width - 360.0).clamp(112.0, NAV_W);
-        let right = width - sidebar_width;
-        let padding = if right < 340.0 { 12.0 } else { 20.0 };
-        let inset = ((right - 680.0) / 2.0).max(padding);
-        let framed = !self.settings.system_title_bar && !ui.window_maximized();
-        ui.with_theme(theme, |ui| {
-            ui.row()
-                .fill()
-                .bg_surface()
-                .overflow_hidden()
-                .when(framed, |row| row.border(1, theme.border_strong).rounded(8))
-                .children(|ui| {
-                    self.settings_view.sidebar(ui, sidebar_width);
-                    ui.column().fill().children(|ui| {
-                        self.settings_header(ui, padding);
-                        let section = self.settings_view.section;
-                        let query = self.settings_view.query.trim().to_owned();
-                        ui.key((section, &query), |ui| {
-                            let (_, body) = ui
-                                .scroll()
-                                .fill()
-                                .scrollbar(Scrollbar::Auto)
-                                .px(inset)
-                                .pb(24)
-                                .gap(GROUP_GAP)
-                                .children_with_response(|ui| {
-                                    self.settings_content(ui, section, &query)
-                                });
-                            if first && self.settings_view.scroll_offset > 0.0 {
-                                ui.set_scroll_offset(&body, self.settings_view.scroll_offset);
-                            }
-                            self.settings_view.scroll_offset = ui.scroll_offset(&body);
-                            if self.settings_view.scroll_offset > 0.5 {
-                                ui.row()
-                                    .absolute()
-                                    .top(HEADER_H - 1.0)
-                                    .left(0)
-                                    .right(0)
-                                    .h(1)
-                                    .bg(theme.border)
-                                    .children(|_| {});
-                            }
+        let (win_w, win_h) = ui.window_size();
+        let margin = if win_w < 600.0 || win_h < 460.0 {
+            12.0
+        } else {
+            24.0
+        };
+        let width = PANEL_SIZE.0.min(win_w - 2.0 * margin);
+        let height = PANEL_SIZE.1.min(win_h - 2.0 * margin);
+        let cutout = Rect::new((win_w - width) * 0.5, (win_h - height) * 0.5, width, height);
+        let scrim = theme.scrim.alpha(theme.scrim.a * shown);
+        let ((close, panel), backdrop) = ui.with_theme(theme, |ui| {
+            ui.overlay(Place::Fill)
+                .center()
+                .children_with_response(|ui| {
+                    // A scrim under the fading panel would darken the paper mid-fade.
+                    ui.column().absolute().inset(0).children(|ui| {
+                        ui.canvas(win_w, win_h).pointer_events_none().paint(|p| {
+                            let mut mask = Path::new();
+                            mask.rounded_rect(Rect::new(0.0, 0.0, win_w, win_h), 0.0)
+                                .rounded_rect(cutout, theme.radius_lg);
+                            p.fill_path(&mask, FillRule::EvenOdd, scrim);
                         });
                     });
-                });
+                    ui.row()
+                        .size(width, height)
+                        .bg_surface()
+                        .border(1, theme.border)
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .opacity(shown)
+                        .disabled(!open)
+                        .children_with_response(|ui| self.settings_panel(ui, width))
+                })
         });
+        if open && (close || (backdrop.clicked() && !panel.hovered())) {
+            self.close_settings(ui);
+        }
     }
 
-    fn settings_header(&self, ui: &mut Ui<'_>, padding: f32) {
-        let focused = ui.window_focused();
-        let heading = if self.settings_view.query.trim().is_empty() {
-            self.settings_view.section.label()
+    fn settings_panel(&mut self, ui: &mut Ui<'_>, width: f32) -> bool {
+        let first = ui.local_mut("settings-open", || true, std::mem::take);
+        let compact = width < 500.0;
+        let sidebar_width = if compact {
+            0.0
         } else {
-            "搜索结果"
+            (width - 360.0).clamp(140.0, NAV_W)
         };
+        let padding = if width - sidebar_width < 380.0 {
+            12.0
+        } else {
+            20.0
+        };
+        if !compact {
+            self.settings_view.sidebar(ui, sidebar_width);
+        }
+        ui.column().fill().children(|ui| {
+            let close = self.settings_header(ui, padding, compact);
+            let section = self.settings_view.section;
+            let query = self.settings_view.query.trim().to_owned();
+            ui.key((section, &query), |ui| {
+                let (_, body) = ui
+                    .scroll()
+                    .fill()
+                    .scrollbar(Scrollbar::Auto)
+                    .px(padding)
+                    .pb(24)
+                    .gap(GROUP_GAP)
+                    .children_with_response(|ui| self.settings_content(ui, section, &query));
+                if first && self.settings_view.scroll_offset > 0.0 {
+                    ui.set_scroll_offset(&body, self.settings_view.scroll_offset);
+                }
+                self.settings_view.scroll_offset = ui.scroll_offset(&body);
+                if self.settings_view.scroll_offset > 0.5 {
+                    let border = ui.theme().border;
+                    ui.row()
+                        .absolute()
+                        .top(HEADER_H - 1.0)
+                        .left(0)
+                        .right(0)
+                        .h(1)
+                        .bg(border)
+                        .children(|_| {});
+                }
+            });
+            close
+        })
+    }
+
+    fn settings_header(&mut self, ui: &mut Ui<'_>, padding: f32, compact: bool) -> bool {
+        let view = &mut self.settings_view;
         ui.row()
             .w_fill()
             .h(HEADER_H)
             .pl(padding)
             .pr(12)
-            .gap(4)
-            .when(!focused, |row| row.muted())
-            .when(!self.settings.system_title_bar, |row| row.drag_window())
+            .gap(if compact { 8 } else { 4 })
             .children(|ui| {
-                ui.text("设置").muted();
-                let muted = ui.theme().muted_foreground;
-                ui.icon(IconName::ChevronRight).size(12).text_color(muted);
-                ui.text(heading).truncate();
-                ui.spacer();
-                if !self.settings.system_title_bar {
-                    window_buttons(ui, "关闭设置");
+                if compact {
+                    let sections = Section::ALL.map(|section| (section, section.label()));
+                    if ui
+                        .select(&mut view.section, &sections)
+                        .w(90)
+                        .aria_label("设置分类")
+                        .changed()
+                    {
+                        view.query.clear();
+                    }
+                    view.search(ui);
+                } else {
+                    let heading = if view.query.trim().is_empty() {
+                        view.section.label()
+                    } else {
+                        "搜索结果"
+                    };
+                    ui.text("设置").muted();
+                    let muted = ui.theme().muted_foreground;
+                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
+                    ui.text(heading).truncate();
+                    ui.spacer();
                 }
-            });
+                icon_control(ui, "关闭设置", IconName::Close).clicked()
+            })
     }
 
     fn settings_content(&mut self, ui: &mut Ui<'_>, section: Section, query: &str) {
@@ -426,11 +506,12 @@ impl SepiaApp {
                 ) {
                     self.set_mode(mode);
                 }
-                if self
-                    .settings
-                    .mode
-                    .effective(self.viewport_phys.0, self.scale_factor)
-                    != self.settings.mode
+                if self.shelf.is_none()
+                    && self
+                        .settings
+                        .mode
+                        .effective(self.viewport_phys.0, self.scale_factor)
+                        != self.settings.mode
                 {
                     ui.row().w_fill().pb(8).children(|ui| {
                         ui.text("可用宽度不足，暂以单页显示").text_sm().muted();
@@ -533,7 +614,7 @@ impl Setting {
         match self {
             Self::Zoom => Some("同时缩放界面和正文"),
             Self::StatusBar => Some("显示页码或滚动进度，多章节书籍还可显示章节号和总进度"),
-            Self::Motion => Some("目录和控件切换时播放过渡动画"),
+            Self::Motion => Some("打开或关闭设置、切换目录和控件时播放过渡动画"),
             Self::TitleBar => Some("由系统绘制标题栏和窗口边框"),
             Self::Contents => Some("目录与正文并排时会重新分页"),
             Self::LineWidth => Some("每栏最多约 42 个全角字，关闭后使用全宽"),
@@ -567,6 +648,9 @@ fn shortcuts(ui: &mut Ui<'_>, query: &str) -> bool {
     let apple = cfg!(target_vendor = "apple");
     let items = [
         ("展开或收起目录", contents.as_str()),
+        ("导入或打开 EPUB", if apple { "⌘O" } else { "Ctrl + O" }),
+        ("搜索书架", if apple { "⌘K" } else { "Ctrl + K" }),
+        ("从书架移除聚焦的书籍", "Delete"),
         ("搜索本书", if apple { "⌘F" } else { "Ctrl + F" }),
         ("添加书签", if apple { "⌘D" } else { "Ctrl + D" }),
         ("打开设置", settings.as_str()),

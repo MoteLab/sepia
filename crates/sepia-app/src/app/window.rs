@@ -1,53 +1,45 @@
-//! CPUI chooses decorations at creation time. A replacement pair shares
-//! the reader session, rendered page and settings with the original windows.
-use cpui::{AppControl, Locale, Options, Rect, Ui, Window};
+//! CPUI chooses decorations at creation time. Keep the session, page and
+//! settings panel in place while replacing the native window.
+use cpui::{AppControl, Bitmap, Locale, Options, Ui, Window};
 
 use sepia_storage::config;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use super::SepiaApp;
 use super::view::{DEFAULT_SIZE, MIN_SIZE, fit_initial_window};
 
 pub(super) const TITLE: &str = concat!("Sepia v", env!("CARGO_PKG_VERSION"));
-const SETTINGS_SIZE: (f32, f32) = (800.0, 560.0);
-const SETTINGS_MIN: (f32, f32) = (560.0, 420.0);
 
-#[derive(Clone, Copy)]
-struct Pair {
-    reader: Window,
-    settings: Window,
+pub(super) fn app_icon() -> &'static Bitmap {
+    static ICON: LazyLock<Bitmap> = LazyLock::new(|| {
+        Bitmap::from_png(include_bytes!(concat!(env!("OUT_DIR"), "/window.png")))
+            .expect("valid embedded Sepia icon")
+    });
+    &ICON
 }
 
-impl Default for Pair {
+pub(super) fn app_options(title: impl Into<String>) -> Options {
+    Options::new(title).icon(app_icon().clone())
+}
+
+pub(super) struct Windows {
+    current: Window,
+    replacing: Option<Window>,
+    reader: Placement,
+    saved: Option<(PathBuf, WindowState)>,
+}
+
+impl Default for Windows {
     fn default() -> Self {
         Self {
-            reader: Window::MAIN,
-            settings: Window::named("settings"),
+            current: Window::MAIN,
+            replacing: None,
+            reader: Placement::default(),
+            saved: None,
         }
     }
-}
-
-impl Pair {
-    fn alternate(self) -> Self {
-        if self.reader == Window::MAIN {
-            Self {
-                reader: Window::named("reader"),
-                settings: Window::named("settings-alt"),
-            }
-        } else {
-            Self::default()
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Windows {
-    current: Pair,
-    replacing: Option<Pair>,
-    reader: Placement,
-    settings: Placement,
-    saved: Option<(PathBuf, WindowState)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -92,8 +84,8 @@ impl Placement {
         }
     }
 
-    fn options(&self, options: Options, default: (f32, f32)) -> Options {
-        let (w, h) = self.size.unwrap_or(default);
+    fn options(&self, options: Options) -> Options {
+        let (w, h) = self.size.unwrap_or(DEFAULT_SIZE);
         let options = options.size(w, h).maximized(self.maximized);
         match self.position {
             Some((x, y)) => options.position(x, y),
@@ -141,24 +133,15 @@ impl Windows {
         Ok(())
     }
 
-    pub fn is_settings(&self, window: Window) -> bool {
-        window == self.current.settings
-            || self.replacing.is_some_and(|pair| window == pair.settings)
-    }
-
     pub fn observe(&mut self, ui: &mut Ui<'_>) {
-        if self.is_settings(ui.window()) {
-            self.settings.observe(ui);
-        } else {
-            if self.reader.position.is_none() && !self.reader.maximized {
-                fit_initial_window(ui, self.reader.size.unwrap_or(DEFAULT_SIZE));
-            }
-            self.reader.observe(ui);
+        if self.reader.position.is_none() && !self.reader.maximized {
+            fit_initial_window(ui, self.reader.size.unwrap_or(DEFAULT_SIZE));
         }
+        self.reader.observe(ui);
     }
 
     pub fn reader(&self) -> Window {
-        self.current.reader
+        self.current
     }
 }
 
@@ -174,61 +157,22 @@ impl SepiaApp {
     }
 
     pub(super) fn window_options(&self) -> Options {
-        let options = Options::new(self.window_title())
+        let options = app_options(self.window_title())
             .min_size(MIN_SIZE.0, MIN_SIZE.1)
             .locale(Locale::zh_cn())
             .zoom(self.settings.zoom())
             .decorations(self.settings.system_title_bar);
-        self.windows.reader.options(options, DEFAULT_SIZE)
-    }
-
-    fn settings_options(&self) -> Options {
-        let zoom = self.settings.zoom();
-        let options = Options::new("设置 — Sepia")
-            .min_size(SETTINGS_MIN.0, SETTINGS_MIN.1)
-            .decorations(self.settings.system_title_bar);
-        self.windows
-            .settings
-            .options(options, (SETTINGS_SIZE.0 * zoom, SETTINGS_SIZE.1 * zoom))
-    }
-
-    pub(super) fn open_settings(&mut self, ui: &mut Ui<'_>) {
-        let mut options = self.settings_options();
-        // A previously used display may have been disconnected. Restore the
-        // old position only if part of the title bar can still be grabbed.
-        let reachable = options.position.is_some_and(|(x, y)| {
-            let title = Rect::new(x, y, options.size.0, 40.0);
-            ui.monitors().iter().any(|screen| {
-                let visible = screen.work_area.intersect(title);
-                visible.w >= 80.0 && visible.h >= 20.0
-            })
-        });
-        if !reachable {
-            options = options.centered();
-            if let Some(screen) = ui.window_monitor() {
-                let area = screen.work_area;
-                let w = options.size.0.min(area.w - 32.0).max(SETTINGS_MIN.0);
-                let h = options.size.1.min(area.h - 64.0).max(SETTINGS_MIN.1);
-                options = options.size(w, h);
-                if let Some((x, y)) = ui.window_position() {
-                    let (pw, ph) = ui.window_size();
-                    let left = x + (pw * ui.zoom() - w) / 2.0;
-                    let top = y + (ph * ui.zoom() - h) / 2.0;
-                    options = options.position(
-                        left.clamp(area.x, (area.right() - w).max(area.x)),
-                        top.clamp(area.y, (area.bottom() - h).max(area.y)),
-                    );
-                }
-            }
-        }
-        ui.open_window(self.windows.current.settings, options);
+        self.windows.reader.options(options)
     }
 
     pub(super) fn change_title_bar(&mut self, ui: &mut Ui<'_>) {
-        let next = self.windows.current.alternate();
+        let next = if self.windows.current == Window::MAIN {
+            Window::named("reader")
+        } else {
+            Window::MAIN
+        };
         self.windows.replacing = Some(next);
-        ui.open_window(next.reader, self.window_options());
-        ui.open_window(next.settings, self.settings_options());
+        ui.open_window(next, self.window_options());
         ui.waker().wake();
     }
 
@@ -236,16 +180,12 @@ impl SepiaApp {
         let Some(next) = self.windows.replacing.take() else {
             return;
         };
-        let unused =
-            if app.windows().contains(&next.reader) && app.windows().contains(&next.settings) {
-                std::mem::replace(&mut self.windows.current, next)
-            } else {
-                self.settings.system_title_bar = !self.settings.system_title_bar;
-                self.notice = Some("无法切换标题栏，已保留原窗口");
-                next
-            };
-        // Only discard superseded surfaces. User closes go through request_close.
-        app.close_window(unused.settings);
-        app.close_window(unused.reader);
+        if app.windows().contains(&next) {
+            let previous = std::mem::replace(&mut self.windows.current, next);
+            app.close_window(previous);
+        } else {
+            self.settings.system_title_bar = !self.settings.system_title_bar;
+            self.notice = Some("无法切换标题栏，已保留原窗口");
+        }
     }
 }
