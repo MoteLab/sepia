@@ -2550,7 +2550,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sepia-app"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "cpui",
  "crossbeam-channel",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-core"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-epub"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-layout"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "fontique",
  "parley",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-render"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "image",
  "png 0.17.16",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-storage"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -3891,7 +3891,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.0-dev"
+version = "0.4.0-dev"
 dependencies = [
  "png 0.17.16",
  "serde",

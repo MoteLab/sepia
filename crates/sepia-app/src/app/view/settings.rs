@@ -4,7 +4,7 @@ use cpui::{
     Color, FillRule, IconName, Key, Motion, Path, Place, Rect, Scrollbar, Theme, Ui,
     accesskit::Role,
 };
-use sepia_core::ThemeKind;
+use sepia_core::{SubpixelMode, ThemeKind};
 
 use super::{SepiaApp, contents_shortcut, icon_control, settings_shortcut, theme_tile::theme_tile};
 use crate::app::settings::{Settings, TocLayout, ZOOM_LEVELS};
@@ -383,7 +383,7 @@ impl SepiaApp {
                 &defaults,
                 filter,
                 "正文",
-                &[Mode, FontSize, LineHeight, LineWidth],
+                &[Mode, FontSize, LineHeight, LineWidth, Subpixel],
             );
             found |= self.settings_group(ui, &defaults, filter, "页边距", &[MarginX, MarginY]);
         }
@@ -550,6 +550,17 @@ impl SepiaApp {
                     defaults.limit_line_width,
                 );
             }
+            Subpixel => {
+                if let Some(mode) = choice(
+                    ui,
+                    item,
+                    self.settings.subpixel_mode,
+                    defaults.subpixel_mode,
+                    &SubpixelMode::CHOICES,
+                ) {
+                    self.set_subpixel_mode(mode);
+                }
+            }
             MarginX => {
                 if let Some(margin) = number(
                     ui,
@@ -589,6 +600,7 @@ enum Setting {
     FontSize,
     LineHeight,
     LineWidth,
+    Subpixel,
     MarginX,
     MarginY,
 }
@@ -605,6 +617,7 @@ impl Setting {
             Self::FontSize => "字号",
             Self::LineHeight => "行距",
             Self::LineWidth => "限制行宽",
+            Self::Subpixel => "文字抗锯齿",
             Self::MarginX => "左右页边距",
             Self::MarginY => "上下页边距",
         }
@@ -618,6 +631,9 @@ impl Setting {
             Self::TitleBar => Some("由系统绘制标题栏和窗口边框"),
             Self::Contents => Some("目录与正文并排时会重新分页"),
             Self::LineWidth => Some("每栏最多约 42 个全角字，关闭后使用全宽"),
+            Self::Subpixel => {
+                Some("默认灰度；LCD RGB/BGR 仅建议在 100%–125% LCD 屏 1:1 像素下试验")
+            }
             _ => None,
         }
     }
@@ -635,6 +651,12 @@ impl Setting {
                         .any(|(_, name)| name.contains(query))
                         || "不遮盖".contains(query)
                 }
+                Self::Subpixel => {
+                    SubpixelMode::CHOICES
+                        .iter()
+                        .any(|(_, name)| name.contains(query))
+                        || "次像素".contains(query)
+                }
                 Self::FontSize => "字体大小".contains(query),
                 Self::LineHeight => "行高".contains(query),
                 _ => false,
@@ -649,13 +671,22 @@ fn shortcuts(ui: &mut Ui<'_>, query: &str) -> bool {
     let items = [
         ("展开或收起目录", contents.as_str()),
         ("导入或打开 EPUB", if apple { "⌘O" } else { "Ctrl + O" }),
+        ("新建窗口", if apple { "⌘N" } else { "Ctrl + N" }),
         ("搜索书架", if apple { "⌘K" } else { "Ctrl + K" }),
         ("从书架移除聚焦的书籍", "Delete"),
         ("搜索本书", if apple { "⌘F" } else { "Ctrl + F" }),
         ("添加书签", if apple { "⌘D" } else { "Ctrl + D" }),
+        (
+            "增大 / 减小 / 重置字号",
+            if apple {
+                "⌘= / ⌘- / ⌘0"
+            } else {
+                "Ctrl + = / - / 0"
+            },
+        ),
         ("打开设置", settings.as_str()),
-        ("上一页", "← / Page Up"),
-        ("下一页", "→ / Page Down / Space"),
+        ("上一页", "← / ↑ / Page Up / Shift + Space"),
+        ("下一页", "→ / ↓ / Page Down / Space"),
         ("上一章", if apple { "⌥←" } else { "Ctrl + ←" }),
         ("下一章", if apple { "⌥→" } else { "Ctrl + →" }),
         ("本章开头", "Home"),

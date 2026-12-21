@@ -203,7 +203,13 @@ impl Shaper<'_> {
                 TextAlign::Start | TextAlign::Justify => Alignment::Start,
             };
             layout.set_alignment(alignment, AlignmentOptions::default());
-            Box::new(crate::reflow::Shaped { leading, layout })
+            let approx_bytes =
+                std::mem::size_of::<crate::reflow::Shaped>() + text.len().saturating_mul(32);
+            Box::new(crate::reflow::Shaped {
+                leading,
+                approx_bytes,
+                layout,
+            })
         });
         let layout = &mut shaped.layout;
         if layout.layout_max_advance() != avail_width {

@@ -91,3 +91,131 @@ fn input_to_paint() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires cargo xtask samples and SEPIA_FRAME_LOG=1"]
+fn v04_hit_miss_and_reflow() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    for (label, log_w, log_h, scale) in [
+        ("1040x760@1.0x", 1040.0f32, 760.0f32, 1.0f32),
+        ("1080p@1.5x", 1280.0f32, 720.0f32, 1.5f32),
+    ] {
+        let run = tempfile::Builder::new()
+            .prefix("frame-v04-")
+            .tempdir_in(&target)
+            .unwrap();
+        let progress = JsonProgressStore::new(run.path().join("progress.json"));
+        let mut app =
+            SepiaApp::from_epub_path(&target.join("samples/mixed.epub"), Some(progress)).unwrap();
+        assert!(app.frame_log.is_some(), "set SEPIA_FRAME_LOG=1");
+        app.settings.motion = false;
+        let wakes = attach_worker(&mut app);
+        let mut ctx = Context::new(Theme::light());
+        let mut surface = Offscreen::new(log_w, log_h, scale).unwrap();
+
+        let drive = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| {
+            ctx.frame(surface, app);
+            wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+            let page = app
+                .worker_rx
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            while wakes.try_recv().is_ok() {}
+            let hit = page.from_cache;
+            let layout_reused = page.layout_reused;
+            app.apply_result(page);
+            assert_eq!(app.stale_drops, 0);
+            let painted = ctx.frame(surface, app);
+            assert!(painted.drawn && painted.repaint);
+            app.start_after_paint();
+            let followup = ctx.frame(surface, app);
+            assert!(!followup.repaint);
+            let latency = app
+                .frame_log
+                .as_mut()
+                .unwrap()
+                .last_latency
+                .take()
+                .expect("missing paint timing");
+            (latency, hit, layout_reused)
+        };
+
+        // Initial page open.
+        drive(&mut app, &mut ctx, &mut surface);
+        assert!(app.session.page_count >= 16);
+
+        // 1. Cache-hit turns: allow P2 prefetch to warm next page, then PageDown.
+        let mut hits = Vec::new();
+        for _ in 0..34 {
+            if app.session.page_index + 2 >= app.session.page_count {
+                app.session.set_page(0, 1);
+                app.schedule(crate::frame_log::Action::Jump);
+                drive(&mut app, &mut ctx, &mut surface);
+            }
+            // Brief yield so P2 prefetch completes before measuring a cache-hit turn.
+            std::thread::sleep(Duration::from_millis(8));
+            ctx.input.keys.push(Key::PageDown);
+            let (lat, hit, reused) = drive(&mut app, &mut ctx, &mut surface);
+            if hit && reused {
+                hits.push(lat);
+            }
+        }
+        assert!(
+            hits.len() >= 25,
+            "{label}: expected >=25 cache hits, got {}",
+            hits.len()
+        );
+
+        // 2. Cache-miss turns: step forward by 3 pages (skipping P2 +1 prefetch and clearing via paint gen).
+        let mut misses = Vec::new();
+        for i in 0..34 {
+            let target_page = ((i * 3 + 2) % app.session.page_count.max(1)).max(1);
+            app.session.gens.bump_paint();
+            app.session.set_page(target_page, 0);
+            app.schedule(crate::frame_log::Action::Turn);
+            let (lat, hit, reused) = drive(&mut app, &mut ctx, &mut surface);
+            assert!(
+                !hit && reused,
+                "{label}: expected cache-miss with reused layout"
+            );
+            misses.push(lat);
+        }
+
+        // 3. Font-size reflow & anchor restore: use 34 strictly distinct sizes (none equal to
+        //    the initial 18.0 pt) so every sample forces an uncached shaping + pagination reflow.
+        let anchor = app.session.current_anchor.clone();
+        let mut font_sizes = Vec::new();
+        for i in 0..34 {
+            app.settings.typography.font_size = 16.0625 + (i as f32) * 0.125;
+            app.session.reset_scroll();
+            app.session.gens.bump_layout();
+            app.session.page_count = 0;
+            app.schedule(crate::frame_log::Action::FontSize);
+            let (lat, hit, reused) = drive(&mut app, &mut ctx, &mut surface);
+            assert!(
+                !hit && !reused,
+                "{label}: expected uncached font-size reflow"
+            );
+            assert_eq!(app.session.current_anchor, anchor);
+            font_sizes.push(lat);
+        }
+
+        for (metric, samples) in [
+            ("TurnHit", hits),
+            ("TurnMiss", misses),
+            ("FontSizeReflow", font_sizes),
+        ] {
+            let mut measured: Vec<_> = samples.into_iter().skip(4).collect();
+            measured.sort_unstable();
+            let n = measured.len();
+            let pct = |p: usize| measured[(n * p).div_ceil(100) - 1].as_micros();
+            println!(
+                "[{label}] {metric}_us n={n} p50={} p95={}",
+                pct(50),
+                pct(95)
+            );
+        }
+    }
+}

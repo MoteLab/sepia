@@ -9,39 +9,209 @@ use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use sepia_core::{BookId, BookSource, ChapterDoc};
 
+/// Sub-budget for parsed `ChapterDoc` entries inside the 16 MiB layout tier.
+pub const DOC_CACHE_BYTES: usize = 6 * 1024 * 1024;
+
 struct CachedDoc {
     book: BookId,
     index: usize,
     doc: Arc<ChapterDoc>,
+    bytes: usize,
+    prefetch: bool,
+    active: bool,
+    last_used: u64,
+}
+
+struct DocCache {
+    max_bytes: usize,
+    cur_bytes: usize,
+    tick: u64,
+    entries: Vec<CachedDoc>,
+}
+
+impl Default for DocCache {
+    fn default() -> Self {
+        Self::new(DOC_CACHE_BYTES)
+    }
+}
+
+impl DocCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            cur_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn active_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.active && !e.prefetch)
+            .map(|e| e.bytes)
+            .sum()
+    }
+
+    fn evict_if_needed(&mut self, inserting_prefetch: bool) -> Vec<Arc<ChapterDoc>> {
+        let mut evicted = Vec::new();
+        while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
+            // Priority under pressure: prefetched neighbor docs first, then non-active docs.
+            let pos = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.prefetch)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| !e.active)
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    (!inserting_prefetch && self.entries.len() > 1)
+                        .then(|| {
+                            self.entries
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, e)| e.last_used)
+                                .map(|(i, _)| i)
+                        })
+                        .flatten()
+                });
+            let Some(i) = pos else {
+                break;
+            };
+            let removed = self.entries.swap_remove(i);
+            self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+            evicted.push(removed.doc);
+        }
+        evicted
+    }
 }
 
 #[derive(Default)]
 struct State {
-    docs: Mutex<Vec<CachedDoc>>,
+    docs: Mutex<DocCache>,
     interactions: AtomicUsize,
 }
 
 impl State {
     fn cached(&self, book: BookId, index: usize) -> Option<Arc<ChapterDoc>> {
-        let mut docs = self.docs.lock().unwrap();
-        let pos = docs
+        let mut cache = self.docs.lock().unwrap();
+        cache.tick += 1;
+        let tick = cache.tick;
+        let entry = cache
+            .entries
+            .iter_mut()
+            .find(|d| (d.book, d.index) == (book, index))?;
+        entry.last_used = tick;
+        Some(entry.doc.clone())
+    }
+
+    fn cached_active(&self, book: BookId, index: usize) -> Option<Arc<ChapterDoc>> {
+        let mut cache = self.docs.lock().unwrap();
+        let pos = cache
+            .entries
             .iter()
             .position(|d| (d.book, d.index) == (book, index))?;
-        let hit = docs.remove(pos);
-        let result = hit.doc.clone();
-        docs.push(hit);
-        Some(result)
+        cache.tick += 1;
+        let tick = cache.tick;
+        for entry in &mut cache.entries {
+            entry.active = false;
+        }
+        let entry = &mut cache.entries[pos];
+        entry.active = true;
+        entry.prefetch = false;
+        entry.last_used = tick;
+        Some(entry.doc.clone())
     }
 
     // Never hold the cache lock during archive I/O, parsing or destruction.
-    fn insert(&self, book: BookId, index: usize, doc: Arc<ChapterDoc>) {
-        let mut docs = self.docs.lock().unwrap();
-        if docs.iter().any(|d| (d.book, d.index) == (book, index)) {
+    fn insert(&self, book: BookId, index: usize, doc: Arc<ChapterDoc>, prefetch: bool) {
+        let bytes = doc.approx_bytes();
+        let mut cache = self.docs.lock().unwrap();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|d| (d.book, d.index) == (book, index))
+        {
+            cache.tick += 1;
+            let tick = cache.tick;
+            if !prefetch {
+                for entry in &mut cache.entries {
+                    entry.active = false;
+                }
+                cache.entries[pos].active = true;
+                cache.entries[pos].prefetch = false;
+            }
+            cache.entries[pos].last_used = tick;
             return;
         }
-        docs.push(CachedDoc { book, index, doc });
-        let evicted = (docs.len() > 3).then(|| docs.remove(0));
-        drop(docs);
+        if prefetch && cache.active_bytes().saturating_add(bytes) > cache.max_bytes {
+            return;
+        }
+        cache.tick += 1;
+        let tick = cache.tick;
+        if !prefetch {
+            for entry in &mut cache.entries {
+                entry.active = false;
+            }
+        }
+        cache.entries.push(CachedDoc {
+            book,
+            index,
+            doc,
+            bytes,
+            prefetch,
+            active: !prefetch,
+            last_used: tick,
+        });
+        cache.cur_bytes = cache.cur_bytes.saturating_add(bytes);
+        let evicted = cache.evict_if_needed(prefetch);
+        drop(cache);
+        drop(evicted);
+    }
+
+    fn doc_cache_bytes(&self) -> usize {
+        self.docs.lock().unwrap().cur_bytes
+    }
+
+    fn evict_prefetch(&self) {
+        let mut cache = self.docs.lock().unwrap();
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < cache.entries.len() {
+            if cache.entries[i].prefetch || !cache.entries[i].active {
+                let removed = cache.entries.swap_remove(i);
+                cache.cur_bytes = cache.cur_bytes.saturating_sub(removed.bytes);
+                evicted.push(removed.doc);
+            } else {
+                i += 1;
+            }
+        }
+        drop(cache);
+        drop(evicted);
+    }
+
+    fn clear_other_books(&self, keep: Option<BookId>) {
+        let mut cache = self.docs.lock().unwrap();
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < cache.entries.len() {
+            if Some(cache.entries[i].book) != keep {
+                let removed = cache.entries.swap_remove(i);
+                cache.cur_bytes = cache.cur_bytes.saturating_sub(removed.bytes);
+                evicted.push(removed.doc);
+            } else {
+                i += 1;
+            }
+        }
+        drop(cache);
         drop(evicted);
     }
 }
@@ -77,12 +247,24 @@ impl Shared {
         book: &dyn BookSource,
         index: usize,
     ) -> Result<Arc<ChapterDoc>, String> {
-        if let Some(doc) = self.state.cached(id, index) {
+        if let Some(doc) = self.state.cached_active(id, index) {
             return Ok(doc);
         }
         let doc = Arc::new(book.load_chapter(index).map_err(|e| e.to_string())?);
-        self.state.insert(id, index, doc.clone());
+        self.state.insert(id, index, doc.clone(), false);
         Ok(doc)
+    }
+
+    pub fn doc_cache_bytes(&self) -> usize {
+        self.state.doc_cache_bytes()
+    }
+
+    pub fn evict_prefetch(&self) {
+        self.state.evict_prefetch();
+    }
+
+    pub fn clear_other_books(&self, keep: Option<BookId>) {
+        self.state.clear_other_books(keep);
     }
 
     pub fn interaction_pending(&self) -> bool {
@@ -203,7 +385,7 @@ impl Scan {
             return false;
         };
         if neighbor.is_some() {
-            state.insert(plan.id, index, doc.clone());
+            state.insert(plan.id, index, doc.clone(), true);
         }
         if self.stopped {
             return false;
@@ -459,5 +641,39 @@ mod tests {
         for i in 1..12 {
             scheduler.shared.load(id, book.as_ref(), i).unwrap();
         }
+    }
+
+    #[test]
+    fn doc_cache_evicts_prefetched_neighbors_before_active_chapter() {
+        let state = State::default();
+        let big = Arc::new(ChapterDoc::from_plain_text(
+            "a",
+            "Active",
+            &"甲乙丙丁".repeat(400_000),
+        ));
+        let pref = Arc::new(ChapterDoc::from_plain_text(
+            "b",
+            "Neighbor",
+            &"戊己庚辛".repeat(200_000),
+        ));
+        let tiny = Arc::new(ChapterDoc::from_plain_text("c", "Tiny", "短章"));
+        state.insert(BookId(1), 0, big.clone(), false);
+        state.insert(BookId(1), 1, pref.clone(), true);
+        assert!(state.doc_cache_bytes() <= DOC_CACHE_BYTES);
+        // Oversized prefetch must not evict the active chapter.
+        let giant_prefetch = Arc::new(ChapterDoc::from_plain_text(
+            "d",
+            "Giant",
+            &"壬癸子丑".repeat(600_000),
+        ));
+        state.insert(BookId(1), 2, giant_prefetch, true);
+        assert!(state.cached(BookId(1), 0).is_some());
+        assert!(state.cached(BookId(1), 2).is_none());
+        // Pressure eviction drops prefetched neighbor while preserving active chapter.
+        state.insert(BookId(1), 3, tiny, true);
+        state.evict_prefetch();
+        assert!(state.cached(BookId(1), 0).is_some());
+        assert!(state.cached(BookId(1), 1).is_none());
+        assert!(state.cached(BookId(1), 3).is_none());
     }
 }

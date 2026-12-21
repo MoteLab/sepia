@@ -16,8 +16,8 @@ use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use directories::ProjectDirs;
 use sepia_core::{
-    BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, ThemeKind, TocItem,
-    book_key_for_path,
+    BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
+    TocItem, book_key_for_path,
 };
 use sepia_epub::EpubBook;
 use sepia_render::RenderCacheStats;
@@ -27,7 +27,7 @@ use crate::frame_log::{Action, FrameLog, Trace};
 use crate::presentation::ReadingMode;
 use crate::scheduler::{Plan, Scheduler};
 use crate::session::{PageTarget, ReadingSession};
-use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
+use crate::worker::{RenderRequest, RenderResult, WorkerCommand, spawn_render_worker};
 use cover::CoverLoader;
 use progress::ProgressWriter;
 use settings::{Settings, SettingsFile};
@@ -183,6 +183,7 @@ pub(crate) struct SepiaApp {
     last_layout_reused: bool,
     last_from_cache: bool,
     last_stats: RenderCacheStats,
+    last_layout_cache_bytes: usize,
     pub(crate) stale_drops: u64,
 
     library_dir: Option<PathBuf>,
@@ -191,7 +192,7 @@ pub(crate) struct SepiaApp {
     restore_failed: bool,
     close_failed: bool,
 
-    worker_tx: Option<Sender<RenderRequest>>,
+    worker_tx: Option<Sender<WorkerCommand>>,
     pub(crate) worker_rx: Option<Receiver<RenderResult>>,
 }
 
@@ -241,6 +242,7 @@ impl SepiaApp {
             last_layout_reused: false,
             last_from_cache: false,
             last_stats: RenderCacheStats::default(),
+            last_layout_cache_bytes: 0,
             stale_drops: 0,
             library_dir: None,
             library: None,
@@ -376,7 +378,7 @@ impl SepiaApp {
         }
     }
 
-    fn start_worker(&mut self, waker: Waker) {
+    pub(crate) fn start_worker(&mut self, waker: Waker) {
         if let Some(dir) = self.library_dir.take() {
             self.library = Some(library::Client::start(dir, waker.clone()));
             if self.shelf.is_some() {
@@ -390,15 +392,51 @@ impl SepiaApp {
         }
         let (cmd_tx, cmd_rx) = unbounded();
         let (res_tx, res_rx) = unbounded();
+        let preload_fonts = self.shelf.is_none();
         spawn_render_worker(
             self.scheduler.shared.clone(),
             cmd_rx,
             res_tx,
             Arc::clone(&self.session.latest_request),
             waker,
+            preload_fonts,
         );
         self.worker_tx = Some(cmd_tx);
         self.worker_rx = Some(res_rx);
+    }
+
+    pub(crate) fn init_shelf_for_bench(&mut self, dir: PathBuf) {
+        self.library_dir = Some(dir.clone());
+        self.shelf = Some(view::Shelf::default());
+        self.load_settings(dir.join("config.toml"));
+        let _ = self.windows.load(dir.join("window_state.toml"));
+    }
+
+    pub(crate) fn init_library_for_bench(&mut self, dir: PathBuf) {
+        self.library_dir = Some(dir.clone());
+        self.load_settings(dir.join("config.toml"));
+        let _ = self.windows.load(dir.join("window_state.toml"));
+    }
+
+    pub(crate) fn flush_library_for_bench(&self) {
+        if let Some(client) = &self.library {
+            let _ = client.flush();
+        }
+    }
+
+    pub(crate) fn last_cache_summary(&self) -> (usize, usize, usize, usize, usize) {
+        let s = self.last_stats;
+        let search = self
+            .search
+            .as_ref()
+            .map_or(0, crate::search::Search::approx_bytes);
+        (
+            s.glyph_bytes,
+            s.page_bytes,
+            s.image_bytes,
+            self.last_layout_cache_bytes,
+            search,
+        )
     }
 
     pub(crate) fn schedule(&mut self, action: Action) {
@@ -432,7 +470,7 @@ impl SepiaApp {
         }
         let entry = &self.books[self.active_book_idx];
         let request_id = self.session.next_request();
-        let _ = tx.send(RenderRequest {
+        let _ = tx.send(WorkerCommand::Render(Box::new(RenderRequest {
             selection: self.selection.clone(),
             request_id,
             trace: self
@@ -449,12 +487,13 @@ impl SepiaApp {
                 .settings
                 .page_params(self.show_toc, (w, h), self.scale_factor),
             palette: self.settings.theme.palette(),
+            subpixel_mode: self.settings.subpixel_mode,
             mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
             scroll_anchor_delta: self.session.scroll_anchor_delta(),
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
-        });
+        })));
     }
 
     fn poll_render_results(&mut self) {
@@ -511,6 +550,7 @@ impl SepiaApp {
         self.last_layout_reused = res.layout_reused;
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
+        self.last_layout_cache_bytes = res.layout_cache_bytes;
         self.regions = res.regions;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
         self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);
@@ -611,6 +651,20 @@ impl SepiaApp {
             return;
         }
         // Theme change ONLY bumps paint_generation — layout is reused verbatim.
+        self.session.gens.bump_paint();
+        self.session.pending_prefetch_dir = 0;
+        self.schedule(Action::Theme);
+    }
+
+    fn set_subpixel_mode(&mut self, mode: SubpixelMode) {
+        if self.settings.subpixel_mode == mode {
+            return;
+        }
+        self.settings.subpixel_mode = mode;
+        if self.shelf.is_some() {
+            return;
+        }
+        // Subpixel AA change ONLY bumps paint_generation — layout is reused verbatim.
         self.session.gens.bump_paint();
         self.session.pending_prefetch_dir = 0;
         self.schedule(Action::Theme);
@@ -745,15 +799,33 @@ impl SepiaApp {
         }
     }
 
+    pub(super) fn open_in_new_window(&mut self, path: Option<&Path>) {
+        let Ok(exe) = std::env::current_exe() else {
+            self.notice = Some("无法打开新窗口");
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(book) = path {
+            cmd.arg(book);
+        }
+        if cmd.spawn().is_err() {
+            self.notice = Some("无法打开新窗口");
+        }
+    }
+
     pub(crate) fn set_viewport(&mut self, size: (u32, u32), scale: f32) {
         if size == self.viewport_phys && (scale - self.scale_factor).abs() <= 0.001 {
             return;
         }
         let had_viewport = self.viewport_phys != (0, 0);
+        let old_scale = self.scale_factor;
         if had_viewport {
             // A native resize can trigger a redraw before the worker's wake.
             // Present a completed frame before superseding its request.
             self.poll_render_results();
+            if (scale - old_scale).abs() > 0.001 && old_scale > 0.0 {
+                self.session.rescale_scroll_anchor(scale / old_scale);
+            }
         }
         self.viewport_phys = size;
         self.scale_factor = scale;

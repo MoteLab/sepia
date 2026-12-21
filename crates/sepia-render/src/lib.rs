@@ -2,10 +2,10 @@ pub mod images;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use sepia_core::{BookId, BookSource, ThemePalette};
+use sepia_core::{BookId, BookSource, SubpixelMode, ThemePalette};
 use sepia_layout::{
     ChapterLayout, FillKind, PageDecoration, PageLayout, PositionedGlyphRun, PositionedImage,
     RunColorKind,
@@ -36,6 +36,15 @@ struct GlyphCacheKey {
     subpixel_x: u8,
     /// Hash of normalized variable font coordinates.
     coords_hash: u64,
+    subpixel_mode: SubpixelMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GlyphContent {
+    #[default]
+    Alpha,
+    Subpixel,
+    Color,
 }
 
 #[derive(Default)]
@@ -44,7 +53,7 @@ struct CachedGlyph {
     top: i32,
     width: u32,
     height: u32,
-    is_color: bool,
+    content: GlyphContent,
     data: Vec<u8>,
     last_used: u64,
 }
@@ -67,8 +76,16 @@ impl CachedGlyph {
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ]);
+        // Zeno adds shift to path coordinates (`to + shift`):
+        // - RGB panel: R is left (-1/3 -> path shift +1/3), G is center (0), B is right (+1/3 -> path shift -1/3).
+        // - BGR panel: B is left (-1/3 -> channel 2 shift +1/3), R is right (+1/3 -> channel 0 shift -1/3).
+        let format = match key.subpixel_mode {
+            SubpixelMode::Grayscale => Format::Alpha,
+            SubpixelMode::LcdRgb => Format::CustomSubpixel([1.0 / 3.0, 0.0, -1.0 / 3.0]),
+            SubpixelMode::LcdBgr => Format::CustomSubpixel([-1.0 / 3.0, 0.0, 1.0 / 3.0]),
+        };
         render
-            .format(Format::Alpha)
+            .format(format)
             .offset(Vector::new(key.subpixel_x as f32 * 0.25, 0.0));
         if run.embolden {
             // Swash widens both edges. Keep interior gaps open in dense CJK headings.
@@ -77,13 +94,26 @@ impl CachedGlyph {
         let Some(img) = render.render(&mut scaler, key.glyph_id) else {
             return Self::default();
         };
+        let (content, data) = match img.content {
+            swash::scale::image::Content::Color => (GlyphContent::Color, img.data),
+            swash::scale::image::Content::SubpixelMask => {
+                // Pack 4-byte `[r, g, b, _]` subpixel mask into 3-byte `[r, g, b]` to save 25% glyph cache.
+                let px_count = (img.placement.width as usize) * (img.placement.height as usize);
+                let mut packed = Vec::with_capacity(px_count * 3);
+                for px in img.data.as_chunks::<4>().0 {
+                    packed.extend_from_slice(&px[..3]);
+                }
+                (GlyphContent::Subpixel, packed)
+            }
+            swash::scale::image::Content::Mask => (GlyphContent::Alpha, img.data),
+        };
         Self {
             left: img.placement.left,
             top: img.placement.top,
             width: img.placement.width,
             height: img.placement.height,
-            is_color: img.content == swash::scale::image::Content::Color,
-            data: img.data,
+            content,
+            data,
             last_used: 0,
         }
     }
@@ -164,6 +194,7 @@ pub struct PageCacheKey {
     pub page_index: usize,
     pub width: u32,
     pub height: u32,
+    pub subpixel_mode: SubpixelMode,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +210,8 @@ struct CachedPageEntry {
     page: RenderedPage,
     bytes: usize,
     last_used: u64,
+    visible: bool,
+    prefetch: bool,
 }
 
 struct PageCache {
@@ -187,6 +220,9 @@ struct PageCache {
     tick: u64,
     hits: u64,
     misses: u64,
+    evictions_prefetch: u64,
+    evictions_non_visible: u64,
+    evictions_visible: u64,
     entries: HashMap<PageCacheKey, CachedPageEntry>,
 }
 
@@ -198,56 +234,140 @@ impl PageCache {
             tick: 0,
             hits: 0,
             misses: 0,
+            evictions_prefetch: 0,
+            evictions_non_visible: 0,
+            evictions_visible: 0,
             entries: HashMap::new(),
         }
     }
 
-    fn get(&mut self, key: &PageCacheKey) -> Option<RenderedPage> {
-        self.tick += 1;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_used = self.tick;
-            self.hits += 1;
-            let mut page = entry.page.clone();
-            page.from_cache = true;
-            page.render_elapsed_us = 0;
-            Some(page)
-        } else {
-            self.misses += 1;
-            None
-        }
+    fn visible_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.visible && !e.prefetch)
+            .map(|e| e.bytes)
+            .sum()
     }
 
-    fn insert(&mut self, key: PageCacheKey, page: RenderedPage) {
+    fn can_fit_prefetch(&self, bytes: usize) -> bool {
+        bytes <= self.max_bytes && self.visible_bytes().saturating_add(bytes) <= self.max_bytes
+    }
+
+    fn contains(&self, key: &PageCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&mut self, key: &PageCacheKey, promote_visible: bool) -> Option<RenderedPage> {
+        self.tick += 1;
+        if !self.entries.contains_key(key) {
+            self.misses += 1;
+            return None;
+        }
+        if promote_visible {
+            for (k, entry) in &mut self.entries {
+                if k != key {
+                    entry.visible = false;
+                }
+            }
+        }
+        let entry = self.entries.get_mut(key).unwrap();
+        entry.last_used = self.tick;
+        if promote_visible {
+            entry.visible = true;
+            entry.prefetch = false;
+        }
+        self.hits += 1;
+        let mut page = entry.page.clone();
+        page.from_cache = true;
+        page.render_elapsed_us = 0;
+        Some(page)
+    }
+
+    fn insert(&mut self, key: PageCacheKey, page: RenderedPage, prefetch: bool) {
         let bytes = page.rgba.len();
         if bytes > self.max_bytes {
             return;
         }
+        if prefetch && !self.can_fit_prefetch(bytes) {
+            return;
+        }
         self.tick += 1;
+        if !prefetch {
+            for entry in self.entries.values_mut() {
+                entry.visible = false;
+            }
+        }
         if let Some(old) = self.entries.insert(
             key,
             CachedPageEntry {
                 page,
                 bytes,
                 last_used: self.tick,
+                visible: !prefetch,
+                prefetch,
             },
         ) {
             self.cur_bytes = self.cur_bytes.saturating_sub(old.bytes);
         }
         self.cur_bytes += bytes;
-        self.evict_if_needed();
+        self.evict_if_needed(Some(key), prefetch);
     }
 
-    fn evict_if_needed(&mut self) {
+    fn evict_prefetch_and_non_visible(&mut self) {
+        self.entries.retain(|_, entry| {
+            let keep = entry.visible && !entry.prefetch;
+            if !keep {
+                self.cur_bytes = self.cur_bytes.saturating_sub(entry.bytes);
+                if entry.prefetch {
+                    self.evictions_prefetch += 1;
+                } else {
+                    self.evictions_non_visible += 1;
+                }
+            }
+            keep
+        });
+    }
+
+    fn evict_if_needed(&mut self, protect: Option<PageCacheKey>, inserting_prefetch: bool) {
         while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
-            let oldest_key = self
+            // Priority order under memory pressure:
+            // 1. Prefetched pages (oldest first)
+            // 2. Non-visible previously viewed pages (oldest first)
+            // 3. Visible pages (oldest first, never evicted by a prefetch insertion)
+            let victim = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| *k);
-            if let Some(k) = oldest_key
-                && let Some(removed) = self.entries.remove(&k)
-            {
+                .filter(|(k, e)| Some(**k) != protect && e.prefetch)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| (*k, 0u8))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|(k, e)| Some(**k) != protect && !e.visible)
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(k, _)| (*k, 1u8))
+                })
+                .or_else(|| {
+                    (!inserting_prefetch)
+                        .then(|| {
+                            self.entries
+                                .iter()
+                                .filter(|(k, _)| Some(**k) != protect)
+                                .min_by_key(|(_, e)| e.last_used)
+                                .map(|(k, _)| (*k, 2u8))
+                        })
+                        .flatten()
+                });
+            let Some((k, tier)) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&k) {
                 self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+                match tier {
+                    0 => self.evictions_prefetch += 1,
+                    1 => self.evictions_non_visible += 1,
+                    _ => self.evictions_visible += 1,
+                }
             }
         }
     }
@@ -277,8 +397,13 @@ pub struct RenderCacheStats {
     pub glyph_misses: u64,
     pub page_bytes: usize,
     pub page_entries: usize,
+    pub page_visible_entries: usize,
+    pub page_prefetch_entries: usize,
     pub page_hits: u64,
     pub page_misses: u64,
+    pub page_evictions_prefetch: u64,
+    pub page_evictions_non_visible: u64,
+    pub page_evictions_visible: u64,
     pub image_bytes: usize,
     pub image_entries: usize,
     pub image_hits: u64,
@@ -293,6 +418,7 @@ pub struct PageRenderer {
     image_cache: ImageCache,
     book_id: Option<BookId>,
     image_decoder: ImageDecoder,
+    subpixel_mode: SubpixelMode,
     /// Reusable scratch RGBA buffer to reduce transient allocation peaks.
     scratch_rgba: Vec<u8>,
 }
@@ -325,11 +451,34 @@ impl PageRenderer {
             image_cache: ImageCache::new(image_budget_bytes),
             book_id: None,
             image_decoder: ImageDecoder::default(),
+            subpixel_mode: SubpixelMode::Grayscale,
             scratch_rgba: Vec::new(),
         }
     }
 
+    pub fn subpixel_mode(&self) -> SubpixelMode {
+        self.subpixel_mode
+    }
+
+    /// Selects text anti-aliasing mode (default `Grayscale`).
+    /// Experimental LCD RGB/BGR modes should only be enabled for 1:1 physical pixel output.
+    pub fn set_subpixel_mode(&mut self, mode: SubpixelMode) {
+        self.subpixel_mode = mode;
+    }
+
     pub fn stats(&self) -> RenderCacheStats {
+        let page_visible_entries = self
+            .page_cache
+            .entries
+            .values()
+            .filter(|e| e.visible && !e.prefetch)
+            .count();
+        let page_prefetch_entries = self
+            .page_cache
+            .entries
+            .values()
+            .filter(|e| e.prefetch)
+            .count();
         RenderCacheStats {
             glyph_bytes: self.glyph_cache.cur_bytes,
             glyph_entries: self.glyph_cache.entries.len(),
@@ -337,13 +486,45 @@ impl PageRenderer {
             glyph_misses: self.glyph_cache.misses,
             page_bytes: self.page_cache.cur_bytes,
             page_entries: self.page_cache.entries.len(),
+            page_visible_entries,
+            page_prefetch_entries,
             page_hits: self.page_cache.hits,
             page_misses: self.page_cache.misses,
+            page_evictions_prefetch: self.page_cache.evictions_prefetch,
+            page_evictions_non_visible: self.page_cache.evictions_non_visible,
+            page_evictions_visible: self.page_cache.evictions_visible,
             image_bytes: self.image_cache.cur_bytes,
             image_entries: self.image_cache.entries.len(),
             image_hits: self.image_cache.hits,
             image_misses: self.image_cache.misses,
         }
+    }
+
+    /// Evict prefetched and non-visible pages first under memory pressure,
+    /// trim oversized scratch buffers, and halve decoded image residency if needed.
+    pub fn evict_for_pressure(&mut self) {
+        self.page_cache.evict_prefetch_and_non_visible();
+        let target_scratch = self
+            .page_cache
+            .entries
+            .values()
+            .map(|e| e.bytes)
+            .max()
+            .unwrap_or(0);
+        if self.scratch_rgba.capacity() > target_scratch.saturating_mul(2) {
+            self.scratch_rgba.clear();
+            self.scratch_rgba.shrink_to(target_scratch);
+        }
+        let half_images = self.image_cache.max_bytes / 2;
+        if self.image_cache.cur_bytes > half_images {
+            self.image_cache.evict_to_bytes(half_images);
+        }
+    }
+
+    /// Drop page and scratch buffers when leaving the reader for the shelf.
+    pub fn release_for_shelf(&mut self) {
+        self.page_cache.clear();
+        self.scratch_rgba = Vec::new();
     }
 
     /// Scope resource paths and decoded pages to this book and its image budget.
@@ -411,8 +592,52 @@ impl PageRenderer {
         page_index: usize,
         palette: ThemePalette,
         generations: (u64, u64),
+        resource_loader: Option<ResourceLoader<'_>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<RenderedPage> {
+        self.render_with_role(
+            chapter,
+            page_index,
+            palette,
+            generations,
+            resource_loader,
+            cancelled,
+            false,
+        )
+    }
+
+    /// Speculatively rasterize a neighbor page without ever evicting the visible page.
+    /// Returns `None` immediately when the page budget cannot hold both pages (e.g. 4K).
+    pub fn try_prefetch_page(
+        &mut self,
+        chapter: &ChapterLayout,
+        page_index: usize,
+        palette: ThemePalette,
+        generations: (u64, u64),
+        resource_loader: Option<ResourceLoader<'_>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<RenderedPage> {
+        self.render_with_role(
+            chapter,
+            page_index,
+            palette,
+            generations,
+            resource_loader,
+            cancelled,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_role(
+        &mut self,
+        chapter: &ChapterLayout,
+        page_index: usize,
+        palette: ThemePalette,
+        generations: (u64, u64),
         mut resource_loader: Option<ResourceLoader<'_>>,
         cancelled: &dyn Fn() -> bool,
+        prefetch: bool,
     ) -> Option<RenderedPage> {
         if cancelled() {
             return None;
@@ -426,14 +651,32 @@ impl PageRenderer {
             page_index,
             width,
             height,
+            subpixel_mode: self.subpixel_mode,
         };
 
-        if let Some(hit) = self.page_cache.get(&key) {
+        if prefetch {
+            if self.page_cache.contains(&key) {
+                return self.page_cache.get(&key, false);
+            }
+            let byte_len = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            if !self.page_cache.can_fit_prefetch(byte_len) {
+                return None;
+            }
+        } else if let Some(hit) = self.page_cache.get(&key, true) {
             return Some(hit);
         }
 
         let started = Instant::now();
         let byte_len = (width as usize) * (height as usize) * 4;
+        // Release oversized scratch memory after shrinking from 4K to smaller viewports.
+        if self.scratch_rgba.capacity() > byte_len.saturating_mul(2)
+            && self.scratch_rgba.capacity() > 8 * 1024 * 1024
+        {
+            self.scratch_rgba.clear();
+            self.scratch_rgba.shrink_to(byte_len);
+        }
         self.scratch_rgba.resize(byte_len, 0);
         for px in self.scratch_rgba.as_chunks_mut::<4>().0 {
             *px = palette.bg;
@@ -460,7 +703,7 @@ impl PageRenderer {
             render_elapsed_us: started.elapsed().as_micros() as u64,
             from_cache: false,
         };
-        self.page_cache.insert(key, rendered.clone());
+        self.page_cache.insert(key, rendered.clone(), prefetch);
         Some(rendered)
     }
 
@@ -566,6 +809,7 @@ impl PageRenderer {
                     embolden: run.embolden,
                     subpixel_x: subpixel_bin,
                     coords_hash,
+                    subpixel_mode: self.subpixel_mode,
                 };
 
                 let mut rasterized = None;
@@ -581,8 +825,8 @@ impl PageRenderer {
                 if cg.width > 0 && cg.height > 0 {
                     let dst_x0 = origin_x + cg.left;
                     let dst_y0 = origin_y - cg.top;
-                    if cg.is_color {
-                        blit_color_glyph(
+                    match cg.content {
+                        GlyphContent::Color => blit_color_glyph(
                             &mut self.scratch_rgba,
                             width,
                             height,
@@ -591,9 +835,8 @@ impl PageRenderer {
                             cg.width,
                             cg.height,
                             &cg.data,
-                        );
-                    } else {
-                        blit_alpha_glyph(
+                        ),
+                        GlyphContent::Subpixel => blit_subpixel_glyph(
                             &mut self.scratch_rgba,
                             width,
                             height,
@@ -603,7 +846,18 @@ impl PageRenderer {
                             cg.height,
                             &cg.data,
                             fg,
-                        );
+                        ),
+                        GlyphContent::Alpha => blit_alpha_glyph(
+                            &mut self.scratch_rgba,
+                            width,
+                            height,
+                            dst_x0,
+                            dst_y0,
+                            cg.width,
+                            cg.height,
+                            &cg.data,
+                            fg,
+                        ),
                     }
                 }
                 if let Some(glyph) = rasterized {
@@ -659,6 +913,13 @@ impl PageRenderer {
                     .as_deref_mut()
                     .and_then(|loader| loader(&img.resource_key))
                     .and_then(|bytes| {
+                        // Drop prefetched/non-visible pages before decoding large images
+                        // to keep transient full-RGBA memory peaks bounded (§4.4 / SEPIA-32).
+                        if let Ok((w, h)) = decoder.probe_dimensions(&bytes, false)
+                            && u64::from(w).saturating_mul(u64::from(h)) >= 1_000_000
+                        {
+                            self.page_cache.evict_prefetch_and_non_visible();
+                        }
                         decoder
                             .decode_raster(&bytes, (target_w, target_h), (viewport_w, viewport_h))
                             .ok()
@@ -797,6 +1058,94 @@ fn blit_alpha_glyph(
                 buf[idx + 1] = ((fg[1] as u16 * a + buf[idx + 1] as u16 * inv + 127) / 255) as u8;
                 buf[idx + 2] = ((fg[2] as u16 * a + buf[idx + 2] as u16 * inv + 127) / 255) as u8;
                 buf[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Gamma-1.8 LUTs for perceptually balanced LCD subpixel blending across light and dark themes.
+struct GammaLut {
+    to_linear: [u16; 256],
+    from_linear: [u8; 4096],
+}
+
+static GAMMA_LUT: LazyLock<GammaLut> = LazyLock::new(|| {
+    const GAMMA: f64 = 1.8;
+    let mut to_linear = [0u16; 256];
+    for (i, slot) in to_linear.iter_mut().enumerate() {
+        let norm = i as f64 / 255.0;
+        *slot = (norm.powf(GAMMA) * 4095.0).round() as u16;
+    }
+    let mut from_linear = [0u8; 4096];
+    for (i, slot) in from_linear.iter_mut().enumerate() {
+        let norm = i as f64 / 4095.0;
+        *slot = (norm.powf(1.0 / GAMMA) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    GammaLut {
+        to_linear,
+        from_linear,
+    }
+});
+
+#[allow(clippy::too_many_arguments)]
+fn blit_subpixel_glyph(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    dst_x0: i32,
+    dst_y0: i32,
+    gw: u32,
+    gh: u32,
+    rgb_mask: &[u8],
+    fg: [u8; 4],
+) {
+    let lut = &*GAMMA_LUT;
+    let fg_lin = [
+        u32::from(lut.to_linear[fg[0] as usize]),
+        u32::from(lut.to_linear[fg[1] as usize]),
+        u32::from(lut.to_linear[fg[2] as usize]),
+    ];
+    let bw = buf_w as i32;
+    let bh = buf_h as i32;
+    let x_start = (-dst_x0).max(0) as u32;
+    let y_start = (-dst_y0).max(0) as u32;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as u32;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as u32;
+
+    for gy in y_start..y_end {
+        let dy = (dst_y0 + gy as i32) as usize;
+        let row_src = (gy * gw) as usize;
+        let row_dst = dy * buf_w as usize;
+        for gx in x_start..x_end {
+            let s = (row_src + gx as usize) * 3;
+            let cr = rgb_mask[s];
+            let cg = rgb_mask[s + 1];
+            let cb = rgb_mask[s + 2];
+            if (cr | cg | cb) == 0 {
+                continue;
+            }
+            let d = (row_dst + (dst_x0 + gx as i32) as usize) * 4;
+            if (cr & cg & cb) == 255 {
+                buf[d] = fg[0];
+                buf[d + 1] = fg[1];
+                buf[d + 2] = fg[2];
+                buf[d + 3] = 255;
+            } else {
+                for (ch, cov) in [cr, cg, cb].into_iter().enumerate() {
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        buf[d + ch] = fg[ch];
+                    } else {
+                        let a = u32::from(cov);
+                        let inv = 255 - a;
+                        let bg_lin = u32::from(lut.to_linear[buf[d + ch] as usize]);
+                        let mixed = ((fg_lin[ch] * a + bg_lin * inv + 127) / 255) as usize;
+                        buf[d + ch] = lut.from_linear[mixed.min(4095)];
+                    }
+                }
+                buf[d + 3] = 255;
             }
         }
     }
@@ -1339,5 +1688,216 @@ mod tests {
         let p_night = renderer.render_page(&chapter, 0, ThemeKind::Night.palette(), 1, 2);
         assert!(!p_night.from_cache);
         assert_ne!(p_sepia.rgba[0..4], p_night.rgba[0..4]);
+    }
+
+    #[test]
+    fn prefetch_never_evicts_visible_page_at_4k() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut layout_engine = LayoutEngine::new(Some(&root.join("assets/fonts")));
+        let long_raw = std::fs::read_to_string(root.join("fixtures/long-paragraph.txt"))
+            .unwrap()
+            .repeat(4);
+        let doc = ChapterDoc::from_plain_text("long.txt", "Long", &long_raw);
+        let params = LayoutParams {
+            viewport_width_px: 3840,
+            viewport_height_px: 2160,
+            scale_factor: 2.0,
+            typography: TypographyConfig::default(),
+        };
+        let chapter = layout_engine.layout_chapter(&doc, &params);
+        assert!(chapter.page_count() >= 2);
+        let mut renderer = PageRenderer::default();
+        let palette = ThemeKind::Sepia.palette();
+
+        let p0 = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!p0.from_cache);
+        // 3840 * 2160 * 4 = 33,177,600 B (~31.64 MiB): prefetching page 1 cannot fit alongside visible page 0.
+        let prefetched = renderer.try_prefetch_page(&chapter, 1, palette, (1, 1), None, &|| false);
+        assert!(prefetched.is_none());
+        let p0_again = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(p0_again.from_cache);
+        let stats = renderer.stats();
+        assert!(stats.page_bytes <= DEFAULT_PAGE_CACHE_BYTES);
+        assert_eq!(stats.page_visible_entries, 1);
+        assert_eq!(stats.page_prefetch_entries, 0);
+        assert_eq!(stats.page_evictions_visible, 0);
+    }
+
+    #[test]
+    fn memory_pressure_evicts_prefetch_then_non_visible_before_visible() {
+        let chapter = sample_layout(
+            &"秋夜读书，灯影摇曳。\n\n".repeat(40),
+            TypographyConfig::default(),
+        );
+        assert!(chapter.page_count() >= 4);
+        let page_bytes =
+            (chapter.viewport_width_px as usize) * (chapter.viewport_height_px as usize) * 4;
+        // Budget fits exactly 3 pages.
+        let mut renderer = PageRenderer::with_budgets(
+            DEFAULT_GLYPH_CACHE_BYTES,
+            page_bytes * 3,
+            DEFAULT_IMAGE_CACHE_BYTES,
+        );
+        let palette = ThemeKind::Sepia.palette();
+
+        // Render p0 (visible), prefetch p1 (prefetch), then render p2 (p0 becomes non-visible, p2 visible).
+        let _ = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(
+            renderer
+                .try_prefetch_page(&chapter, 1, palette, (1, 1), None, &|| false)
+                .is_some()
+        );
+        let _ = renderer.render_page(&chapter, 2, palette, 1, 1);
+        assert_eq!(renderer.stats().page_entries, 3);
+        assert_eq!(renderer.stats().page_prefetch_entries, 1);
+
+        // Rendering p3 overflows the 3-page budget: must evict prefetched p1 FIRST, NOT p0 or p2.
+        let _ = renderer.render_page(&chapter, 3, palette, 1, 1);
+        let stats = renderer.stats();
+        assert_eq!(stats.page_evictions_prefetch, 1);
+        assert_eq!(stats.page_evictions_non_visible, 0);
+        assert_eq!(stats.page_evictions_visible, 0);
+        assert_eq!(stats.page_entries, 3);
+
+        // Rendering p1 now (foreground) overflows again: must evict oldest non-visible p0 next.
+        let p1 = renderer.render_page(&chapter, 1, palette, 1, 1);
+        assert!(
+            !p1.from_cache,
+            "p1 should have been the evicted prefetch entry"
+        );
+        let stats = renderer.stats();
+        assert_eq!(stats.page_evictions_non_visible, 1);
+
+        // Explicit pressure eviction retains only the visible page (p1).
+        renderer.evict_for_pressure();
+        let stats = renderer.stats();
+        assert_eq!(stats.page_entries, 1);
+        assert_eq!(stats.page_visible_entries, 1);
+        assert!(renderer.render_page(&chapter, 1, palette, 1, 1).from_cache);
+
+        // Returning to shelf releases all cached pages.
+        renderer.release_for_shelf();
+        assert_eq!(renderer.stats().page_bytes, 0);
+    }
+
+    #[test]
+    fn large_image_decode_evicts_prefetch_and_non_visible_pages_first() {
+        let large_png = make_solid_png(1200, 900, [48, 120, 96, 255]); // 1.08M px >= 1M threshold
+        let mut blocks = vec![
+            TextBlock::plain(
+                0,
+                BlockKind::Paragraph,
+                "普通文本页".repeat(40),
+                BlockStyle::default(),
+            ),
+            TextBlock::plain(
+                1,
+                BlockKind::Paragraph,
+                "第二页文本".repeat(40),
+                BlockStyle {
+                    page_break_before: true,
+                    ..Default::default()
+                },
+            ),
+            TextBlock::plain(
+                2,
+                BlockKind::Image(ImageBlockData {
+                    resource_key: "OEBPS/big.png".into(),
+                    alt: "大图".into(),
+                    caption: None,
+                    is_svg: false,
+                    inline_svg: None,
+                }),
+                String::new(),
+                BlockStyle {
+                    page_break_before: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        blocks[0].style.margin_bottom = sepia_core::BlockSpacing::Normal;
+        let doc = ChapterDoc::new("ch1.xhtml", "大图章", blocks);
+        let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let mut engine = LayoutEngine::new(Some(&font_dir));
+        let params = LayoutParams {
+            viewport_width_px: 480,
+            viewport_height_px: 320,
+            scale_factor: 1.0,
+            typography: TypographyConfig::default(),
+        };
+        let layout = engine.layout_chapter_with_images(&doc, &params, &mut |_| Some((1200, 900)));
+        assert!(layout.page_count() >= 3);
+
+        let mut renderer = PageRenderer::default();
+        let palette = ThemeKind::Sepia.palette();
+        let _ = renderer.render_page(&layout, 0, palette, 1, 1);
+        let _ = renderer.try_prefetch_page(&layout, 1, palette, (1, 1), None, &|| false);
+        assert_eq!(renderer.stats().page_entries, 2);
+
+        let img_page = layout.page_count() - 1;
+        let mut loader = |key: &str| (key == "OEBPS/big.png").then(|| large_png.clone());
+        let rendered = renderer.render_page_with_resources(
+            &layout,
+            img_page,
+            palette,
+            1,
+            1,
+            Some(&mut loader),
+        );
+        assert!(inked_pixels(&rendered, palette) > 1000);
+        let stats = renderer.stats();
+        assert!(stats.page_evictions_prefetch >= 1);
+        assert!(stats.image_bytes <= DEFAULT_IMAGE_CACHE_BYTES);
+        assert!(peak_concurrent_large_decodes() <= 1);
+    }
+
+    #[test]
+    fn lcd_rgb_and_bgr_align_subpixel_edges_and_isolate_caches() {
+        let chapter = sample_layout("IlIlIl 秋夜读书", TypographyConfig::default());
+        let palette = ThemeKind::Day.palette();
+        let mut renderer = PageRenderer::default();
+        assert_eq!(renderer.subpixel_mode(), SubpixelMode::Grayscale);
+
+        let gray = renderer.render_page(&chapter, 0, palette, 1, 1);
+        let gray_bytes = renderer.stats().glyph_bytes;
+        assert!(inked_pixels(&gray, palette) > 0);
+
+        renderer.set_subpixel_mode(SubpixelMode::LcdRgb);
+        let rgb = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!rgb.from_cache);
+        let rgb_bytes = renderer.stats().glyph_bytes;
+        assert!(rgb_bytes > gray_bytes);
+        assert_ne!(gray.rgba, rgb.rgba);
+
+        renderer.set_subpixel_mode(SubpixelMode::LcdBgr);
+        let bgr = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!bgr.from_cache);
+        assert_ne!(rgb.rgba, bgr.rgba);
+
+        // On Day (dark ink on light bg), RGB and BGR should produce opposite R vs B edge polarity.
+        let mut rgb_b_darker_than_r = 0usize;
+        let mut bgr_r_darker_than_b = 0usize;
+        for (p_rgb, p_bgr) in rgb
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgr.rgba.as_chunks::<4>().0)
+        {
+            if i32::from(p_rgb[2]) + 15 < i32::from(p_rgb[0]) {
+                rgb_b_darker_than_r += 1;
+            }
+            if i32::from(p_bgr[0]) + 15 < i32::from(p_bgr[2]) {
+                bgr_r_darker_than_b += 1;
+            }
+        }
+        assert!(rgb_b_darker_than_r > 20);
+        assert!(bgr_r_darker_than_b > 20);
+
+        // Switching back to Grayscale hits its isolated cache entry.
+        renderer.set_subpixel_mode(SubpixelMode::Grayscale);
+        let gray_again = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(gray_again.from_cache);
+        assert_eq!(gray_again.rgba, gray.rgba);
     }
 }

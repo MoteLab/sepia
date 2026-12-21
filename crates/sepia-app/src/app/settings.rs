@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sepia_core::{ThemeKind, TypographyConfig};
+use sepia_core::{SubpixelMode, ThemeKind, TypographyConfig};
 use sepia_layout::LayoutParams;
 use sepia_storage::config;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,7 @@ impl TocLayout {
 pub(crate) struct Settings {
     pub typography: TypographyConfig,
     pub theme: ThemeKind,
+    pub subpixel_mode: SubpixelMode,
     pub mode: ReadingMode,
     pub limit_line_width: bool,
     pub zoom_percent: u16,
@@ -59,6 +60,7 @@ impl Default for Settings {
         Self {
             typography: TypographyConfig::default(),
             theme: ThemeKind::Sepia,
+            subpixel_mode: SubpixelMode::Grayscale,
             mode: ReadingMode::default(),
             limit_line_width: true,
             zoom_percent: 100,

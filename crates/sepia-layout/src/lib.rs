@@ -18,7 +18,7 @@ pub use model::{
     ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout, PositionedGlyph,
     PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind, TextCluster,
 };
-pub use reflow::ReflowCache;
+pub use reflow::{DEFAULT_LAYOUT_CACHE_BYTES, ReflowCache};
 
 pub struct LayoutEngine {
     font_cx: FontContext,

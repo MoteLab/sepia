@@ -105,7 +105,8 @@ impl SepiaApp {
             ui.toast(message).warning();
         }
         let modal = self.settings_view.visible();
-        self.handle_files(ui, !modal && self.note.is_none());
+        let accept_files = !modal && self.note.is_none();
+        self.handle_files(ui, accept_files);
         let shelf = self.shelf.is_some();
         let mut theme = ui.theme();
         if modal {
@@ -121,6 +122,9 @@ impl SepiaApp {
                 }
             });
         });
+        if accept_files && ui.files_hovering() {
+            self.drop_overlay(ui);
+        }
         let layout = self.session.gens.layout;
         self.settings_popup(ui);
         let current = self.display_theme();
@@ -156,7 +160,39 @@ impl SepiaApp {
         }
     }
 
+    fn drop_overlay(&self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let import =
+            self.shelf.is_some() && self.library.as_ref().is_some_and(|client| !client.failed());
+        let message = if import {
+            "松开以导入 EPUB 到书架"
+        } else {
+            "松开以打开 EPUB"
+        };
+        ui.overlay(Place::Fill)
+            .center()
+            .bg(theme.scrim.alpha(theme.scrim.a * 0.5))
+            .children(|ui| {
+                ui.row()
+                    .px(24)
+                    .py(16)
+                    .gap(10)
+                    .bg_surface()
+                    .border(2, theme.accent)
+                    .rounded_lg()
+                    .children(|ui| {
+                        ui.icon(IconName::FolderOpen)
+                            .size(20)
+                            .text_color(theme.accent);
+                        ui.text(message).font_semibold();
+                    });
+            });
+    }
+
     fn handle_files(&mut self, ui: &mut Ui<'_>, accept_input: bool) {
+        if accept_input && ui.shortcut_pressed(Shortcut::command('n')) {
+            self.open_in_new_window(None);
+        }
         let library = self.library.as_ref().filter(|client| !client.failed());
         let import = self.shelf.is_some() && library.is_some();
         if accept_input && ui.shortcut_pressed(Shortcut::command('o')) {
@@ -174,16 +210,36 @@ impl SepiaApp {
             .to_vec();
         let mut open = ui
             .file_dialog_result("open-epub")
-            .and_then(|paths| paths.first());
-        if accept_input {
-            let mut dropped = ui.dropped_files().iter().filter(|path| {
-                path.extension()
+            .and_then(|paths| paths.first())
+            .cloned();
+        if accept_input && !ui.dropped_files().is_empty() {
+            let mut dropped_epubs = Vec::new();
+            let mut ignored = 0usize;
+            for path in ui.dropped_files() {
+                if path
+                    .extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
-            });
-            if import {
-                paths.extend(dropped.cloned());
+                {
+                    dropped_epubs.push(path.clone());
+                } else {
+                    ignored += 1;
+                }
+            }
+            if dropped_epubs.is_empty() && ignored > 0 {
+                self.notice = Some("仅支持打开或导入 EPUB 文件");
+            } else if import {
+                paths.extend(dropped_epubs);
+                if ignored > 0 {
+                    self.notice = Some("已忽略非 EPUB 文件");
+                }
             } else {
-                open = open.or_else(|| dropped.next());
+                let mut iter = dropped_epubs.into_iter();
+                if open.is_none() {
+                    open = iter.next();
+                }
+                if library.is_some() {
+                    paths.extend(iter);
+                }
             }
         }
         if !paths.is_empty() {
@@ -192,11 +248,11 @@ impl SepiaApp {
                 if let Some(shelf) = &mut self.shelf {
                     shelf.track_import(update);
                 }
-            } else {
-                open = paths.first();
+            } else if open.is_none() {
+                open = paths.into_iter().next();
             }
         }
-        if let Some(path) = open {
+        if let Some(path) = open.as_deref() {
             self.open_epub_file(path);
             ui.set_title(self.window_title());
         }
@@ -231,6 +287,26 @@ impl SepiaApp {
     }
 
     fn reader_keys(&mut self, ui: &mut Ui<'_>) {
+        if ui.shortcut_pressed(Shortcut::command('='))
+            || ui.shortcut_pressed(Shortcut::command('+'))
+        {
+            self.adjust_font_size(1.0);
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::command('-')) {
+            self.adjust_font_size(-1.0);
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::command('0')) {
+            let default = sepia_core::TypographyConfig::default().font_size;
+            self.adjust_font_size(default - self.settings.typography.font_size);
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::new(Key::Space).shift()) {
+            ui.clear_focus();
+            self.turn_page(-1);
+            return;
+        }
         // Once navigation resumes, Space belongs to the page even if the last
         // toolbar action was made using Tab and Enter.
         let navigation = [
@@ -822,17 +898,23 @@ impl SepiaApp {
         } else {
             format!("光栅 {:.1}ms", self.last_render_us as f64 / 1000.0)
         };
+        let search_bytes = self
+            .search
+            .as_ref()
+            .map_or(0, crate::search::Search::approx_bytes);
         let dpi = self.scale_factor / ui.zoom() * 100.0;
         let muted = ui.theme().muted_foreground;
         ui.icon(IconName::Info).size(15).text_color(muted).tooltip(format_args!(
-            "B{}:@{}  ·  DPI {:.0}%  ·  {}×{}\n{}  ·  {}\n图 {:.1} MB  ·  字 {:.0} KB  ·  页 {:.1} MB",
+            "B{}:@{}  ·  DPI {:.0}%  ·  {}×{}\n{}  ·  {}\n字 {:.1} MB  ·  页 {:.1} MB  ·  图 {:.1} MB  ·  排 {:.1} MB  ·  搜 {:.1} MB",
             self.session.current_anchor.block_index,
             self.session.current_anchor.byte_offset,
             dpi,
             self.viewport_phys.0, self.viewport_phys.1, layout, render,
-            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
-            self.last_stats.glyph_bytes as f64 / 1024.0,
+            self.last_stats.glyph_bytes as f64 / (1024.0 * 1024.0),
             self.last_stats.page_bytes as f64 / (1024.0 * 1024.0),
+            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            self.last_layout_cache_bytes as f64 / (1024.0 * 1024.0),
+            search_bytes as f64 / (1024.0 * 1024.0),
         ));
     }
 }

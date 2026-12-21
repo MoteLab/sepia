@@ -172,6 +172,17 @@ impl ReadingSession {
             .map_or(0, |pos| pos.anchor_delta)
     }
 
+    /// Scale the stored sub-line scroll offset when moving across DPI monitors.
+    pub fn rescale_scroll_anchor(&mut self, ratio: f32) {
+        if let Some(page) = &mut self.last_pagination
+            && let Some(pos) = &mut page.scroll
+            && ratio.is_finite()
+            && ratio > 0.0
+        {
+            pos.anchor_delta = (pos.anchor_delta as f64 * f64::from(ratio)).round() as i64;
+        }
+    }
+
     pub fn chapter_failed(&mut self) {
         // The error screen is a single page, so the user can leave the chapter.
         self.reset_pagination();

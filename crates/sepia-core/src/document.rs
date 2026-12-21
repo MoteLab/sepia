@@ -465,6 +465,57 @@ impl ChapterDoc {
         self.blocks.iter().map(|b| b.text.len()).sum()
     }
 
+    /// Approximate resident heap footprint of this parsed chapter in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + self.spine_href.capacity()
+            + self.title.capacity()
+            + self.blocks.capacity() * std::mem::size_of::<TextBlock>()
+            + self.virtual_chunks.capacity() * std::mem::size_of::<VirtualChunk>();
+        for block in &self.blocks {
+            total += block.text.capacity()
+                + block.spans.capacity() * std::mem::size_of::<InlineSpan>()
+                + block.anchor_ids.capacity() * std::mem::size_of::<(String, u32)>();
+            if let Some(id) = &block.element_id {
+                total += id.capacity();
+            }
+            for (id, _) in &block.anchor_ids {
+                total += id.capacity();
+            }
+            for span in &block.spans {
+                match span {
+                    InlineSpan::Link { target, .. } => total += target.capacity(),
+                    InlineSpan::InlineImage {
+                        resource_key, alt, ..
+                    } => total += resource_key.capacity() + alt.capacity(),
+                    InlineSpan::Text { .. } | InlineSpan::LineBreak { .. } => {}
+                }
+            }
+            match &block.kind {
+                BlockKind::Image(img) => {
+                    total += img.resource_key.capacity() + img.alt.capacity();
+                    if let Some(cap) = &img.caption {
+                        total += cap.capacity();
+                    }
+                    if let Some(svg) = &img.inline_svg {
+                        total += svg.capacity();
+                    }
+                }
+                BlockKind::SimpleTable { rows } => {
+                    total += rows.capacity() * std::mem::size_of::<Vec<String>>();
+                    for row in rows {
+                        total += row.capacity() * std::mem::size_of::<String>();
+                        for cell in row {
+                            total += cell.capacity();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
     /// Return the last chunk starting at or before this original document position.
     /// A single semantic block can span several chunks.
     pub fn chunk_for_position(&self, block_index: u32, byte_offset: u32) -> usize {
