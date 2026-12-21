@@ -83,7 +83,7 @@ impl LayoutEngine {
                     }
                 }
             }
-            self.ensure_fonts(latin, cjk, italic, mono);
+            self.ensure_fonts(&params.typography, latin, cjk, italic, mono);
         }
 
         let scale = params.scale_factor.max(0.5);

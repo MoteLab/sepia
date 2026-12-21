@@ -239,6 +239,57 @@ fn superscript_and_subscript_keep_their_baseline_shift() {
 }
 
 #[test]
+fn lazy_fonts_follow_configured_families_across_roles() {
+    let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let defaults = TypographyConfig::default();
+    for (kind, family, file_name) in [
+        (
+            BlockKind::Paragraph,
+            &defaults.latin_font,
+            "Literata[opsz,wght].ttf",
+        ),
+        (
+            BlockKind::Paragraph,
+            &defaults.cjk_font,
+            "LXGWWenKaiGBScreen.ttf",
+        ),
+        (
+            BlockKind::CodeBlock,
+            &defaults.latin_font,
+            "Literata[opsz,wght].ttf",
+        ),
+    ] {
+        let mut engine = LayoutEngine::new_lazy(Some(&font_dir));
+        let mut typography = defaults.clone();
+        if matches!(kind, BlockKind::CodeBlock) {
+            typography.mono_font.clone_from(family);
+        } else {
+            typography.latin_font.clone_from(family);
+        }
+        let params = LayoutParams {
+            viewport_width_px: 800,
+            viewport_height_px: 600,
+            scale_factor: 1.0,
+            typography,
+        };
+        let block = TextBlock::plain(0, kind, "ASCII".into(), BlockStyle::default());
+        let doc = ChapterDoc::new("fonts", "Fonts", vec![block]);
+        let layout = engine.layout_chapter(&doc, &params);
+        let run = &layout.pages[0].lines[0].runs[0];
+        let expected = std::fs::read(font_dir.join(file_name)).unwrap();
+        assert!(
+            run.font_data.data.as_ref() == expected.as_slice(),
+            "expected {family}"
+        );
+        assert_eq!(
+            engine.loaded_fonts().len(),
+            1,
+            "unrelated fonts should stay lazy"
+        );
+    }
+}
+
+#[test]
 fn loads_plan_a_fonts_and_paginates_all_fixtures() {
     let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     let mut engine = LayoutEngine::new(Some(&font_dir));

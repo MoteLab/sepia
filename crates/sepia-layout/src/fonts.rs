@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use parley::{FontContext, LayoutContext};
+use sepia_core::TypographyConfig;
 
 use crate::LayoutEngine;
 
@@ -13,27 +14,12 @@ pub struct LoadedFontInfo {
     pub registered_families: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FontRole {
-    Cjk,
-    LatinRegular,
-    LatinItalic,
-    Mono,
-    Other,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingFont {
-    path: PathBuf,
-    role: FontRole,
-}
-
 impl LayoutEngine {
     /// Creates a `LayoutEngine` eagerly loading all bundled fonts from `font_dir` (if present)
     /// while keeping system font discovery enabled for fallback coverage (e.g. rare CJK).
     pub fn new(font_dir: Option<&Path>) -> Self {
         let mut engine = Self::new_lazy(font_dir);
-        engine.load_all_pending();
+        engine.load_pending(|_| true);
         engine
     }
 
@@ -68,74 +54,55 @@ impl LayoutEngine {
             return true;
         }
         if !self.pending_fonts.is_empty() {
-            self.load_all_pending();
+            self.load_pending(|_| true);
             return self.font_cx.collection.family_id(name).is_some();
         }
         false
     }
 
-    pub(crate) fn ensure_fonts(&mut self, latin: bool, cjk: bool, italic: bool, mono: bool) {
-        if self.pending_fonts.is_empty() {
+    pub(crate) fn ensure_fonts(
+        &mut self,
+        typography: &TypographyConfig,
+        latin: bool,
+        cjk: bool,
+        italic: bool,
+        mono: bool,
+    ) {
+        if !(latin || cjk || mono) {
             return;
         }
-        let mut remaining = Vec::new();
-        let pending = std::mem::take(&mut self.pending_fonts);
-        for font in pending {
-            let needed = match font.role {
-                FontRole::LatinRegular => latin || cjk,
-                FontRole::Cjk => cjk,
-                FontRole::LatinItalic => italic,
-                FontRole::Mono => mono,
-                FontRole::Other => latin || cjk || italic || mono,
+        self.load_pending(|path| {
+            // Only defer known bundled faces. An arbitrary filename cannot tell
+            // us which family a user-supplied font or collection contains.
+            let family = match path.file_name().and_then(|s| s.to_str()) {
+                Some("LXGWWenKaiGBScreen.ttf") => "LXGW WenKai GB Screen",
+                Some("JetBrainsMono-Regular.ttf" | "JetBrainsMono-Bold.ttf") => "JetBrains Mono",
+                Some("Literata[opsz,wght].ttf") => "Literata",
+                Some("Literata-Italic[opsz,wght].ttf") if italic => "Literata",
+                Some("Literata-Italic[opsz,wght].ttf") => return false,
+                _ => return true,
             };
-            if needed {
-                if let Some(info) = register_font_file(&mut self.font_cx.collection, &font.path) {
-                    self.loaded_fonts.push(info);
-                }
-            } else {
-                remaining.push(font);
-            }
-        }
-        self.pending_fonts = remaining;
+            // Mixed CJK paragraphs also style Latin runs with the Latin stack.
+            ((latin || cjk) && family.eq_ignore_ascii_case(&typography.latin_font))
+                || (cjk && family.eq_ignore_ascii_case(&typography.cjk_font))
+                || (mono && family.eq_ignore_ascii_case(&typography.mono_font))
+        });
     }
 
-    fn load_all_pending(&mut self) {
-        let pending = std::mem::take(&mut self.pending_fonts);
-        for font in pending {
-            if let Some(info) = register_font_file(&mut self.font_cx.collection, &font.path) {
+    fn load_pending(&mut self, needed: impl Fn(&Path) -> bool) {
+        self.pending_fonts.retain(|path| {
+            if !needed(path) {
+                return true;
+            }
+            if let Some(info) = register_font_file(&mut self.font_cx.collection, path) {
                 self.loaded_fonts.push(info);
             }
-        }
+            false
+        });
     }
 }
 
-fn classify_font_role(path: &Path) -> FontRole {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if stem.contains("wenkai")
-        || stem.contains("cjk")
-        || stem.contains("han")
-        || stem.contains("song")
-        || stem.contains("hei")
-        || stem.contains("kai")
-        || stem.contains("yahei")
-    {
-        FontRole::Cjk
-    } else if stem.contains("mono") || stem.contains("code") || stem.contains("consol") {
-        FontRole::Mono
-    } else if stem.contains("italic") || stem.contains("oblique") {
-        FontRole::LatinItalic
-    } else if stem.contains("literata") || stem.contains("serif") || stem.contains("sans") {
-        FontRole::LatinRegular
-    } else {
-        FontRole::Other
-    }
-}
-
-fn scan_font_dir(dir: &Path) -> Vec<PendingFont> {
+fn scan_font_dir(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -154,12 +121,6 @@ fn scan_font_dir(dir: &Path) -> Vec<PendingFont> {
         .collect();
     paths.sort();
     paths
-        .into_iter()
-        .map(|path| {
-            let role = classify_font_role(&path);
-            PendingFont { path, role }
-        })
-        .collect()
 }
 
 fn register_font_file(collection: &mut Collection, path: &Path) -> Option<LoadedFontInfo> {

@@ -25,7 +25,7 @@ pub struct LayoutEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<RunColorKind>,
     loaded_fonts: Vec<LoadedFontInfo>,
-    pending_fonts: Vec<fonts::PendingFont>,
+    pending_fonts: Vec<std::path::PathBuf>,
     #[cfg(test)]
     text_passes: TextPasses,
 }
