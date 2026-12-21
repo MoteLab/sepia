@@ -254,6 +254,18 @@ impl SepiaApp {
         }
     }
 
+    pub(crate) fn empty(progress_store: Option<JsonProgressStore>) -> Self {
+        let placeholder = BookEntry::from_source(
+            BookId(1),
+            "Sepia",
+            None,
+            Arc::new(PlainTextBook::single_chapter("Sepia", "empty", "")),
+        );
+        let mut app = Self::from_samples(vec![placeholder], progress_store);
+        app.is_sample_mode = false;
+        app
+    }
+
     pub(crate) fn from_epub_path(
         path: &Path,
         progress_store: Option<JsonProgressStore>,
@@ -887,49 +899,46 @@ impl App for SepiaApp {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn load_samples() -> Vec<BookEntry> {
-    let fixture_dir = discover_fixture_dir();
     let specs = [
-        (BookId(1), "中文", "chinese.txt", "秋夜读书"),
-        (BookId(2), "English", "english.txt", "On Quiet Typography"),
-        (BookId(3), "中英混排", "mixed.txt", "Sepia 混排测试"),
+        (
+            BookId(1),
+            "中文",
+            "chinese.txt",
+            "秋夜读书",
+            sepia_core::test_fixtures::CHINESE,
+        ),
+        (
+            BookId(2),
+            "English",
+            "english.txt",
+            "On Quiet Typography",
+            sepia_core::test_fixtures::ENGLISH,
+        ),
+        (
+            BookId(3),
+            "中英混排",
+            "mixed.txt",
+            "Sepia 混排测试",
+            sepia_core::test_fixtures::MIXED,
+        ),
         (
             BookId(4),
             "超长段落",
             "long-paragraph.txt",
             "超长单段落压测",
+            sepia_core::test_fixtures::LONG_PARAGRAPH,
         ),
     ];
 
     specs
         .into_iter()
-        .map(|(id, label, file_name, title)| {
-            let raw = fixture_dir
-                .as_ref()
-                .and_then(|d| std::fs::read_to_string(d.join(file_name)).ok())
-                .unwrap_or_else(|| {
-                    format!("{title}\n\n未找到 fixtures/{file_name}，请从仓库根目录运行 sepia。")
-                });
-            let book = Arc::new(PlainTextBook::single_chapter(title, file_name, &raw));
+        .map(|(id, label, file_name, title, raw)| {
+            let book = Arc::new(PlainTextBook::single_chapter(title, file_name, raw));
             BookEntry::from_source(id, label, None, book)
         })
         .collect()
-}
-
-fn discover_fixture_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("fixtures"));
-        for anc in cwd.ancestors().skip(1).take(4) {
-            candidates.push(anc.join("fixtures"));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            candidates.push(anc.join("fixtures"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_dir())
 }
 
 pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
@@ -948,13 +957,13 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
             Ok(app) => app,
             Err(err) => {
                 eprintln!("打开 EPUB 失败 ({}): {err}", path.display());
-                let mut app = SepiaApp::from_samples(load_samples(), progress_store);
+                let mut app = SepiaApp::empty(progress_store);
                 app.clear_page(Some(format!("无法打开 {}：{err}", path.display())));
                 app
             }
         }
     } else {
-        SepiaApp::from_samples(load_samples(), progress_store)
+        SepiaApp::empty(progress_store)
     };
     if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
         if app.progress.is_none() {

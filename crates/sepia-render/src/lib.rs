@@ -1611,8 +1611,8 @@ mod tests {
     fn renders_all_dpi_scales_and_enforces_4k_byte_budget() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut layout_engine = LayoutEngine::new(Some(&root.join("assets/fonts")));
-        let raw = std::fs::read_to_string(root.join("fixtures/mixed.txt")).unwrap();
-        let doc = ChapterDoc::from_plain_text("mixed.txt", "Mixed", &raw);
+        let raw = sepia_core::test_fixtures::MIXED;
+        let doc = ChapterDoc::from_plain_text("mixed.txt", "Mixed", raw);
         let mut renderer = PageRenderer::default();
         let palette = ThemeKind::Sepia.palette();
 
@@ -1651,8 +1651,8 @@ mod tests {
             scale_factor: 2.0,
             typography: TypographyConfig::default(),
         };
-        let long_raw = std::fs::read_to_string(root.join("fixtures/long-paragraph.txt")).unwrap();
-        let long_doc = ChapterDoc::from_plain_text("long.txt", "Long", &long_raw);
+        let long_raw = sepia_core::test_fixtures::LONG_PARAGRAPH;
+        let long_doc = ChapterDoc::from_plain_text("long.txt", "Long", long_raw);
         let ch_4k = layout_engine.layout_chapter(&long_doc, &params_4k);
         let mut renderer_4k = PageRenderer::default();
         for p in 0..ch_4k.pages.len().min(3) {
@@ -1670,8 +1670,8 @@ mod tests {
     fn theme_change_uses_paint_generation_without_relayout() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut layout_engine = LayoutEngine::new(Some(&root.join("assets/fonts")));
-        let raw = std::fs::read_to_string(root.join("fixtures/chinese.txt")).unwrap();
-        let doc = ChapterDoc::from_plain_text("chinese.txt", "Chinese", &raw);
+        let raw = sepia_core::test_fixtures::CHINESE;
+        let doc = ChapterDoc::from_plain_text("chinese.txt", "Chinese", raw);
         let params = LayoutParams {
             viewport_width_px: 840,
             viewport_height_px: 660,
@@ -1694,9 +1694,7 @@ mod tests {
     fn prefetch_never_evicts_visible_page_at_4k() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut layout_engine = LayoutEngine::new(Some(&root.join("assets/fonts")));
-        let long_raw = std::fs::read_to_string(root.join("fixtures/long-paragraph.txt"))
-            .unwrap()
-            .repeat(4);
+        let long_raw = sepia_core::test_fixtures::LONG_PARAGRAPH.repeat(4);
         let doc = ChapterDoc::from_plain_text("long.txt", "Long", &long_raw);
         let params = LayoutParams {
             viewport_width_px: 3840,

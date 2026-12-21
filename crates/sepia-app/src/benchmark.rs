@@ -4,15 +4,19 @@ use std::time::{Duration, Instant};
 
 use cpui::{Context, Key, Offscreen, Theme, Waker};
 use crossbeam_channel::unbounded;
-use sepia_core::{BookSource, ThemeKind, TypographyConfig};
+use sepia_core::{BookSource, ChapterDoc, ThemeKind, TypographyConfig};
 use sepia_epub::EpubBook;
 use sepia_layout::{LayoutEngine, LayoutParams, discover_font_dir};
 use sepia_render::PageRenderer;
 
-use crate::{
-    app::{SepiaApp, load_samples},
-    epub_bench,
-};
+use crate::{app::SepiaApp, epub_bench};
+
+const BENCH_SAMPLE_TEXT: &str = "\
+Sepia 排版渲染基准样本
+
+在 Rust 生态中构建零 GPU 依赖的桌面阅读器，核心渲染链路拆解为：CPUI 窗口宿主 → Parley 文本塑形（Text Shaping）→ Swash 灰度光栅化 → RGBA Bitmap 1:1 物理像素呈现。
+
+当一句话里同时出现“中文引号”、（全角括号）、《书名号》、英文缩写（如 EPUB 3.3、UTF-8、DPI 125%/150%）、长标识符 `ReadingAnchor::from_byte_index` 以及破折号——例如“这是一段测试文本”——排版引擎需保证中文禁则与中英混排微距准确对齐。";
 
 pub(crate) fn run_benchmark(mode: Option<&str>, epub_path: Option<&Path>) {
     match mode {
@@ -89,8 +93,7 @@ pub(crate) fn run_benchmark(mode: Option<&str>, epub_path: Option<&Path>) {
         return;
     }
 
-    let samples = load_samples();
-    let doc = samples[2].book.load_chapter(0).unwrap();
+    let doc = ChapterDoc::from_plain_text("bench", "Benchmark", BENCH_SAMPLE_TEXT);
     let mut pgen = 1u64;
     for (idx, (w, h, scale, tag)) in [
         (900u32, 700u32, 1.0f32, "100% 900x700"),
@@ -128,7 +131,7 @@ pub(crate) fn run_benchmark(mode: Option<&str>, epub_path: Option<&Path>) {
 fn bench_cold_shelf() {
     let start = Instant::now();
     let dir = tempfile::tempdir().expect("temp shelf dir");
-    let mut app = SepiaApp::from_samples(load_samples(), None);
+    let mut app = SepiaApp::empty(None);
     app.settings.motion = false;
     app.init_shelf_for_bench(dir.path().to_owned());
     let (wake_tx, _wakes) = unbounded();

@@ -19,4 +19,5 @@ image.workspace = true
 resvg = { workspace = true, optional = true }
 
 [dev-dependencies]
+sepia-core = { workspace = true, features = ["test-fixtures"] }
 png.workspace = true

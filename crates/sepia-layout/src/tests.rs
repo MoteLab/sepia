@@ -13,9 +13,7 @@ const FORBIDDEN_LINE_START: &[char] = &[
 ];
 
 fn load_fixture(name: &str) -> ChapterDoc {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let raw = std::fs::read_to_string(root.join(name)).expect("fixture missing");
-    ChapterDoc::from_plain_text(name, name, &raw)
+    ChapterDoc::from_plain_text(name, name, sepia_core::test_fixtures::by_name(name))
 }
 
 #[test]

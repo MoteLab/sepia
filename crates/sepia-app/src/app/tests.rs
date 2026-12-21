@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::*;
 
-#[path = "../../../../fixtures/images.rs"]
+#[path = "../../tests/support/images.rs"]
 mod images;
 
 const TIMEOUT: Duration = Duration::from_secs(5);

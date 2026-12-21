@@ -12,9 +12,9 @@ use sepia_epub::{EpubBook, ResourceLimits};
 use sepia_layout::{LayoutEngine, LayoutParams, discover_font_dir};
 use sepia_render::{ImageError, PageRenderer, decode_raster_downscaled, probe_image_dimensions};
 
-#[path = "../../../fixtures/epub.rs"]
+#[path = "support/epub.rs"]
 mod epub;
-#[path = "../../../fixtures/images.rs"]
+#[path = "support/images.rs"]
 mod images;
 use epub::{CONTAINER, write_archive};
 use images::{VECTOR_SVG, make_png};

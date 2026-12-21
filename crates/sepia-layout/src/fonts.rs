@@ -90,9 +90,15 @@ fn register_font_dir(collection: &mut Collection, dir: &Path) -> Vec<LoadedFontI
     loaded
 }
 
-/// Discovers `assets/fonts` starting from current directory or executable ancestors.
+/// Discovers `assets/fonts` next to the executable first (for installed bundles),
+/// then from the current directory and executable ancestors (for workspace runs).
 pub fn discover_font_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("assets/fonts"));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("assets/fonts"));
         for anc in cwd.ancestors().skip(1).take(4) {
@@ -100,7 +106,7 @@ pub fn discover_font_dir() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
+        for anc in exe.ancestors().skip(2).take(3) {
             candidates.push(anc.join("assets/fonts"));
         }
     }
