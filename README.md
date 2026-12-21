@@ -1,102 +1,97 @@
-# Sepia
+<p align="center">
+  <img src="./assets/icons/paper-wing-warm-gold.png" width="84" height="84" alt="Sepia" />
+</p>
 
-基于 Rust 和 CPUI 的桌面 EPUB 2/3 阅读器，支持目录跳转、图文排版、主题切换和阅读进度恢复。
+<h1 align="center">Sepia</h1>
 
-## 运行
+<p align="center">
+  轻量、零 GPU / 零 WebView 依赖的桌面 EPUB  阅读器，基于 Rust 与 <a href="https://cpui.io">CPUI</a> 构建。
+</p>
 
-安装 Rustup 和 Git LFS 后，在仓库根目录执行以下命令。Rustup 会自动选择项目指定的工具链。
+<p align="center">
+  <a href="https://github.com/MoteLab/sepia/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/MoteLab/sepia/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="./LICENSE-MIT"><img alt="License" src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue" /></a>
+  <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
+  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-555" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/MoteLab/sepia/releases/latest">下载最新版本</a> · <a href="#从源码构建">从源码构建</a> · <a href="https://github.com/MoteLab/sepia/issues">问题反馈</a>
+</p>
+
+## 特性
+
+- **原生轻量**：Rust + CPUI 原生渲染，无 GPU、Electron 或 WebView 依赖，空闲零轮询。
+- **中文横排**：支持中文标点禁则、中西文微距、两端对齐，单页 / 双页 / 连续滚动切换保持阅读位置。
+- **主题与字体**：内置暖纸、纸白、青绿、夜间四套主题，附带霞鹜文楷、Literata、JetBrains Mono。
+- **书架与工具**：本地 SQLite 书架与多窗口进度同步，支持两级 BLAKE3 文件识别、全文搜索、书签与脚注弹窗。
+- **安全与可控**：EPUB 按需解压与后台进度校准，内置资源安全上限，常驻缓存严格限制在 88 MiB 以内。
+
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/MoteLab/sepia/releases/latest) 下载预构建包（均附 `SHA256SUMS.txt`，内置完整字体与 OFL 许可）：
+
+- **Windows x64 安装版**（`Sepia-*-windows-x64-setup.exe`）：当前用户安装，支持 `.epub` 文件关联、中文路径直开与开始菜单快捷方式
+- **Windows x64 便携版**（`Sepia-*-windows-x64-portable.zip`）：解压即用，免安装
+- **Linux x64 / macOS arm64**（`Sepia-*-linux-x64.tar.gz` / `Sepia-*-macos-arm64.tar.gz`）：解压后直接运行 `sepia`
+
+## 从源码构建
+
+需要安装 [Rustup](https://rustup.rs)（自动选择 `rust-toolchain.toml` 锁定的工具链）和 [Git LFS](https://git-lfs.com)（用于拉取内置字体）：
 
 ```sh
 git lfs pull
 cargo run --locked
-cargo run --locked --release -- example.epub
+cargo run --locked --release -- book.epub
 ```
 
-不传文件时打开书架。可拖入 EPUB，点击「导入书籍」或按 `Ctrl+O` 选择本地文件导入书架。按 `Ctrl+K` 或 `Ctrl+F` 聚焦书架搜索框，输入书名或作者筛选，按 Esc 清空。书架支持按最近阅读、书名或作者排序。macOS 上用 ⌘ 代替 Ctrl。
+### 工作区结构
 
-点击书籍继续阅读，点击阅读器顶部的房屋图标返回书架。翻页或跳转后，卡片显示上次阅读的进度。右键点击书籍选择「从书架移除」，或用 `Tab` 聚焦书籍后按 `Delete`，原 EPUB、进度和书签都会保留。书架右下角可以打开设置。
+仅 `sepia-app` 直接依赖 CPUI，其余核心模块均可无窗口独立编译与测试：
 
-点击阅读器顶部的书签图标，在侧栏点击「＋」保存当前章节、原文位置和摘录。也可按 `Ctrl+D`（macOS 上为 `⌘D`）。点击书签可跳回原文，删除书签不影响阅读位置。
+| Crate | 职责 |
+| --- | --- |
+| `sepia-core` | 文档 IR、`BookSource`、阅读锚点与主题 |
+| `sepia-epub` | EPUB 2/3 解析、精选 CSS 映射与资源护栏 |
+| `sepia-layout` | 字体栈、文本塑形、中文断行与分页/滚动布局 |
+| `sepia-render` | 字形光栅化、图片/SVG 解码与 LRU 缓存 |
+| `sepia-storage` | SQLite 书库、文件指纹与原子配置 |
+| `sepia-app` | CPUI 桌面壳、书架/阅读界面与 Worker 调度 |
+| `xtask` | 依赖边界检查、回归测试、截图与性能基准 |
 
-书库、阅读位置和章节权重保存在应用本地数据目录的 `library.db`。首次使用书库时会在同一事务内导入旧版 `progress.json`，保留原文件。旧记录按原路径认领，第一次用新版打开后即可改名或移动文件。传入 `--progress-file target/demo-progress.json` 时使用独立的 JSON 试读记录，不启用书架和书签。崩溃日志保存在同一数据目录的 `logs/panic.log`。
-
-## 目录与设置
-
-点击左上角的侧栏图标或按 `Ctrl+B` 切换目录。展开时，当前章节或小节会高亮并滚入视野。点击目录顶部的文件夹图标打开 EPUB，取消选择后目录会保持展开。浏览其他条目后，点击右上角的定位图标可回到当前条目。按 Esc 也可收起目录。
-
-在「设置 → 外观 → 界面 → 目录遮盖」中可以选择目录展开时的正文布局。
-
-- 「原位遮盖」为默认方式。目录临时盖住左侧正文，字号、分页和阅读位置保持不变。选择章节或点击正文会收起目录。
-- 「调整正文区域」让目录与正文并排显示。正文随目录移动，途中保持原有换行和页码。若可用行宽改变，阅读器会按目标宽度预先分页，等目录到位、新页就绪后一起更新正文与页码。空间不足时会临时缩小页边距。跳转章节和点击正文翻页时，目录保持展开。
-
-点击右下角的齿轮或按 `Ctrl+,` 在当前窗口内打开设置。macOS 上用 `⌘B` 切换目录，用 `⌘,` 打开设置。可以在弹窗顶部搜索设置，按 Esc 先清空搜索。搜索为空时按 Esc、点击右上角的关闭按钮或点击遮罩都可关闭弹窗。改动过的选项旁会显示「恢复默认」，窄窗口下显示为「重置」。
-
-- 「外观」提供暖纸、纸白、青绿、夜间四种[阅读主题](docs/reading-themes.md)，默认为暖纸。「缩放比例」同时调整界面和正文，范围为 80% 至 150%，默认 100%。
-- 「排版」可以切换阅读模式、调整正文字号、行距、页边距与文字抗锯齿（默认灰度，提供实验性 1:1 LCD RGB/BGR 选项）。「限制行宽」默认开启，宽窗口下正文居中，每栏最多约 42 个全角字。关闭后使用页边距以内的全部宽度。
-- 「快捷键」列出目录、设置、新建窗口（`Ctrl+N`）、字号缩放（`Ctrl+= / - / 0`）、翻页（含 `Shift+Space` 上一页）和章节跳转的按键。书架卡片右键菜单支持「在新窗口打开」。
-
-「外观」下的状态栏和动态效果默认开启。阅读页的状态栏从底部滑入或淡出收起，正文、页码和目录滚动位置保持不变，齿轮始终在右下角。关闭动态效果后，设置弹窗、目录、状态栏和控件会直接切换到目标状态。
-
-系统标题栏默认关闭，可拖动顶部空白区域移动窗口，双击最大化或还原。开启后由桌面环境绘制边框和标题栏。
-
-设置即时生效，所有书籍共用。关闭设置弹窗或退出时，程序会合并改动，原子写入应用配置目录的 `config.toml`。若该文件不存在，会先读取旧版 `settings.json`。窗口尺寸和最大化状态单独保存在本地数据目录的 `window_state.toml`。
-
-## 阅读位置与多窗口
-
-首次打开旧书库时，程序会将 `library.db` 的结构从 v1 升级到 v2，保留旧阅读位置，并在下次翻页或跳转时记录进度百分比。只支持 v1 的旧版程序无法打开升级后的书库。
-
-打开书籍时，阅读器按文件大小和首尾各 64 KiB 的 BLAKE3 指纹预览进度。后台核实完整内容后，才会将新位置写入对应书籍。若快速匹配有误且尚未翻页，会自动切换到核实后的位置。相同内容的多个副本共享阅读记录。
-
-多窗口同时阅读时，以最近一次翻页或跳转为准。缩放、换主题、退出不会覆盖其他窗口的新进度。书库读写失败时，可点击「打开书籍」、按 `Ctrl+O` 或拖入 EPUB 直接阅读。若旧 JSON 损坏，先备份再修复，点击状态栏的「重试」即可重新导入并保存待写的位置。
-
-## 搜索与脚注
-
-按 `Ctrl+F`（macOS 上为 `⌘F`）或点击顶部的放大镜查找本书中的单个关键词。搜索按 Unicode 小写匹配，支持跨粗体、斜体和长段落分片。点击结果跳到原文，按 Esc 清除高亮或收起搜索栏。修改关键词或关闭搜索栏会取消旧查询。
-
-搜索在后台逐章进行，最多显示前 5000 处。若遇到解析失败或后台解压额度不足，结果栏会显示跳过的章节数。
-
-点击带下划线的脚注引用可查看注释，包括 EPUB 3 的 `noteref` 和常见数字标记。点击「返回正文」或按 Esc 关闭弹窗，阅读位置保持不变。
-
-## 阅读模式
-
-在「设置」的「排版」里选择单页、双页或连续滚动。切换模式、缩放和调整窗口后，阅读器会按原文位置恢复。双页按从左到右的顺序显示，每次翻一组。正文区宽度不足 600 个逻辑像素时临时显示单页，展开窗口后恢复双页。
-
-连续滚动支持鼠标滚轮和触控板。上下键按行移动，空格和 Page Down 向下滚动一屏并保留一行，Page Up 向上滚动。到达当前分片或章节的末尾后，继续滚动会进入下一段内容。Home 和 End 定位到本章开头和末尾。
-
-多章节书籍的进度先按 EPUB 中各章的未压缩大小估算，状态栏用「约」标识。首屏绘制后，阅读器在后台逐章统计正文字符数，完成后去掉「约」。进度可能随之变化，阅读位置保持不变。章节解析失败或后台解压额度不足时保留估算值。
-
-## 开发检查
-
-主图标使用[纸翼 · 暖金](assets/icons/paper-wing-warm-gold.png)。添加配色时，将带透明圆角的正方形 PNG 放入 `assets/icons/`，把 [build.rs](crates/sepia-app/build.rs) 中的 `ICON` 指向新文件。重新构建会生成窗口图标，Windows 构建还会把多尺寸图标嵌入 `sepia.exe`。
-
-`sepia-core` 定义文档模型和阅读进度，`sepia-epub` 解析书籍，`sepia-layout` 负责排版分页，`sepia-render` 绘制并缓存页面，`sepia-storage` 管理 SQLite 书库、文件指纹与配置写入，`sepia-app` 管理窗口和阅读交互。只有 `sepia-app` 直接依赖 CPUI。
+### 开发检查与回归
 
 ```sh
 cargo fmt --all --check
 cargo xtask check-deps
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+cargo test --workspace --locked --no-default-features
 ```
 
-关闭 SVG 的检查命令见 [Windows CI](.github/workflows/ci.yml)。
-
-## 性能基准
-
-`cargo xtask samples` 在 `target/samples` 生成测试书籍。`cargo xtask bench` 会重新生成样本并将 Release 基准结果写入 `target/epub-bench.txt`。`cargo xtask perf` 测量冷启动、首屏、空闲 CPU、书架/1080p/4K 常驻内存与发布体积。完整 v0.4 验收数据见 [v0.4 性能与体验验收报告](docs/v0.4-performance-report.md)。
-
-其中 `spine-1000.epub` 包含 1000 个独立章节，前半本有额外的 HTML 注释。以下命令检查首屏是否只解压当前章，以及校准后前 500 章是否占全书的 50%。
+回归测试、无头排版截图与性能基准：
 
 ```sh
-cargo xtask samples
-cargo test --locked -p sepia-app --bin sepia thousand_chapters -- --ignored --nocapture
+cargo xtask regress      # 六类 EPUB 样本全量回归（报告写入 target/v10-regression/report.md）
+cargo xtask snapshots    # 生成无头排版截图（输出至 target/snapshots/）
+cargo xtask bench        # 生成基准样本并运行无窗口 Release 基准
+cargo xtask perf         # 测量冷启动、首屏、空闲 CPU、常驻内存与发布体积
 ```
 
-单次无窗口测试用 `cargo run --locked --release -- --bench example.epub`，测量空窗启动时改用 `--empty-window`。
+### Windows 打包与验证
 
-## 翻页诊断
+在 Windows 上安装 [NSIS 3](https://nsis.sourceforge.io) 并拉取 Git LFS 字体后：
 
-将鼠标悬停在状态栏右侧的信息图标上，可查看阅读锚点、DPI、排版与光栅耗时以及缓存占用。生成样本后，运行离屏基准测量翻页和调整字号的延迟。
-
-```sh
-SEPIA_FRAME_LOG=1 cargo test --locked --release -p sepia-app --bin sepia frame_bench::input_to_paint -- --ignored --exact --nocapture
+```powershell
+cargo build --release --locked -p sepia-app --bin sepia
+.\packaging\windows\package.ps1
+.\packaging\windows\verify.ps1
 ```
+
+产物输出至 `dist/`，包含 NSIS 安装包、便携 ZIP 与 `SHA256SUMS.txt`。
+
+## 开源许可
+
+Sepia 本身采用 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) 双重许可开源。
