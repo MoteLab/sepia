@@ -11,7 +11,6 @@ CREATE TABLE books (
 );
 CREATE INDEX books_path ON books(path);
 CREATE INDEX books_quick ON books(quick_hash);
-CREATE INDEX books_shelf_order ON books(on_shelf, last_opened_at DESC, id DESC);
 -- Only imported progress lacks a verified identity. A path can subsequently
 -- refer to any number of different editions, each retaining its own state.
 CREATE UNIQUE INDEX legacy_path ON books(path) WHERE full_hash IS NULL;

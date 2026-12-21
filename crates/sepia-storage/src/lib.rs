@@ -115,14 +115,21 @@ impl Library {
                 if previous < 2 {
                     // An anchor alone doesn't identify the old pagination or chapter weights.
                     tx.execute_batch(
-                        "ALTER TABLE reading_state ADD COLUMN progress REAL CHECK(progress BETWEEN 0 AND 1);
-                         CREATE INDEX IF NOT EXISTS books_shelf_order ON books(on_shelf, last_opened_at DESC, id DESC);",
+                        "ALTER TABLE reading_state ADD COLUMN progress REAL CHECK(progress BETWEEN 0 AND 1);",
                     )?;
                     tx.pragma_update(None, "user_version", SCHEMA)?;
                 }
                 tx.commit()
             }).map_err(io::Error::other)?;
         }
+        // Libraries already at v2 may predate the shelf index.
+        retry(|| {
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS books_shelf_order
+                 ON books(on_shelf, last_opened_at DESC, id DESC);",
+            )
+        })
+        .map_err(io::Error::other)?;
         Ok(Self {
             db,
             session: format!("{}-{}", std::process::id(), interaction_time()),
