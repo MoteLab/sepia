@@ -2564,6 +2564,7 @@ name = "sepia-epub"
 version = "1.0.0"
 dependencies = [
  "cssparser",
+ "hashlink",
  "html5ever",
  "roxmltree",
  "sepia-core",

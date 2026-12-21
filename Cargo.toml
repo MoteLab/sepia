@@ -46,6 +46,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 roxmltree = "0.21"
 html5ever = "0.40"
 cssparser = "0.38"
+hashlink = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"] }
 directories = "6"

@@ -192,6 +192,32 @@ pub struct StyleSheet {
 }
 
 impl StyleSheet {
+    /// Estimated resident size, including the allocations owned by selector
+    /// parts and the separate keys and match lists in each lookup table.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>()
+            + self.selectors.capacity() * size_of::<IndexedSelector>()
+            + self.universal.capacity() * size_of::<usize>();
+        for entry in &self.selectors {
+            let selector = &entry.selector;
+            bytes += selector.parts.capacity() * size_of::<CompoundSelector>()
+                + selector.combinators.capacity() * size_of::<Combinator>();
+            for part in &selector.parts {
+                bytes += part.tag.as_ref().map_or(0, String::capacity)
+                    + part.id.as_ref().map_or(0, String::capacity)
+                    + part.classes.capacity() * size_of::<String>()
+                    + part.classes.iter().map(String::capacity).sum::<usize>();
+            }
+        }
+        for index in [&self.by_id, &self.by_class, &self.by_tag] {
+            bytes += index.capacity() * size_of::<(String, Vec<usize>)>();
+            for (key, bucket) in index {
+                bytes += key.capacity() + bucket.capacity() * size_of::<usize>();
+            }
+        }
+        bytes
+    }
+
     pub fn is_empty(&self) -> bool {
         self.selectors.is_empty()
     }

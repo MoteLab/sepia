@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sepia_core::{
     BlockKind, BlockSpacing, BlockStyle, BookError, ChapterDoc, ImageBlockData, InlineSpan,
@@ -9,10 +8,9 @@ use sepia_core::{
 
 use crate::archive::EpubArchive;
 use crate::css::{CssProps, StyleSheet, compute_cascade};
+use crate::css_cache::StylesheetCache;
 use crate::dom::{DomTree, NodeData, NodeId, parse_html};
 use crate::limits::{ResourceLimits, resolve_relative_href};
-
-pub(crate) type StylesheetCache = Mutex<HashMap<String, Arc<StyleSheet>>>;
 
 /// Converts an XHTML/HTML chapter byte slice into a normalized `ChapterDoc` IR.
 /// Applies linked & inline CSS semantic whitelist, enforces DOM depth/node/text limits,
@@ -78,10 +76,7 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
                             && let Some(raw_href) = node.attr("href")
                             && let Ok((css_path, _)) = resolve_relative_href(spine_href, raw_href)
                         {
-                            let cached = css_cache
-                                .and_then(|c| c.lock().ok())
-                                .and_then(|map| map.get(&css_path).cloned());
-                            if let Some(sheet) = cached {
+                            if let Some(sheet) = css_cache.and_then(|cache| cache.get(&css_path)) {
                                 if !sheet.is_empty() {
                                     layers.push(SheetLayer::Shared(sheet));
                                 }
@@ -110,11 +105,10 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
                             let mut parsed = StyleSheet::default();
                             parsed.parse_append(&css_text);
                             let shared = Arc::new(parsed);
-                            if let Some(cache) = css_cache
-                                && let Ok(mut map) = cache.lock()
-                            {
-                                map.insert(css_path, Arc::clone(&shared));
-                            }
+                            let shared = match css_cache {
+                                Some(cache) => cache.insert(css_path, shared),
+                                None => shared,
+                            };
                             if !shared.is_empty() {
                                 layers.push(SheetLayer::Shared(shared));
                             }
