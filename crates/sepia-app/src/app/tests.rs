@@ -3099,3 +3099,60 @@ fn subpixel_mode_change_only_repaints_without_relayout() {
     }
     assert_eq!(app.session.gens.paint, prev.paint + 3);
 }
+
+#[test]
+fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
+    let (mut app, _wakes) = reader((900, 620));
+    app.set_theme(ThemeKind::Day);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+
+    app.scroll_by(40.0);
+    let gray = request(&mut app);
+    let offset_before = gray.scroll.unwrap().offset;
+    assert!(offset_before > 0);
+    let gray_rgba = gray.rgba.clone();
+    app.apply_result(gray);
+
+    app.set_subpixel_mode(SubpixelMode::LcdRgb);
+    let rgb = request(&mut app);
+    assert!(rgb.layout_reused);
+    assert!(!rgb.from_cache);
+    assert_eq!(rgb.scroll.unwrap().offset, offset_before);
+    assert!(rgb.rgba != gray_rgba);
+    let rgb_rgba = rgb.rgba.clone();
+    app.apply_result(rgb);
+
+    // Subsequent scrolling reuses the refreshed LCD RGB framebuffer instead of stale Grayscale rows.
+    app.scroll_by(16.0);
+    let scrolled_rgb = request(&mut app);
+    let offset_after = scrolled_rgb.scroll.unwrap().offset;
+    assert!(offset_after > offset_before);
+    let scrolled_rgb_rgba = scrolled_rgb.rgba.clone();
+    app.apply_result(scrolled_rgb);
+
+    app.set_subpixel_mode(SubpixelMode::LcdBgr);
+    let bgr = request(&mut app);
+    assert!(bgr.layout_reused);
+    assert_eq!(bgr.scroll.unwrap().offset, offset_after);
+    assert!(bgr.rgba != scrolled_rgb_rgba);
+    app.apply_result(bgr);
+
+    app.set_subpixel_mode(SubpixelMode::LcdRgb);
+    let fresh_rgb = request(&mut app);
+    assert_eq!(fresh_rgb.scroll.unwrap().offset, offset_after);
+    assert!(fresh_rgb.rgba == scrolled_rgb_rgba);
+    app.apply_result(fresh_rgb);
+
+    app.set_subpixel_mode(SubpixelMode::Grayscale);
+    let back_gray = request(&mut app);
+    assert_eq!(back_gray.scroll.unwrap().offset, offset_after);
+    assert!(back_gray.rgba != scrolled_rgb_rgba);
+    app.apply_result(back_gray);
+
+    app.scroll_by(-16.0);
+    let back_origin = request(&mut app);
+    assert_eq!(back_origin.scroll.unwrap().offset, offset_before);
+    assert!(back_origin.rgba == gray_rgba);
+    assert!(back_origin.rgba != rgb_rgba);
+}

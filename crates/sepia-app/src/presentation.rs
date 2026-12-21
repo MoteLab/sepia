@@ -101,6 +101,7 @@ pub struct ScrollMap {
 
 struct ScrollFrame {
     offset: u32,
+    paint_generation: u64,
     palette: ThemePalette,
     rgba: Arc<[u8]>,
 }
@@ -250,6 +251,7 @@ impl ScrollMap {
         chapter: &ChapterLayout,
         pos: ScrollPosition,
         palette: ThemePalette,
+        paint_generation: u64,
         mut page: impl FnMut(usize) -> Option<RenderedPage>,
     ) -> Option<RenderedPage> {
         let start = Instant::now();
@@ -260,7 +262,10 @@ impl ScrollMap {
         pixels.extend(palette.bg.repeat(width as usize * self.margin as usize));
         let mut from_cache = true;
         let end = pos.offset.saturating_add(self.visible);
-        let previous = self.previous.as_ref().filter(|p| p.palette == palette);
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|p| p.paint_generation == paint_generation && p.palette == palette);
         for index in self.page_at(pos.offset)..self.starts.len() - 1 {
             let top = self.starts[index];
             if top >= end {
@@ -289,6 +294,7 @@ impl ScrollMap {
         let rgba: Arc<[u8]> = pixels.into();
         self.previous = Some(ScrollFrame {
             offset: pos.offset,
+            paint_generation,
             palette,
             rgba: rgba.clone(),
         });

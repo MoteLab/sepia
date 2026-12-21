@@ -470,7 +470,9 @@ pub fn spawn_render_worker(
                     )
                 };
                 let rendered = if let (Some(map), Some(pos)) = (map, scroll) {
-                    let Some(view) = map.render(chapter, pos, req.palette, &mut render) else {
+                    let Some(view) =
+                        map.render(chapter, pos, req.palette, req.paint_generation, &mut render)
+                    else {
                         continue;
                     };
                     view
