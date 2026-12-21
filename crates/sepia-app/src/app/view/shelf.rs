@@ -19,6 +19,7 @@ use crate::app::{
 use card::{BookAction, CARD_PAD};
 
 const SORTS: [&str; 3] = ["最近阅读", "按书名", "按作者"];
+const MAX_CACHED_COVERS: usize = 64;
 
 enum PendingUpdate {
     Load(Receiver<Vec<ShelfBook>>),
@@ -60,7 +61,8 @@ pub(crate) struct Shelf {
     query: String,
     sort: usize,
     filtered: Vec<usize>,
-    covers: HashMap<LibraryId, Option<Bitmap>>,
+    covers: HashMap<LibraryId, (Option<Bitmap>, u64)>,
+    cover_tick: u64,
     pending: HashMap<LibraryId, Receiver<Option<Bitmap>>>,
 }
 
@@ -134,7 +136,8 @@ impl Shelf {
         }
         self.pending.retain(|&id, rx| {
             if let Ok(cover) = rx.try_recv() {
-                self.covers.insert(id, cover);
+                self.cover_tick += 1;
+                self.covers.insert(id, (cover, self.cover_tick));
                 false
             } else {
                 true
@@ -343,7 +346,14 @@ impl Shelf {
                                     {
                                         self.pending.insert(book.id, client.cover(book));
                                     }
-                                    let cover = self.covers.get(&book.id).and_then(Option::as_ref);
+                                    let cover =
+                                        if let Some((bmp, used)) = self.covers.get_mut(&book.id) {
+                                            self.cover_tick += 1;
+                                            *used = self.cover_tick;
+                                            bmp.as_ref()
+                                        } else {
+                                            None
+                                        };
                                     let action =
                                         ui.key(book.id, |ui| layout.book_card(ui, book, cover));
                                     match action {
@@ -361,8 +371,21 @@ impl Shelf {
                     });
             },
         );
-        self.covers.retain(|id, _| visible.contains(id));
+        if self.covers.len() > MAX_CACHED_COVERS {
+            let mut evictable: Vec<(u64, LibraryId)> = self
+                .covers
+                .iter()
+                .filter(|(id, _)| !visible.contains(id))
+                .map(|(&id, &(_, used))| (used, id))
+                .collect();
+            evictable.sort_unstable_by_key(|&(used, _)| used);
+            let to_drop = self.covers.len().saturating_sub(MAX_CACHED_COVERS);
+            for (_, id) in evictable.into_iter().take(to_drop) {
+                self.covers.remove(&id);
+            }
+        }
         if let Some(id) = remove {
+            self.covers.remove(&id);
             self.refresh(client, Some(id));
             return None;
         }

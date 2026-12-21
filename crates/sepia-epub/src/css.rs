@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, ParseError, Parser, ParserState,
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
@@ -170,56 +172,168 @@ struct CssRule {
     order: usize,
 }
 
+#[derive(Debug, Clone)]
+struct IndexedSelector {
+    selector: ComplexSelector,
+    props: CssProps,
+    order: usize,
+}
+
+pub(crate) type MatchedRule<'a> = ((u32, u32, u32), (usize, usize), &'a CssProps);
+
 #[derive(Debug, Default)]
 pub struct StyleSheet {
-    rules: Vec<CssRule>,
+    selectors: Vec<IndexedSelector>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+    next_order: usize,
 }
 
 impl StyleSheet {
+    pub fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
+    }
+
     pub fn parse_append(&mut self, css: &str) {
         let mut parser = Parser::new(css);
         let mut rule_parser = TopLevelParser {
-            next_order: self.rules.len(),
+            next_order: self.next_order,
         };
         for item in StyleSheetParser::new(&mut parser, &mut rule_parser) {
             if let Ok(rule) = item
                 && !rule.selectors.is_empty()
+                && rule.props != CssProps::default()
             {
-                self.rules.push(rule);
+                for sel in rule.selectors {
+                    let Some(last) = sel.parts.last() else {
+                        continue;
+                    };
+                    let idx = self.selectors.len();
+                    if let Some(id) = &last.id {
+                        self.by_id.entry(id.clone()).or_default().push(idx);
+                    } else if let Some(cls) = last.classes.first() {
+                        self.by_class.entry(cls.clone()).or_default().push(idx);
+                    } else if let Some(tag) = &last.tag {
+                        self.by_tag.entry(tag.clone()).or_default().push(idx);
+                    } else {
+                        self.universal.push(idx);
+                    }
+                    self.selectors.push(IndexedSelector {
+                        selector: sel,
+                        props: rule.props,
+                        order: rule.order,
+                    });
+                }
             }
+        }
+        self.next_order = rule_parser.next_order;
+    }
+
+    /// Collects matching rules from this sheet into `(first, overflow)` with zero heap
+    /// allocation when 0 or 1 selectors match.
+    pub(crate) fn collect_matches<'a>(
+        &'a self,
+        dom: &DomTree,
+        node_id: NodeId,
+        sheet_rank: usize,
+        first: &mut Option<MatchedRule<'a>>,
+        overflow: &mut Vec<MatchedRule<'a>>,
+    ) {
+        if self.selectors.is_empty() {
+            return;
+        }
+        let node = dom.node(node_id);
+        let Some(tag_name) = node.tag_name() else {
+            return;
+        };
+
+        let mut check_bucket = |bucket: &[usize]| {
+            for &idx in bucket {
+                let entry = &self.selectors[idx];
+                if entry.selector.matches(dom, node_id) {
+                    let hit = (
+                        entry.selector.specificity,
+                        (sheet_rank, entry.order),
+                        &entry.props,
+                    );
+                    if overflow.is_empty() {
+                        if let Some(prev) = first.take() {
+                            overflow.push(prev);
+                            overflow.push(hit);
+                        } else {
+                            *first = Some(hit);
+                        }
+                    } else {
+                        overflow.push(hit);
+                    }
+                }
+            }
+        };
+
+        if !self.by_id.is_empty()
+            && let Some(id) = node.id()
+            && let Some(bucket) = self.by_id.get(id)
+        {
+            check_bucket(bucket);
+        }
+        if !self.by_class.is_empty() {
+            for cls in node.classes() {
+                if let Some(bucket) = self.by_class.get(cls) {
+                    check_bucket(bucket);
+                }
+            }
+        }
+        if !self.by_tag.is_empty() {
+            if let Some(bucket) = self.by_tag.get(tag_name) {
+                check_bucket(bucket);
+            } else if tag_name.bytes().any(|b| b.is_ascii_uppercase())
+                && let Some(bucket) = self.by_tag.get(&tag_name.to_ascii_lowercase())
+            {
+                check_bucket(bucket);
+            }
+        }
+        if !self.universal.is_empty() {
+            check_bucket(&self.universal);
         }
     }
 
     /// Computes matched CSS properties for `node_id` from all stylesheet rules plus inline `style`.
     pub fn compute_node_props(&self, dom: &DomTree, node_id: NodeId) -> CssProps {
-        let mut matched: Vec<((u32, u32, u32), usize, &CssProps)> = Vec::new();
-        for rule in &self.rules {
-            let mut best_spec: Option<(u32, u32, u32)> = None;
-            for sel in &rule.selectors {
-                if sel.matches(dom, node_id) {
-                    best_spec = Some(best_spec.map_or(sel.specificity, |b| b.max(sel.specificity)));
-                }
-            }
-            if let Some(spec) = best_spec {
-                matched.push((spec, rule.order, &rule.props));
-            }
-        }
-        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        compute_cascade(&[self], dom, node_id)
+    }
+}
 
+/// Computes matched CSS properties across an ordered cascade of stylesheets plus inline `style`.
+pub(crate) fn compute_cascade(sheets: &[&StyleSheet], dom: &DomTree, node_id: NodeId) -> CssProps {
+    let mut first = None;
+    let mut overflow = Vec::new();
+    for (rank, sheet) in sheets.iter().enumerate() {
+        sheet.collect_matches(dom, node_id, rank, &mut first, &mut overflow);
+    }
+
+    let mut props = if !overflow.is_empty() {
+        overflow.sort_unstable_by_key(|(spec, order, _)| (*spec, *order));
         let mut props = CssProps::default();
-        for (_, _, rule_props) in matched {
+        for (_, _, rule_props) in overflow {
             props.apply_from(rule_props);
         }
-
-        if let Some(inline) = dom.node(node_id).attr("style")
-            && !inline.trim().is_empty()
-        {
-            let inline_props = parse_inline_style(inline);
-            props.apply_from(&inline_props);
-        }
-
         props
+    } else if let Some((_, _, rule_props)) = first {
+        *rule_props
+    } else {
+        CssProps::default()
+    };
+
+    if let Some(inline) = dom.node(node_id).attr("style")
+        && !inline.trim().is_empty()
+    {
+        let inline_props = parse_inline_style(inline);
+        props.apply_from(&inline_props);
     }
+
+    props
 }
 
 pub fn parse_inline_style(style_attr: &str) -> CssProps {

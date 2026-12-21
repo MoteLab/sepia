@@ -42,8 +42,31 @@ pub fn read_bounded<R: Read>(
     max_total: u64,
     context: &str,
 ) -> Result<Vec<u8>, BookError> {
+    read_bounded_with_hint(
+        reader,
+        single_limit,
+        kind,
+        session_decompressed,
+        max_total,
+        context,
+        0,
+    )
+}
+
+pub(crate) fn read_bounded_with_hint<R: Read>(
+    reader: R,
+    single_limit: u64,
+    kind: ResourceLimitKind,
+    session_decompressed: &AtomicU64,
+    max_total: u64,
+    context: &str,
+    size_hint: usize,
+) -> Result<Vec<u8>, BookError> {
     let mut limited = reader.take(single_limit.saturating_add(1));
-    let mut out = Vec::new();
+    let cap = size_hint
+        .min(single_limit.min(usize::MAX as u64) as usize)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
     let mut chunk = [0u8; 16 * 1024];
 
     loop {

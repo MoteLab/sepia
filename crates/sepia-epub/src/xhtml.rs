@@ -1,12 +1,18 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use sepia_core::{
     BlockKind, BlockSpacing, BlockStyle, BookError, ChapterDoc, ImageBlockData, InlineSpan,
     InlineStyle, ResourceLimitKind, TextAlign, TextBlock, has_cjk,
 };
 
 use crate::archive::EpubArchive;
-use crate::css::{CssProps, StyleSheet};
+use crate::css::{CssProps, StyleSheet, compute_cascade};
 use crate::dom::{DomTree, NodeData, NodeId, parse_html};
 use crate::limits::{ResourceLimits, resolve_relative_href};
+
+pub(crate) type StylesheetCache = Mutex<HashMap<String, Arc<StyleSheet>>>;
 
 /// Converts an XHTML/HTML chapter byte slice into a normalized `ChapterDoc` IR.
 /// Applies linked & inline CSS semantic whitelist, enforces DOM depth/node/text limits,
@@ -19,10 +25,33 @@ pub fn parse_xhtml_chapter(
     archive: &EpubArchive,
     limits: ResourceLimits,
 ) -> Result<ChapterDoc, BookError> {
+    parse_xhtml_chapter_with_css_cache(
+        spine_href,
+        fallback_title,
+        html_bytes,
+        archive,
+        limits,
+        None,
+    )
+}
+
+pub(crate) fn parse_xhtml_chapter_with_css_cache(
+    spine_href: &str,
+    fallback_title: &str,
+    html_bytes: &[u8],
+    archive: &EpubArchive,
+    limits: ResourceLimits,
+    css_cache: Option<&StylesheetCache>,
+) -> Result<ChapterDoc, BookError> {
     let html = decode_utf8_with_bom(html_bytes);
     let dom = parse_html(&html, limits, spine_href)?;
 
-    let mut stylesheet = StyleSheet::default();
+    enum SheetLayer {
+        Shared(Arc<StyleSheet>),
+        Inline(StyleSheet),
+    }
+
+    let mut layers: Vec<SheetLayer> = Vec::new();
     let mut doc_title = String::new();
     let mut body_id: Option<NodeId> = None;
 
@@ -49,6 +78,15 @@ pub fn parse_xhtml_chapter(
                             && let Some(raw_href) = node.attr("href")
                             && let Ok((css_path, _)) = resolve_relative_href(spine_href, raw_href)
                         {
+                            let cached = css_cache
+                                .and_then(|c| c.lock().ok())
+                                .and_then(|map| map.get(&css_path).cloned());
+                            if let Some(sheet) = cached {
+                                if !sheet.is_empty() {
+                                    layers.push(SheetLayer::Shared(sheet));
+                                }
+                                continue;
+                            }
                             // Missing CSS is optional. A budget-limited preview must
                             // never cache an unstyled version of a readable chapter.
                             let css_bytes = match archive.read_resource_with_budget(
@@ -69,7 +107,17 @@ pub fn parse_xhtml_chapter(
                                 Err(_) => continue,
                             };
                             let css_text = decode_utf8_with_bom(&css_bytes);
-                            stylesheet.parse_append(&css_text);
+                            let mut parsed = StyleSheet::default();
+                            parsed.parse_append(&css_text);
+                            let shared = Arc::new(parsed);
+                            if let Some(cache) = css_cache
+                                && let Ok(mut map) = cache.lock()
+                            {
+                                map.insert(css_path, Arc::clone(&shared));
+                            }
+                            if !shared.is_empty() {
+                                layers.push(SheetLayer::Shared(shared));
+                            }
                         }
                         continue;
                     }
@@ -89,7 +137,15 @@ pub fn parse_xhtml_chapter(
                             .strip_prefix("<![CDATA[")
                             .and_then(|s| s.strip_suffix("]]>"))
                             .unwrap_or(css);
-                        stylesheet.parse_append(css);
+                        if let Some(SheetLayer::Inline(inline)) = layers.last_mut() {
+                            inline.parse_append(css);
+                        } else {
+                            let mut inline = StyleSheet::default();
+                            inline.parse_append(css);
+                            if !inline.is_empty() {
+                                layers.push(SheetLayer::Inline(inline));
+                            }
+                        }
                         continue;
                     }
                     "body" if body_id.is_none() => {
@@ -115,10 +171,18 @@ pub fn parse_xhtml_chapter(
         }
     }
 
+    let sheets: Vec<&StyleSheet> = layers
+        .iter()
+        .map(|layer| match layer {
+            SheetLayer::Shared(s) => s.as_ref(),
+            SheetLayer::Inline(s) => s,
+        })
+        .collect();
+
     let root = body_id.unwrap_or(dom.document);
     let mut converter = ChapterConverter {
         dom: &dom,
-        stylesheet: &stylesheet,
+        sheets: &sheets,
         spine_href,
         // A caller can tighten the nesting limit, but cannot grow the thread stack.
         max_depth: limits
@@ -195,7 +259,7 @@ struct InheritedContext {
 
 struct ChapterConverter<'a> {
     dom: &'a DomTree,
-    stylesheet: &'a StyleSheet,
+    sheets: &'a [&'a StyleSheet],
     spine_href: &'a str,
     max_depth: usize,
     blocks: Vec<TextBlock>,
@@ -212,7 +276,7 @@ impl<'a> ChapterConverter<'a> {
     }
 
     fn walk_children(&mut self, children: &[NodeId], ctx: InheritedContext) {
-        let mut pending_inline: Vec<NodeId> = Vec::new();
+        let mut pending_inline: Vec<(NodeId, Option<CssProps>)> = Vec::new();
         let mut ordered_counter: u32 = 0;
 
         for &child_id in children {
@@ -221,7 +285,7 @@ impl<'a> ChapterConverter<'a> {
                 NodeData::Comment => continue,
                 NodeData::Text(t) => {
                     if !t.trim().is_empty() || !pending_inline.is_empty() {
-                        pending_inline.push(child_id);
+                        pending_inline.push((child_id, None));
                     }
                 }
                 NodeData::Element { name, .. } => {
@@ -232,7 +296,7 @@ impl<'a> ChapterConverter<'a> {
                     if tag == "li" {
                         ordered_counter += 1;
                     }
-                    let css = self.stylesheet.compute_node_props(self.dom, child_id);
+                    let css = compute_cascade(self.sheets, self.dom, child_id);
                     if css.display_none == Some(true) {
                         continue;
                     }
@@ -254,7 +318,7 @@ impl<'a> ChapterConverter<'a> {
                             css.page_break_before == Some(true),
                         );
                     } else {
-                        pending_inline.push(child_id);
+                        pending_inline.push((child_id, Some(css)));
                     }
                 }
                 NodeData::Document => {}
@@ -642,13 +706,13 @@ impl<'a> ChapterConverter<'a> {
         if !has_vector_shapes { image_href } else { None }
     }
 
-    fn flush_inline_group(&mut self, nodes: &[NodeId], ctx: InheritedContext) {
+    fn flush_inline_group(&mut self, nodes: &[(NodeId, Option<CssProps>)], ctx: InheritedContext) {
         let kind = if ctx.in_blockquote {
             BlockKind::BlockQuote
         } else {
             BlockKind::Paragraph
         };
-        self.emit_inline_nodes(nodes, kind, CssProps::default(), ctx);
+        self.emit_inline_items(nodes, kind, CssProps::default(), ctx);
     }
 
     fn emit_inline_block(
@@ -670,7 +734,7 @@ impl<'a> ChapterConverter<'a> {
     ) {
         let mut builder = InlineBuilder {
             dom: self.dom,
-            stylesheet: self.stylesheet,
+            sheets: self.sheets,
             spine_href: self.spine_href,
             max_depth: self.max_depth,
             text: String::new(),
@@ -680,8 +744,42 @@ impl<'a> ChapterConverter<'a> {
         };
 
         for &root in roots {
-            builder.visit(root, ctx.inline_style, None, ctx.depth + 1);
+            builder.visit(root, None, ctx.inline_style, None, ctx.depth + 1);
         }
+        self.finish_inline_builder(builder, kind, css, ctx);
+    }
+
+    fn emit_inline_items(
+        &mut self,
+        roots: &[(NodeId, Option<CssProps>)],
+        kind: BlockKind,
+        css: CssProps,
+        ctx: InheritedContext,
+    ) {
+        let mut builder = InlineBuilder {
+            dom: self.dom,
+            sheets: self.sheets,
+            spine_href: self.spine_href,
+            max_depth: self.max_depth,
+            text: String::new(),
+            spans: Vec::new(),
+            anchor_ids: Vec::new(),
+            trailing_space: true,
+        };
+
+        for &(root, precomputed) in roots {
+            builder.visit(root, precomputed, ctx.inline_style, None, ctx.depth + 1);
+        }
+        self.finish_inline_builder(builder, kind, css, ctx);
+    }
+
+    fn finish_inline_builder(
+        &mut self,
+        mut builder: InlineBuilder<'a>,
+        kind: BlockKind,
+        css: CssProps,
+        ctx: InheritedContext,
+    ) {
         builder.trim_trailing_whitespace();
 
         if builder.text.is_empty() && builder.spans.is_empty() {
@@ -819,7 +917,7 @@ struct ActiveLink {
 
 struct InlineBuilder<'a> {
     dom: &'a DomTree,
-    stylesheet: &'a StyleSheet,
+    sheets: &'a [&'a StyleSheet],
     spine_href: &'a str,
     max_depth: usize,
     text: String,
@@ -832,6 +930,7 @@ impl<'a> InlineBuilder<'a> {
     fn visit(
         &mut self,
         node_id: NodeId,
+        precomputed_css: Option<CssProps>,
         parent_style: InlineStyle,
         parent_link: Option<&ActiveLink>,
         depth: usize,
@@ -853,7 +952,8 @@ impl<'a> InlineBuilder<'a> {
                 if is_ignored_tag(tag) {
                     return;
                 }
-                let css = self.stylesheet.compute_node_props(self.dom, node_id);
+                let css = precomputed_css
+                    .unwrap_or_else(|| compute_cascade(self.sheets, self.dom, node_id));
                 if css.display_none == Some(true) {
                     return;
                 }
@@ -929,7 +1029,7 @@ impl<'a> InlineBuilder<'a> {
 
                 let active_link = local_link.as_ref().or(parent_link);
                 for &child_id in &node.children {
-                    self.visit(child_id, style, active_link, depth + 1);
+                    self.visit(child_id, None, style, active_link, depth + 1);
                 }
             }
         }
@@ -1160,7 +1260,7 @@ fn collapse_inline_ws(raw: &str) -> String {
     out
 }
 
-fn decode_utf8_with_bom(bytes: &[u8]) -> String {
+fn decode_utf8_with_bom(bytes: &[u8]) -> Cow<'_, str> {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8_lossy(stripped).into_owned()
+    String::from_utf8_lossy(stripped)
 }

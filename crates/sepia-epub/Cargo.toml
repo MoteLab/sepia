@@ -13,4 +13,3 @@ zip.workspace = true
 roxmltree.workspace = true
 html5ever.workspace = true
 cssparser.workspace = true
-unicode-segmentation.workspace = true

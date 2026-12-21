@@ -545,18 +545,16 @@ impl ChapterDoc {
     /// Builds an enriched `ReadingAnchor` with `element_id` and normalized UTF-8 grapheme `context`
     /// starting at `(block_index, byte_offset)` (seamlessly crossing sub-chunk boundaries).
     pub fn anchor_at(&self, block_index: u32, byte_offset: u32) -> ReadingAnchor {
-        let chunks: Vec<&TextBlock> = self
-            .blocks
-            .iter()
-            .filter(|b| b.block_index == block_index)
-            .collect();
+        let start = self.blocks.partition_point(|b| b.block_index < block_index);
+        let end = start + self.blocks[start..].partition_point(|b| b.block_index == block_index);
+        let chunks = &self.blocks[start..end];
         if chunks.is_empty() {
             return ReadingAnchor::at(&self.spine_href, block_index, byte_offset);
         }
 
         let mut element_id = chunks.first().and_then(|b| b.element_id.clone());
         // If an inline anchor_id is right at or before byte_offset inside this block, keep block id unless exact match.
-        for chunk in &chunks {
+        for chunk in chunks {
             for (id, local_off) in &chunk.anchor_ids {
                 if chunk.base_byte_offset + *local_off == byte_offset {
                     element_id = Some(id.clone());
@@ -570,7 +568,7 @@ impl ChapterDoc {
         let mut snapped_offset = byte_offset;
         let mut found_start = false;
 
-        for chunk in &chunks {
+        for chunk in chunks {
             let chunk_start = chunk.base_byte_offset;
             let chunk_end = chunk_start + chunk.text.len() as u32;
             if !found_start {
@@ -680,11 +678,9 @@ impl ChapterDoc {
     }
 
     fn inspect_position(&self, block_index: u32, byte_offset: u32) -> Option<(u32, u32, String)> {
-        let chunks: Vec<&TextBlock> = self
-            .blocks
-            .iter()
-            .filter(|b| b.block_index == block_index)
-            .collect();
+        let start = self.blocks.partition_point(|b| b.block_index < block_index);
+        let end = start + self.blocks[start..].partition_point(|b| b.block_index == block_index);
+        let chunks = &self.blocks[start..end];
         if chunks.is_empty() {
             return None;
         }
@@ -711,15 +707,18 @@ impl ChapterDoc {
     }
 
     fn find_context_in_block(&self, block_index: u32, ctx: &str) -> Option<u32> {
+        let start = self.blocks.partition_point(|b| b.block_index < block_index);
+        let end = start + self.blocks[start..].partition_point(|b| b.block_index == block_index);
+        let chunks = &self.blocks[start..end];
+        let base = chunks.first()?.base_byte_offset;
+        if chunks.len() == 1 {
+            let found = chunks[0].text.find(ctx)?;
+            return Some(base + snap_to_grapheme_boundary(&chunks[0].text, found) as u32);
+        }
         let mut full = String::new();
-        let mut base = None;
-        for chunk in self.blocks.iter().filter(|b| b.block_index == block_index) {
-            if base.is_none() {
-                base = Some(chunk.base_byte_offset);
-            }
+        for chunk in chunks {
             full.push_str(&chunk.text);
         }
-        let base = base?;
         let found = full.find(ctx)?;
         Some(base + snap_to_grapheme_boundary(&full, found) as u32)
     }

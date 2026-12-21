@@ -194,30 +194,50 @@ fn clamp_range(range: &std::ops::Range<u32>, text: &str) -> std::ops::Range<usiz
     s..e
 }
 
-fn ascii_latin_runs(text: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = text.as_bytes();
-    let mut ranges = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric()
-                    || matches!(bytes[i], b'.' | b'-' | b'_' | b'/' | b':' | b'%' | b'+'))
-            {
+struct AsciiLatinRuns<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Iterator for AsciiLatinRuns<'_> {
+    type Item = std::ops::Range<usize>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'.' | b'-' | b'_' | b'/' | b':' | b'%' | b'+'))
+                {
+                    i += 1;
+                }
+                let mut end = i;
+                while end > start
+                    && !bytes[end - 1].is_ascii_alphanumeric()
+                    && bytes[end - 1] != b'%'
+                {
+                    end -= 1;
+                }
+                self.pos = i;
+                if end > start {
+                    return Some(start..end);
+                }
+            } else {
                 i += 1;
             }
-            let mut end = i;
-            while end > start && !bytes[end - 1].is_ascii_alphanumeric() && bytes[end - 1] != b'%' {
-                end -= 1;
-            }
-            if end > start {
-                ranges.push(start..end);
-            }
-        } else {
-            i += 1;
         }
+        self.pos = i;
+        None
     }
-    ranges
+}
+
+fn ascii_latin_runs(text: &str) -> AsciiLatinRuns<'_> {
+    AsciiLatinRuns {
+        bytes: text.as_bytes(),
+        pos: 0,
+    }
 }

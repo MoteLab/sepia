@@ -21,13 +21,14 @@ use archive::EpubArchive;
 use limits::resolve_relative_href;
 use opf::{ManifestItem, parse_container_xml, parse_opf};
 use toc::{fallback_toc_from_spine, parse_epub3_nav, parse_ncx};
-use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter};
+use xhtml::{StylesheetCache, extract_cover_image_from_xhtml, parse_xhtml_chapter_with_css_cache};
 
 /// Lazy, on-demand EPUB 2/3 book source backed by a bounded ZIP archive.
 /// Opening only reads `META-INF/container.xml`, the OPF package, and the TOC (plus optional cover wrapper)
 /// without decompressing any body chapters.
 pub struct EpubBook {
     archive: EpubArchive,
+    css_cache: StylesheetCache,
     background_ceiling: u64,
     metadata: BookMetadata,
     manifest_by_href: HashMap<String, ManifestItem>,
@@ -143,6 +144,7 @@ impl EpubBook {
 
         Ok(Self {
             archive,
+            css_cache: StylesheetCache::default(),
             background_ceiling,
             metadata: parsed.metadata,
             manifest_by_href,
@@ -170,12 +172,13 @@ impl EpubBook {
             .find(|t| t.spine_index == Some(spine_idx))
             .map(|t| t.title.as_str())
             .unwrap_or(&self.metadata.title);
-        parse_xhtml_chapter(
+        parse_xhtml_chapter_with_css_cache(
             &item.href,
             fallback_title,
             &raw_bytes,
             &self.archive,
             limits,
+            Some(&self.css_cache),
         )
     }
 }
@@ -265,6 +268,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::xhtml::parse_xhtml_chapter;
 
     fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());

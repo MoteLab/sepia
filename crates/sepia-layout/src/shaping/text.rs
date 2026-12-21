@@ -38,7 +38,8 @@ impl Shaper<'_> {
         let is_blockquote = matches!(block.kind, BlockKind::BlockQuote);
         let is_code = matches!(block.kind, BlockKind::CodeBlock);
         // The short script probe can miss Han text after a long URL.
-        let block_cjk = has_cjk(&block.text) || block.text.chars().any(cjk::han);
+        let block_cjk =
+            has_cjk(&block.text) || (!block.text.is_ascii() && block.text.chars().any(cjk::han));
 
         let base_font_size = match block.kind {
             BlockKind::Heading(1) => params.typography.font_size * 1.38,
@@ -255,6 +256,17 @@ impl Shaper<'_> {
             }
         };
 
+        let collect_clusters = self.force_clusters
+            || block.spans.iter().any(|span| {
+                matches!(
+                    span,
+                    InlineSpan::Link {
+                        is_footnote_ref: true,
+                        ..
+                    }
+                )
+            });
+
         for (line_idx, line) in layout.lines().enumerate() {
             let metrics = line.metrics();
             let text_range = line.text_range();
@@ -275,9 +287,13 @@ impl Shaper<'_> {
             } else {
                 Vec::new()
             };
-            let clusters = super::text_clusters(&line, &shifts, |byte| {
-                block.base_byte_offset + inline.source_position(byte).0
-            });
+            let clusters = if collect_clusters {
+                super::text_clusters(&line, &shifts, |byte| {
+                    block.base_byte_offset + inline.source_position(byte).0
+                })
+            } else {
+                Vec::new()
+            };
             let mut shifts = shifts.into_iter().peekable();
             let mut last_shift = 0.0;
             for item in line.items() {

@@ -15,8 +15,9 @@ use sepia_core::{ChapterDoc, ImageBlockData};
 
 pub use fonts::{LoadedFontInfo, discover_font_dir};
 pub use model::{
-    ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout, PositionedGlyph,
-    PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind, TextCluster,
+    ChapterLayout, FillKind, LayoutParams, NormalizedCoords, PageDecoration, PageLayout,
+    PositionedGlyph, PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind,
+    TextCluster,
 };
 pub use reflow::{DEFAULT_LAYOUT_CACHE_BYTES, ReflowCache};
 
@@ -24,6 +25,7 @@ pub struct LayoutEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<RunColorKind>,
     loaded_fonts: Vec<LoadedFontInfo>,
+    pending_fonts: Vec<fonts::PendingFont>,
     #[cfg(test)]
     text_passes: TextPasses,
 }
@@ -86,6 +88,66 @@ impl LayoutEngine {
         .expect("unconditional layout")
     }
 
+    /// On-demand cluster computation for a single semantic block (e.g. search highlight)
+    /// when normal layout skipped storing per-grapheme clusters for plain body text.
+    pub fn populate_block_clusters<F>(
+        &mut self,
+        doc: &ChapterDoc,
+        chapter: &mut ChapterLayout,
+        column_params: &LayoutParams,
+        block_index: u32,
+        image_sizer: &mut F,
+    ) where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let needs_clusters = chapter.pages.iter().any(|page| {
+            page.lines
+                .iter()
+                .any(|line| line.block_index == block_index && line.clusters.is_empty())
+        });
+        if !needs_clusters {
+            return;
+        }
+        let start = doc.blocks.partition_point(|b| b.block_index < block_index);
+        let end = doc.blocks[start..].partition_point(|b| b.block_index == block_index) + start;
+        if start >= end {
+            return;
+        }
+        let Some(items) = self.shape_blocks(
+            doc,
+            start..end,
+            column_params,
+            image_sizer,
+            &mut [],
+            &|| false,
+            true,
+        ) else {
+            return;
+        };
+        let computed: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                FlowItem::Line(line) => Some((line.byte_start, line.byte_end, line.clusters)),
+                _ => None,
+            })
+            .collect();
+        if computed.is_empty() {
+            return;
+        }
+        for page in &mut chapter.pages {
+            for line in &mut page.lines {
+                if line.block_index == block_index
+                    && line.clusters.is_empty()
+                    && let Some((_, _, clusters)) = computed
+                        .iter()
+                        .find(|(s, e, _)| *s == line.byte_start && *e == line.byte_end)
+                {
+                    line.clusters = clusters.clone();
+                }
+            }
+        }
+    }
+
     fn layout_block_range_with_images<F>(
         &mut self,
         doc: &ChapterDoc,
@@ -105,7 +167,15 @@ impl LayoutEngine {
         let margin_x = params.margin_x_px();
         let margin_y = params.margin_y_px();
 
-        let items = self.shape_blocks(doc, block_range, params, image_sizer, cached, cancelled)?;
+        let items = self.shape_blocks(
+            doc,
+            block_range,
+            params,
+            image_sizer,
+            cached,
+            cancelled,
+            false,
+        )?;
         let total_lines = items
             .iter()
             .filter(|it| matches!(it, FlowItem::Line(_)))

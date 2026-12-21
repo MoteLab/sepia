@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sepia_core::{BookError, ResourceLimitKind};
 use zip::ZipArchive;
 
-use crate::limits::{ResourceLimits, normalize_archive_root_path, read_bounded};
+use crate::limits::{ResourceLimits, normalize_archive_root_path, read_bounded_with_hint};
 
 enum ArchiveReader {
     File(File),
@@ -215,13 +215,14 @@ impl EpubArchive {
             .by_index(meta.zip_index)
             .map_err(|e| BookError::InvalidArchive(format!("cannot read {normalized}: {e}")))?;
 
-        read_bounded(
+        read_bounded_with_hint(
             file,
             single_limit,
             kind,
             &self.total_decompressed,
             max_total,
             &normalized,
+            meta.uncompressed_size.min(usize::MAX as u64) as usize,
         )
     }
 }
