@@ -1,0 +1,252 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate Tag & Regression Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          lfs: true
+          persist-credentials: false
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [[ "$tag" != v* ]]; then
+            echo "::error::Release tag must start with 'v' (got '$tag')"
+            exit 1
+          fi
+          version="${tag#v}"
+          if ! grep -Eq "^version = \"${version}\"$" Cargo.toml; then
+            echo "::error::Workspace Cargo.toml version does not match release tag '$tag'"
+            exit 1
+          fi
+          prerelease="false"
+          if [[ "${{ inputs.prerelease }}" == "true" || "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev
+
+      - name: Run release gate checks and six-category EPUB regression
+        run: |
+          cargo fmt --all --check
+          cargo xtask check-deps
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo xtask regress
+
+      - name: Upload v1.0 regression report
+        uses: actions/upload-artifact@v4
+        with:
+          name: sepia-regression-report
+          path: target/v10-regression/report.md
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows x64
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          lfs: true
+          persist-credentials: false
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisDir = "C:\Program Files (x86)\NSIS"
+            if (Test-Path "$nsisDir\makensis.exe") {
+              $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+            } else {
+              choco install nsis -y --no-progress
+              if (Test-Path "$nsisDir\makensis.exe") {
+                $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+              }
+            }
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked -p sepia-app --bin sepia
+
+      - name: Build and verify Windows NSIS installer and portable ZIP
+        shell: pwsh
+        run: |
+          ./packaging/windows/package.ps1 -OutDir dist
+          ./packaging/windows/verify.ps1 -DistDir dist
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/Sepia-*-windows-x64-setup.exe
+            dist/Sepia-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  package-unix:
+    name: Package ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+            platform: linux-x64
+          - name: macOS arm64
+            os: macos-latest
+            platform: macos-arm64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          lfs: true
+          persist-credentials: false
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked -p sepia-app --bin sepia
+
+      - name: Package tarball and check size limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          stem="Sepia-${version}-${{ matrix.platform }}"
+          bin_size="$(wc -c < target/release/sepia | tr -d ' ')"
+          if [ "$bin_size" -gt 25000000 ]; then
+            echo "::error::Binary exceeds 25 MB limit (${bin_size} bytes)"
+            exit 1
+          fi
+          rm -rf dist stage
+          mkdir -p "stage/${stem}/assets/fonts/licenses" dist
+          cp target/release/sepia "stage/${stem}/"
+          cp LICENSE-MIT LICENSE-APACHE "stage/${stem}/"
+          cp assets/fonts/*.ttf "stage/${stem}/assets/fonts/"
+          cp assets/fonts/licenses/*.txt "stage/${stem}/assets/fonts/licenses/"
+          tar -czf "dist/${stem}.tar.gz" -C stage "${stem}"
+          pkg_size="$(wc -c < "dist/${stem}.tar.gz" | tr -d ' ')"
+          echo "Archive size: ${pkg_size} bytes"
+          if [ "$pkg_size" -gt 50000000 ]; then
+            echo "::error::Archive exceeds 50 MB limit (${pkg_size} bytes)"
+            exit 1
+          fi
+
+      - name: Upload Unix release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/Sepia-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, package-windows, package-unix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find artifacts -type f \( -name "Sepia-*" \) -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum Sepia-* | sort -k2 > SHA256SUMS.txt)
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Compose release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          version="${{ needs.prepare.outputs.version }}"
+          sums="$(cat release-assets/SHA256SUMS.txt)"
+          cat > release-notes.md <<EOF
+          ## Sepia ${tag}
+
+          基于 Rust 与 CPUI 的轻量桌面 EPUB 2/3 阅读器，内置霞鹜文楷 GB Screen、Literata 与 JetBrains Mono 字体及对应 OFL 许可。
+
+          ### 下载说明
+          - **Windows 安装版**：\`Sepia-${version}-windows-x64-setup.exe\`（含 \`.epub\` 文件关联、开始菜单快捷方式与内置字体）
+          - **Windows 便携版**：\`Sepia-${version}-windows-x64-portable.zip\`（解压即用）
+          - **Linux x64**：\`Sepia-${version}-linux-x64.tar.gz\`
+          - **macOS arm64**：\`Sepia-${version}-macos-arm64.tar.gz\`
+
+          ### SHA-256 校验
+          \`\`\`text
+          ${sums}
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          extra_args=()
+          if [[ "${{ needs.prepare.outputs.prerelease }}" == "true" ]]; then
+            extra_args+=(--prerelease)
+          fi
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GH_REPO" --title "Sepia $tag" --notes-file release-notes.md "${extra_args[@]}"
+            gh release upload "$tag" release-assets/* --repo "$GH_REPO" --clobber
+          else
+            gh release create "$tag" release-assets/* --repo "$GH_REPO" --title "Sepia $tag" --notes-file release-notes.md "${extra_args[@]}"
+          fi

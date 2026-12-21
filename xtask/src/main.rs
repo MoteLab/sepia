@@ -31,7 +31,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
-        _ => Err("usage: cargo xtask <check-deps|samples|bench|perf>".into()),
+        (Some("regress"), None) => regress_suite(),
+        (Some("snapshots"), None) => snapshots_suite(),
+        (Some("icon"), Some(out)) => build_icon(Path::new(&out)),
+        _ => Err(
+            "usage: cargo xtask <check-deps|samples|bench|perf|regress|snapshots|icon <path>>"
+                .into(),
+        ),
     }
 }
 
@@ -214,5 +220,112 @@ fn benchmark(paths: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         report.push_str(&result);
     }
     std::fs::write("target/epub-bench.txt", report)?;
+    Ok(())
+}
+
+fn regress_suite() -> Result<(), Box<dyn Error>> {
+    let results_dir = Path::new("target/v10-regression/results");
+    if results_dir.exists() {
+        std::fs::remove_dir_all(results_dir)?;
+    }
+    let status = Command::new("cargo")
+        .env("SEPIA_REGRESSION_REPORT", "1")
+        .args([
+            "test",
+            "--locked",
+            "--release",
+            "-p",
+            "sepia-app",
+            "--test",
+            "v10_regression",
+            "--",
+            "--nocapture",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(
+            "v1.0 six-category regression suite failed (check target/v10-regression/failures/)"
+                .into(),
+        );
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(results_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+    let mut md = String::from("# Sepia v1.0 Six-Category EPUB Regression Report\n\n");
+    md.push_str("| Category | Status | Elapsed | Details |\n| --- | --- | ---: | --- |\n");
+    for path in entries {
+        let val: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        md.push_str(&format!(
+            "| {} | {} | {} ms | {} |\n",
+            val["title"].as_str().unwrap_or(""),
+            val["status"].as_str().unwrap_or(""),
+            val["elapsed_ms"].as_u64().unwrap_or(0),
+            val["details"].as_str().unwrap_or(""),
+        ));
+    }
+    let report_path = Path::new("target/v10-regression/report.md");
+    std::fs::write(report_path, &md)?;
+    print!("\n{md}");
+    Ok(())
+}
+
+fn snapshots_suite() -> Result<(), Box<dyn Error>> {
+    let status = Command::new("cargo")
+        .args([
+            "run",
+            "--locked",
+            "--release",
+            "-p",
+            "sepia-app",
+            "--example",
+            "headless_snapshots",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err("headless_snapshots example failed".into());
+    }
+    let dir = Path::new("target/snapshots");
+    for expected in [
+        "cjk_sepia_100pct.png",
+        "mixed_day_150pct.png",
+        "mixed_sage_100pct.png",
+        "mixed_night_200pct.png",
+        "illustrated_sepia_100pct.png",
+        "manifest.txt",
+    ] {
+        let meta = std::fs::metadata(dir.join(expected))?;
+        if meta.len() == 0 {
+            return Err(format!("snapshot artifact is empty: {expected}").into());
+        }
+    }
+    Ok(())
+}
+
+fn build_icon(out_path: &Path) -> Result<(), Box<dyn Error>> {
+    use image::ExtendedColorType;
+    use image::codecs::ico::{IcoEncoder, IcoFrame};
+    use image::imageops::{FilterType, resize};
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let source = image::open("assets/icons/paper-wing-warm-gold.png")?.into_rgba8();
+    let mut frames = Vec::new();
+    for size in [16, 20, 24, 32, 40, 48, 64, 128, 256] {
+        let pixels = resize(&source, size, size, FilterType::Lanczos3);
+        frames.push(IcoFrame::as_png(
+            &pixels,
+            size,
+            size,
+            ExtendedColorType::Rgba8,
+        )?);
+    }
+    IcoEncoder::new(std::fs::File::create(out_path)?).encode_images(&frames)?;
+    println!("Generated {}", out_path.display());
     Ok(())
 }

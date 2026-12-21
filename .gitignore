@@ -1,4 +1,6 @@
 /target
+/dist
+/dist-ci
 **/*.rs.bk
 *.pdb
 .DS_Store
