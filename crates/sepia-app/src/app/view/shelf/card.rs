@@ -1,4 +1,4 @@
-use cpui::{Bitmap, Color, IconName, Key, Sizing, Ui, accesskit::Role};
+use cpui::{Bitmap, Color, IconName, Key, Shortcut, Sizing, Ui, accesskit::Role};
 use sepia_storage::ShelfBook;
 
 pub(super) const CARD_PAD: f32 = 8.0;
@@ -142,18 +142,20 @@ fn card_actions(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) -> Option<BookA
     // to wrap like normal text.
     let card = ui.column().absolute().inset(0).children(|ui| {
         ui.canvas(Sizing::FILL, Sizing::FILL)
-            .keys(&[Key::Enter, Key::Space])
+            .keys(&[Key::Enter, Key::Space, Key::Delete])
             .rounded(9)
             .aria_role(Role::Button)
             .aria_label(&book.title)
-            .aria_description(author)
+            .aria_description(format_args!("{author}，按 Delete 从书架移除"))
             .paint(|_| {})
     });
     if card.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
     let context = ui.context_menu(&card).children(book_menu);
-    if card.clicked()
+    if ui.key_pressed_on(&card, Key::Delete) {
+        Some(BookAction::Remove)
+    } else if card.clicked()
         || ui.key_pressed_on(&card, Key::Enter)
         || ui.key_pressed_on(&card, Key::Space)
     {
@@ -170,6 +172,7 @@ fn book_menu(ui: &mut Ui<'_>) -> Option<BookAction> {
     if ui
         .menu_item("从书架移除")
         .icon(IconName::Trash)
+        .shortcut(Shortcut::new(Key::Delete))
         .danger()
         .clicked()
     {

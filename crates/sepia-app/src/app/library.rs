@@ -1,5 +1,5 @@
-//! One ordered stream per window. A quick lookup can update the first frame,
-//! but no turn, bookmark or cache entry can pass the full identity check.
+//! Reading actions stay ordered within each window. A quick lookup can update
+//! the first frame, but writes wait for full identity verification.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,12 +35,19 @@ pub(super) struct ImportOutcome {
     pub failed: usize,
 }
 
+struct ImportBatch {
+    paths: VecDeque<PathBuf>,
+    imported: usize,
+    failed: usize,
+    reply: Sender<ImportOutcome>,
+}
+
 enum Job {
     Open(Box<Opening>),
     Save(BookId, i64, ReadingAnchor, Option<f32>),
     Weights(BookId, Vec<u64>),
     Shelf(Option<LibraryId>, Sender<Vec<ShelfBook>>),
-    Import(Vec<PathBuf>, Sender<ImportOutcome>),
+    Import(ImportBatch),
     Cover(LibraryId, String, Sender<Option<cpui::Bitmap>>),
     Marks(BookId, MarkEdit, Sender<Vec<Bookmark>>),
 }
@@ -81,7 +88,7 @@ impl Worker {
         let Ok(file) = probe.verify() else {
             return Ok(false);
         };
-        self.library.register(&file, epub.metadata())?;
+        self.library.import(&file, epub.metadata())?;
         Ok(true)
     }
 
@@ -124,22 +131,23 @@ impl Worker {
                 let _ = reply.send(self.library.shelf()?);
                 self.waker.wake();
             }
-            Job::Import(paths, reply) => {
-                let mut imported = 0;
-                let mut failed = 0;
-                for path in paths.iter() {
+            Job::Import(batch) => {
+                if let Some(path) = batch.paths.front() {
                     if self.import_one(path)? {
-                        imported += 1;
+                        batch.imported += 1;
                     } else {
-                        failed += 1;
+                        batch.failed += 1;
                     }
+                    batch.paths.pop_front();
                 }
-                let _ = reply.send(ImportOutcome {
-                    books: self.library.shelf()?,
-                    imported,
-                    failed,
-                });
-                self.waker.wake();
+                if batch.paths.is_empty() {
+                    let _ = batch.reply.send(ImportOutcome {
+                        books: self.library.shelf()?,
+                        imported: batch.imported,
+                        failed: batch.failed,
+                    });
+                    self.waker.wake();
+                }
             }
             Job::Cover(id, path, reply) => {
                 let cover = self.library.thumbnail(*id).ok().flatten().or_else(|| {
@@ -187,6 +195,26 @@ impl Worker {
     }
 }
 
+fn enqueue(pending: &mut VecDeque<Job>, job: Job) {
+    // Reading actions can pass a batch between files. Shelf updates must stay
+    // in the order their receivers expect.
+    let index = match job {
+        Job::Open(_) | Job::Save(..) | Job::Weights(..) | Job::Marks(..) => pending
+            .iter()
+            .position(|j| matches!(j, Job::Import(_)))
+            .unwrap_or(pending.len()),
+        Job::Import(_) | Job::Shelf(..) | Job::Cover(..) => pending.len(),
+    };
+    if index > 0
+        && let (Job::Save(old, ..), Job::Save(new, ..)) = (&pending[index - 1], &job)
+        && old == new
+    {
+        pending[index - 1] = job;
+    } else {
+        pending.insert(index, job);
+    }
+}
+
 fn serve(
     directory: PathBuf,
     commands: Receiver<Command>,
@@ -199,12 +227,7 @@ fn serve(
     while let Ok(command) = commands.recv() {
         let flush = match command {
             Command::Queue(job) => {
-                if let (Some(Job::Save(old, ..)), Job::Save(new, ..)) = (pending.back(), &job)
-                    && old == new
-                {
-                    pending.pop_back();
-                }
-                pending.push_back(job);
+                enqueue(&mut pending, job);
                 if failed.load(Ordering::Acquire) {
                     continue;
                 }
@@ -215,6 +238,10 @@ fn serve(
         };
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             while let Some(job) = pending.front_mut() {
+                // A flush is a barrier: finish all earlier files before replying.
+                if matches!(job, Job::Import(_)) && flush.is_none() && !commands.is_empty() {
+                    break;
+                }
                 if worker.is_none() {
                     worker = Some(Worker {
                         library: Library::open(&directory)?,
@@ -224,7 +251,9 @@ fn serve(
                     });
                 }
                 worker.as_mut().unwrap().run(job)?;
-                pending.pop_front();
+                if !matches!(job, Job::Import(batch) if !batch.paths.is_empty()) {
+                    pending.pop_front();
+                }
             }
             Ok(())
         })();
@@ -297,7 +326,12 @@ impl Client {
 
     pub fn import(&self, paths: Vec<PathBuf>) -> Receiver<ImportOutcome> {
         let (send, rx) = bounded(1);
-        self.send(Command::Queue(Job::Import(paths, send)));
+        self.send(Command::Queue(Job::Import(ImportBatch {
+            paths: paths.into(),
+            imported: 0,
+            failed: 0,
+            reply: send,
+        })));
         rx
     }
 

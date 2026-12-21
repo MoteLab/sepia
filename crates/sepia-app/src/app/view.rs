@@ -105,9 +105,7 @@ impl SepiaApp {
             ui.toast(message).warning();
         }
         let modal = self.settings_view.visible();
-        if !modal && self.note.is_none() {
-            self.handle_files(ui);
-        }
+        self.handle_files(ui, !modal && self.note.is_none());
         let shelf = self.shelf.is_some();
         let mut theme = ui.theme();
         if modal {
@@ -158,48 +156,48 @@ impl SepiaApp {
         }
     }
 
-    fn handle_files(&mut self, ui: &mut Ui<'_>) {
-        let on_shelf = self.shelf.is_some();
-        if ui.shortcut_pressed(Shortcut::command('o')) {
-            if on_shelf {
+    fn handle_files(&mut self, ui: &mut Ui<'_>, accept_input: bool) {
+        let library = self.library.as_ref().filter(|client| !client.failed());
+        let import = self.shelf.is_some() && library.is_some();
+        if accept_input && ui.shortcut_pressed(Shortcut::command('o')) {
+            if import {
                 shelf::import_books(ui);
             } else {
                 contents::choose_book(ui);
             }
         }
-        if on_shelf {
-            let mut paths: Vec<_> = ui
-                .dropped_files()
-                .iter()
-                .filter(|p| {
-                    p.extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
-                })
-                .cloned()
-                .collect();
-            if let Some(chosen) = ui.file_dialog_result("import-epub") {
-                paths.extend(chosen.iter().cloned());
-            }
-            if !paths.is_empty()
-                && let (Some(shelf), Some(client)) = (&mut self.shelf, &self.library)
-            {
-                shelf.import(client, paths);
-            }
-            return;
-        }
-        let drop = ui
-            .dropped_files()
-            .iter()
-            .find(|p| {
-                p.extension()
+
+        // A chooser can outlive the view that opened it. Its result lasts one frame.
+        let mut paths = ui
+            .file_dialog_result("import-epub")
+            .unwrap_or_default()
+            .to_vec();
+        let mut open = ui
+            .file_dialog_result("open-epub")
+            .and_then(|paths| paths.first());
+        if accept_input {
+            let mut dropped = ui.dropped_files().iter().filter(|path| {
+                path.extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
-            })
-            .cloned();
-        if let Some(path) = drop.or_else(|| {
-            ui.file_dialog_result("open-epub")
-                .and_then(|paths| paths.first().cloned())
-        }) {
-            self.open_epub_file(&path);
+            });
+            if import {
+                paths.extend(dropped.cloned());
+            } else {
+                open = open.or_else(|| dropped.next());
+            }
+        }
+        if !paths.is_empty() {
+            if let Some(client) = library {
+                let update = client.import(paths);
+                if let Some(shelf) = &mut self.shelf {
+                    shelf.track_import(update);
+                }
+            } else {
+                open = paths.first();
+            }
+        }
+        if let Some(path) = open {
+            self.open_epub_file(path);
             ui.set_title(self.window_title());
         }
     }

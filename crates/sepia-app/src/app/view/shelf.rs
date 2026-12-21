@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use cpui::{
-    Align, Bitmap, Color, FileDialog, FillRule, IconName, Key, Painter, Path, Rect, Scrollbar,
-    Shortcut, Theme, Ui,
+    Align, Bitmap, ButtonVariant, Color, FileDialog, FillRule, IconName, Key, Painter, Path, Rect,
+    Response, Scrollbar, Shortcut, Theme, Ui,
 };
 use crossbeam_channel::Receiver;
 use sepia_storage::{LibraryId, ShelfBook};
@@ -74,11 +74,8 @@ impl Shelf {
         });
     }
 
-    pub(super) fn import(&mut self, client: &Client, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            self.updates
-                .push_back(PendingUpdate::Import(client.import(paths)));
-        }
+    pub(super) fn track_import(&mut self, update: Receiver<ImportOutcome>) {
+        self.updates.push_back(PendingUpdate::Import(update));
     }
 
     fn filter(&mut self) {
@@ -220,7 +217,7 @@ impl Shelf {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>, pad: f32) {
+    fn toolbar(&mut self, ui: &mut Ui<'_>, pad: f32, failed: bool) {
         let compact = ui.window_size().0 < 470.0 * ui.theme().text_scale;
         ui.row().w_fill().px(pad).h(60).gap(10).children(|ui| {
             ui.text("我的书架")
@@ -243,28 +240,53 @@ impl Shelf {
             if !self.books.is_empty() {
                 self.sort_menu(ui, compact);
             }
-            if ui
-                .button("导入书籍")
-                .outline()
-                .icon(IconName::FolderOpen)
-                .when(compact, |button| button.icon_only())
-                .clicked()
-            {
-                import_books(ui);
+            let label = if failed {
+                "打开书籍"
+            } else {
+                "导入书籍"
+            };
+            let button = if compact {
+                compact_button(
+                    ui,
+                    label,
+                    IconName::FolderOpen,
+                    ButtonVariant::Outline,
+                    None,
+                )
+            } else {
+                ui.button(label)
+                    .outline()
+                    .icon(IconName::FolderOpen)
+                    .response()
+            };
+            if button.clicked() {
+                if failed {
+                    super::contents::choose_book(ui);
+                } else {
+                    import_books(ui);
+                }
             }
         });
     }
 
     fn sort_menu(&mut self, ui: &mut Ui<'_>, compact: bool) {
         let selected = SORTS[self.sort];
-        let trigger = ui
-            .button(selected)
-            .ghost()
-            .icon_end(IconName::ChevronDown)
-            .when(compact, |button| button.icon(IconName::Sort).icon_only())
-            .aria_label("书架排序")
-            .aria_description(selected)
-            .response();
+        let trigger = if compact {
+            compact_button(
+                ui,
+                "书架排序",
+                IconName::Sort,
+                ButtonVariant::Ghost,
+                Some(selected),
+            )
+        } else {
+            ui.button(selected)
+                .ghost()
+                .icon_end(IconName::ChevronDown)
+                .aria_label("书架排序")
+                .aria_description(selected)
+                .response()
+        };
         let chosen = ui.dropdown_menu(&trigger).align(Align::End).children(|ui| {
             let mut next = self.sort;
             for (index, name) in SORTS.iter().enumerate() {
@@ -343,6 +365,30 @@ impl Shelf {
         }
         open
     }
+}
+
+fn compact_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: IconName,
+    variant: ButtonVariant,
+    description: Option<&str>,
+) -> Response {
+    // CPUI's icon_only requires a tooltip. Use a regular square button with
+    // an accessible name and no spacing between the icon and the empty text.
+    let theme = Theme {
+        spacing: 0.0,
+        ..ui.theme()
+    };
+    ui.with_theme(theme, |ui| {
+        ui.button("")
+            .w(theme.control_height)
+            .icon(icon)
+            .variant(variant)
+            .aria_label(label)
+            .when_some(description, |button, text| button.aria_description(text))
+            .response()
+    })
 }
 
 pub(super) fn import_books(ui: &mut Ui<'_>) {
@@ -576,7 +622,7 @@ impl SepiaApp {
                     .overflow_hidden()
                     .children(|ui| {
                         if !shelf.books.is_empty() || failed {
-                            shelf.toolbar(ui, pad);
+                            shelf.toolbar(ui, pad, failed);
                         }
                         if failed {
                             ui.row().w_fill().px(pad).gap(8).children(|ui| {
@@ -592,7 +638,7 @@ impl SepiaApp {
                             });
                         }
                         if shelf.books.is_empty() {
-                            if shelf.updates.is_empty() {
+                            if !failed && shelf.updates.is_empty() {
                                 empty(ui);
                             } else if !failed {
                                 let label = if shelf

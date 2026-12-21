@@ -142,13 +142,28 @@ impl Library {
         }
     }
 
+    /// Record an actual open and move this book to the front of recent reading.
     pub fn register(
         &mut self,
         file: &Verified,
         meta: &BookMetadata,
     ) -> rusqlite::Result<LibraryId> {
+        self.upsert_book(file, meta, Some(interaction_time()))
+    }
+
+    /// Add or refresh a shelf entry without changing an existing reading timestamp.
+    pub fn import(&mut self, file: &Verified, meta: &BookMetadata) -> rusqlite::Result<LibraryId> {
+        self.upsert_book(file, meta, None)
+    }
+
+    fn upsert_book(
+        &mut self,
+        file: &Verified,
+        meta: &BookMetadata,
+        opened_at: Option<i64>,
+    ) -> rusqlite::Result<LibraryId> {
         let authors = meta.authors.join("、");
-        let now = interaction_time();
+        let added_at = opened_at.unwrap_or_else(interaction_time);
         retry(|| {
             let tx = self
                 .db
@@ -165,16 +180,17 @@ impl Library {
                 "INSERT INTO books(id,path,title,authors,last_opened_at,quick_hash,full_hash)
                  VALUES(?,?,?,?,?,?,?)
                  ON CONFLICT(id) DO UPDATE SET on_shelf=1,path=excluded.path,title=excluded.title,
-                 authors=excluded.authors,last_opened_at=excluded.last_opened_at,
+                 authors=excluded.authors,last_opened_at=COALESCE(?,books.last_opened_at),
                  quick_hash=excluded.quick_hash,full_hash=excluded.full_hash RETURNING id",
                 params![
                     id,
                     file.path,
                     meta.title,
                     authors,
-                    now,
+                    added_at,
                     file.quick.as_bytes(),
-                    file.full.as_bytes()
+                    file.full.as_bytes(),
+                    opened_at
                 ],
                 |row| row.get(0),
             )?;

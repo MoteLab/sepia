@@ -650,6 +650,7 @@ fn shortcuts(ui: &mut Ui<'_>, query: &str) -> bool {
         ("展开或收起目录", contents.as_str()),
         ("导入或打开 EPUB", if apple { "⌘O" } else { "Ctrl + O" }),
         ("搜索书架", if apple { "⌘K" } else { "Ctrl + K" }),
+        ("从书架移除聚焦的书籍", "Delete"),
         ("搜索本书", if apple { "⌘F" } else { "Ctrl + F" }),
         ("添加书签", if apple { "⌘D" } else { "Ctrl + D" }),
         ("打开设置", settings.as_str()),

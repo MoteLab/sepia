@@ -146,6 +146,36 @@ fn renamed_book_keeps_progress_but_same_edges_do_not_share_state_or_weights() {
 }
 
 #[test]
+fn reimport_refreshes_metadata_but_only_open_changes_recent_reading_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Library::open(dir.path()).unwrap();
+    let path = dir.path().join("old.epub");
+    let other = dir.path().join("recent.epub");
+    fs::write(&path, "old").unwrap();
+    fs::write(&other, "recent").unwrap();
+    let old = register(&mut db, &path);
+    let recent = register(&mut db, &other);
+    // Make both timestamps distinct and in the past, independent of clock resolution.
+    db.db
+        .execute("UPDATE books SET last_opened_at=id", [])
+        .unwrap();
+
+    let file = Probe::open(&path).unwrap().verify().unwrap();
+    let meta = BookMetadata {
+        title: "新标题".into(),
+        ..Default::default()
+    };
+    assert_eq!(db.import(&file, &meta).unwrap(), old);
+    let shelf = db.shelf().unwrap();
+    assert_eq!(shelf[0].id, recent);
+    assert_eq!(shelf[1].id, old);
+    assert_eq!(shelf[1].title, meta.title);
+
+    assert_eq!(db.register(&file, &meta).unwrap(), old);
+    assert_eq!(db.shelf().unwrap()[0].id, old);
+}
+
+#[test]
 fn old_or_delayed_window_cannot_overwrite_newer_actions() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Library::open(dir.path()).unwrap();

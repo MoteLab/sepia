@@ -2087,6 +2087,109 @@ fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_js
 }
 
 #[test]
+fn queued_open_restores_progress_before_bulk_import_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let anchor = ReadingAnchor::start_of("OEBPS/b.xhtml");
+    JsonProgressStore::new(dir.path().join("progress.json"))
+        .save_anchor(book_key_for_path(&path), "海边手记", anchor.clone())
+        .unwrap();
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+
+    // Pause after each reply so the order is independent of file size and CPU speed.
+    let (wake, wakes) = unbounded();
+    let (resume, wait) = unbounded();
+    let waker = Waker::new(move || {
+        let _ = wake.send(());
+        let _ = wait.recv_timeout(TIMEOUT);
+    });
+    let client = library::Client::start(dir.path().to_owned(), waker);
+    let _initial = client.shelf(None);
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    let batch = client.import(vec![path.clone(), dir.path().join("missing.epub"), path]);
+    app.library = Some(client);
+    app.open_library_entry();
+    resume.send(()).unwrap();
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    app.poll_library();
+    assert_eq!(app.session.current_anchor, anchor);
+    assert!(batch.is_empty());
+
+    drop(resume);
+    assert!(app.library.as_ref().unwrap().flush());
+    let outcome = batch.try_recv().unwrap();
+    assert_eq!((outcome.imported, outcome.failed), (2, 1));
+    assert_eq!(outcome.books.len(), 1);
+}
+
+#[test]
+fn unavailable_shelf_opens_local_books_from_the_chooser_and_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let json = dir.path().join("progress.json");
+    std::fs::write(&json, "damaged").unwrap();
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.library_dir = Some(dir.path().to_owned());
+    app.shelf = Some(view::Shelf::default());
+    attach_worker(&mut app);
+    assert!(!app.library.as_ref().unwrap().flush());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "打开书籍");
+    let (id, dialog) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFile);
+    ctx.input.file_dialog = Some((id, vec![path.clone()]));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert_eq!(app.active_entry().book.metadata().title, "海边手记");
+    app.show_shelf();
+    ctx.input.dropped.push(path);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+    assert!(app.progress_error());
+    assert_eq!(std::fs::read_to_string(json).unwrap(), "damaged");
+}
+
+#[test]
+fn chooser_results_keep_their_original_action_across_view_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let copy = dir.path().join("copy.epub");
+    write_library_book(&path);
+    std::fs::copy(&path, &copy).unwrap();
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(920., 640., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.shortcuts.push(cpui::Shortcut::command('o'));
+    let (open, _) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    app.show_shelf();
+    ctx.input.file_dialog = Some((open, vec![path.clone()]));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "导入书籍");
+    let (import, _) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    click_control(&mut ctx, "海边手记");
+    ctx.frame(&mut surface, &mut app);
+    open_settings(&mut ctx, &mut surface, &mut app);
+    ctx.input.file_dialog = Some((import, vec![copy.clone()]));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    assert!(app.shelf.is_none());
+    assert_eq!(app.active_entry().book_key, Some(book_key_for_path(&path)));
+    let db = sepia_storage::Library::open(dir.path()).unwrap();
+    assert_eq!(db.shelf().unwrap()[0].path, book_key_for_path(&copy));
+}
+
+#[test]
 fn empty_shelf_imports_books_without_opening_and_omits_removed_controls() {
     use cpui::{FileDialogKind, accesskit::Role};
 
@@ -2157,6 +2260,58 @@ fn empty_shelf_imports_books_without_opening_and_omits_removed_controls() {
 }
 
 #[test]
+fn compact_shelf_supports_sort_import_and_focused_card_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.settings.motion = false;
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.set_zoom(1.5);
+    let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "书架排序");
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "按书名");
+    ctx.frame(&mut surface, &mut app);
+    click_control(&mut ctx, "导入书籍");
+    let (id, dialog) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFiles);
+    ctx.input.file_dialog = Some((id, vec![]));
+    ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.keys.push(Key::Delete);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+
+    let tree = ctx.accessibility();
+    let (card, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("海边手记"))
+        .unwrap();
+    for _ in 0..tree.nodes.len() {
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut surface, &mut app);
+        if ctx.accessibility().focus == *card {
+            break;
+        }
+    }
+    assert_eq!(ctx.accessibility().focus, *card);
+    ctx.input.keys.push(Key::Delete);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "海边手记").is_none());
+    assert!(app.shelf.is_some());
+    assert!(path.exists());
+}
+
+#[test]
 fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
     let dir = tempfile::tempdir().unwrap();
@@ -2193,25 +2348,32 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     assert!(bounds(&ctx, "试读样本").is_none());
     assert!(bounds(&ctx, "切换阅读主题").is_none());
     assert!(bounds(&ctx, "打开 EPUB").is_none());
-    for label in ["导入书籍", "书架排序"] {
-        let rect = bounds(&ctx, label).unwrap_or_else(|| panic!("missing {label}"));
-        ctx.input.pointer = Some((
-            ((rect.x0 + rect.x1) * 0.5) as f32,
-            ((rect.y0 + rect.y1) * 0.5) as f32,
-        ));
+    for zoom in [1.5, 1.0] {
+        ctx.set_zoom(zoom);
         ctx.frame(&mut surface, &mut app);
-        now += Duration::from_secs(1);
-        ctx.input.time = Some(now);
-        ctx.frame(&mut surface, &mut app);
-        assert!(
-            !ctx.accessibility()
-                .nodes
-                .iter()
-                .any(|(_, node)| node.role() == Role::Tooltip),
-            "{label} should not show a tooltip"
-        );
+        for label in ["导入书籍", "书架排序"] {
+            let rect = bounds(&ctx, label).unwrap_or_else(|| panic!("missing {label}"));
+            if zoom == 1.5 {
+                assert_eq!(rect.width(), rect.height());
+            }
+            ctx.input.pointer = Some((
+                ((rect.x0 + rect.x1) * 0.5) as f32,
+                ((rect.y0 + rect.y1) * 0.5) as f32,
+            ));
+            ctx.frame(&mut surface, &mut app);
+            now += Duration::from_secs(1);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut surface, &mut app);
+            assert!(
+                !ctx.accessibility()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == Role::Tooltip),
+                "{label} should not show a tooltip"
+            );
+        }
+        ctx.input.pointer = None;
     }
-    ctx.input.pointer = None;
 
     ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
     ctx.frame(&mut surface, &mut app);
