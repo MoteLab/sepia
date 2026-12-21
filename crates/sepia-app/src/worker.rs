@@ -5,7 +5,7 @@ use std::thread;
 
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender};
-use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
+use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, SubpixelMode, ThemePalette};
 use sepia_layout::{
     ChapterLayout, DEFAULT_LAYOUT_CACHE_BYTES, LayoutEngine, LayoutParams, ReflowCache,
     discover_font_dir,
@@ -34,6 +34,7 @@ pub struct RenderRequest {
     pub paint_generation: u64,
     pub params: LayoutParams,
     pub palette: ThemePalette,
+    pub subpixel_mode: SubpixelMode,
     pub mode: ReadingMode,
     pub scroll: Option<ScrollPosition>,
     pub scroll_anchor_delta: i64,
@@ -343,6 +344,7 @@ pub fn spawn_render_worker(
                 };
 
                 let decoder = renderer.set_book(req.book_id, req.book.as_ref());
+                renderer.set_subpixel_mode(req.subpixel_mode);
                 let spread = req.mode == ReadingMode::Spread;
                 let (mut active_idx, layout_reused, layout_elapsed_us) = if let Some(idx) = layouts
                     .find(

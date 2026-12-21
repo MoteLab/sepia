@@ -2,10 +2,10 @@ pub mod images;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use sepia_core::{BookId, BookSource, ThemePalette};
+use sepia_core::{BookId, BookSource, SubpixelMode, ThemePalette};
 use sepia_layout::{
     ChapterLayout, FillKind, PageDecoration, PageLayout, PositionedGlyphRun, PositionedImage,
     RunColorKind,
@@ -36,6 +36,15 @@ struct GlyphCacheKey {
     subpixel_x: u8,
     /// Hash of normalized variable font coordinates.
     coords_hash: u64,
+    subpixel_mode: SubpixelMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GlyphContent {
+    #[default]
+    Alpha,
+    Subpixel,
+    Color,
 }
 
 #[derive(Default)]
@@ -44,7 +53,7 @@ struct CachedGlyph {
     top: i32,
     width: u32,
     height: u32,
-    is_color: bool,
+    content: GlyphContent,
     data: Vec<u8>,
     last_used: u64,
 }
@@ -67,8 +76,16 @@ impl CachedGlyph {
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ]);
+        // Zeno adds shift to path coordinates (`to + shift`):
+        // - RGB panel: R is left (-1/3 -> path shift +1/3), G is center (0), B is right (+1/3 -> path shift -1/3).
+        // - BGR panel: B is left (-1/3 -> channel 2 shift +1/3), R is right (+1/3 -> channel 0 shift -1/3).
+        let format = match key.subpixel_mode {
+            SubpixelMode::Grayscale => Format::Alpha,
+            SubpixelMode::LcdRgb => Format::CustomSubpixel([1.0 / 3.0, 0.0, -1.0 / 3.0]),
+            SubpixelMode::LcdBgr => Format::CustomSubpixel([-1.0 / 3.0, 0.0, 1.0 / 3.0]),
+        };
         render
-            .format(Format::Alpha)
+            .format(format)
             .offset(Vector::new(key.subpixel_x as f32 * 0.25, 0.0));
         if run.embolden {
             // Swash widens both edges. Keep interior gaps open in dense CJK headings.
@@ -77,13 +94,26 @@ impl CachedGlyph {
         let Some(img) = render.render(&mut scaler, key.glyph_id) else {
             return Self::default();
         };
+        let (content, data) = match img.content {
+            swash::scale::image::Content::Color => (GlyphContent::Color, img.data),
+            swash::scale::image::Content::SubpixelMask => {
+                // Pack 4-byte `[r, g, b, _]` subpixel mask into 3-byte `[r, g, b]` to save 25% glyph cache.
+                let px_count = (img.placement.width as usize) * (img.placement.height as usize);
+                let mut packed = Vec::with_capacity(px_count * 3);
+                for px in img.data.as_chunks::<4>().0 {
+                    packed.extend_from_slice(&px[..3]);
+                }
+                (GlyphContent::Subpixel, packed)
+            }
+            swash::scale::image::Content::Mask => (GlyphContent::Alpha, img.data),
+        };
         Self {
             left: img.placement.left,
             top: img.placement.top,
             width: img.placement.width,
             height: img.placement.height,
-            is_color: img.content == swash::scale::image::Content::Color,
-            data: img.data,
+            content,
+            data,
             last_used: 0,
         }
     }
@@ -164,6 +194,7 @@ pub struct PageCacheKey {
     pub page_index: usize,
     pub width: u32,
     pub height: u32,
+    pub subpixel_mode: SubpixelMode,
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +432,7 @@ pub struct PageRenderer {
     image_cache: ImageCache,
     book_id: Option<BookId>,
     image_decoder: ImageDecoder,
+    subpixel_mode: SubpixelMode,
     /// Reusable scratch RGBA buffer to reduce transient allocation peaks.
     scratch_rgba: Vec<u8>,
 }
@@ -433,8 +465,19 @@ impl PageRenderer {
             image_cache: ImageCache::new(image_budget_bytes),
             book_id: None,
             image_decoder: ImageDecoder::default(),
+            subpixel_mode: SubpixelMode::Grayscale,
             scratch_rgba: Vec::new(),
         }
+    }
+
+    pub fn subpixel_mode(&self) -> SubpixelMode {
+        self.subpixel_mode
+    }
+
+    /// Selects text anti-aliasing mode (default `Grayscale`).
+    /// Experimental LCD RGB/BGR modes should only be enabled for 1:1 physical pixel output.
+    pub fn set_subpixel_mode(&mut self, mode: SubpixelMode) {
+        self.subpixel_mode = mode;
     }
 
     pub fn stats(&self) -> RenderCacheStats {
@@ -628,6 +671,7 @@ impl PageRenderer {
             page_index,
             width,
             height,
+            subpixel_mode: self.subpixel_mode,
         };
 
         if prefetch {
@@ -785,6 +829,7 @@ impl PageRenderer {
                     embolden: run.embolden,
                     subpixel_x: subpixel_bin,
                     coords_hash,
+                    subpixel_mode: self.subpixel_mode,
                 };
 
                 let mut rasterized = None;
@@ -800,8 +845,8 @@ impl PageRenderer {
                 if cg.width > 0 && cg.height > 0 {
                     let dst_x0 = origin_x + cg.left;
                     let dst_y0 = origin_y - cg.top;
-                    if cg.is_color {
-                        blit_color_glyph(
+                    match cg.content {
+                        GlyphContent::Color => blit_color_glyph(
                             &mut self.scratch_rgba,
                             width,
                             height,
@@ -810,9 +855,8 @@ impl PageRenderer {
                             cg.width,
                             cg.height,
                             &cg.data,
-                        );
-                    } else {
-                        blit_alpha_glyph(
+                        ),
+                        GlyphContent::Subpixel => blit_subpixel_glyph(
                             &mut self.scratch_rgba,
                             width,
                             height,
@@ -822,7 +866,18 @@ impl PageRenderer {
                             cg.height,
                             &cg.data,
                             fg,
-                        );
+                        ),
+                        GlyphContent::Alpha => blit_alpha_glyph(
+                            &mut self.scratch_rgba,
+                            width,
+                            height,
+                            dst_x0,
+                            dst_y0,
+                            cg.width,
+                            cg.height,
+                            &cg.data,
+                            fg,
+                        ),
                     }
                 }
                 if let Some(glyph) = rasterized {
@@ -1023,6 +1078,94 @@ fn blit_alpha_glyph(
                 buf[idx + 1] = ((fg[1] as u16 * a + buf[idx + 1] as u16 * inv + 127) / 255) as u8;
                 buf[idx + 2] = ((fg[2] as u16 * a + buf[idx + 2] as u16 * inv + 127) / 255) as u8;
                 buf[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Gamma-1.8 LUTs for perceptually balanced LCD subpixel blending across light and dark themes.
+struct GammaLut {
+    to_linear: [u16; 256],
+    from_linear: [u8; 4096],
+}
+
+static GAMMA_LUT: LazyLock<GammaLut> = LazyLock::new(|| {
+    const GAMMA: f64 = 1.8;
+    let mut to_linear = [0u16; 256];
+    for (i, slot) in to_linear.iter_mut().enumerate() {
+        let norm = i as f64 / 255.0;
+        *slot = (norm.powf(GAMMA) * 4095.0).round() as u16;
+    }
+    let mut from_linear = [0u8; 4096];
+    for (i, slot) in from_linear.iter_mut().enumerate() {
+        let norm = i as f64 / 4095.0;
+        *slot = (norm.powf(1.0 / GAMMA) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    GammaLut {
+        to_linear,
+        from_linear,
+    }
+});
+
+#[allow(clippy::too_many_arguments)]
+fn blit_subpixel_glyph(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    dst_x0: i32,
+    dst_y0: i32,
+    gw: u32,
+    gh: u32,
+    rgb_mask: &[u8],
+    fg: [u8; 4],
+) {
+    let lut = &*GAMMA_LUT;
+    let fg_lin = [
+        u32::from(lut.to_linear[fg[0] as usize]),
+        u32::from(lut.to_linear[fg[1] as usize]),
+        u32::from(lut.to_linear[fg[2] as usize]),
+    ];
+    let bw = buf_w as i32;
+    let bh = buf_h as i32;
+    let x_start = (-dst_x0).max(0) as u32;
+    let y_start = (-dst_y0).max(0) as u32;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as u32;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as u32;
+
+    for gy in y_start..y_end {
+        let dy = (dst_y0 + gy as i32) as usize;
+        let row_src = (gy * gw) as usize;
+        let row_dst = dy * buf_w as usize;
+        for gx in x_start..x_end {
+            let s = (row_src + gx as usize) * 3;
+            let cr = rgb_mask[s];
+            let cg = rgb_mask[s + 1];
+            let cb = rgb_mask[s + 2];
+            if (cr | cg | cb) == 0 {
+                continue;
+            }
+            let d = (row_dst + (dst_x0 + gx as i32) as usize) * 4;
+            if (cr & cg & cb) == 255 {
+                buf[d] = fg[0];
+                buf[d + 1] = fg[1];
+                buf[d + 2] = fg[2];
+                buf[d + 3] = 255;
+            } else {
+                for (ch, cov) in [cr, cg, cb].into_iter().enumerate() {
+                    if cov == 0 {
+                        continue;
+                    }
+                    if cov == 255 {
+                        buf[d + ch] = fg[ch];
+                    } else {
+                        let a = u32::from(cov);
+                        let inv = 255 - a;
+                        let bg_lin = u32::from(lut.to_linear[buf[d + ch] as usize]);
+                        let mixed = ((fg_lin[ch] * a + bg_lin * inv + 127) / 255) as usize;
+                        buf[d + ch] = lut.from_linear[mixed.min(4095)];
+                    }
+                }
+                buf[d + 3] = 255;
             }
         }
     }
@@ -1726,5 +1869,55 @@ mod tests {
         assert!(stats.page_evictions_prefetch >= 1);
         assert!(stats.image_bytes <= DEFAULT_IMAGE_CACHE_BYTES);
         assert!(peak_concurrent_large_decodes() <= 1);
+    }
+
+    #[test]
+    fn lcd_rgb_and_bgr_align_subpixel_edges_and_isolate_caches() {
+        let chapter = sample_layout("IlIlIl 秋夜读书", TypographyConfig::default());
+        let palette = ThemeKind::Day.palette();
+        let mut renderer = PageRenderer::default();
+        assert_eq!(renderer.subpixel_mode(), SubpixelMode::Grayscale);
+
+        let gray = renderer.render_page(&chapter, 0, palette, 1, 1);
+        let gray_bytes = renderer.stats().glyph_bytes;
+        assert!(inked_pixels(&gray, palette) > 0);
+
+        renderer.set_subpixel_mode(SubpixelMode::LcdRgb);
+        let rgb = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!rgb.from_cache);
+        let rgb_bytes = renderer.stats().glyph_bytes;
+        assert!(rgb_bytes > gray_bytes);
+        assert_ne!(gray.rgba, rgb.rgba);
+
+        renderer.set_subpixel_mode(SubpixelMode::LcdBgr);
+        let bgr = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(!bgr.from_cache);
+        assert_ne!(rgb.rgba, bgr.rgba);
+
+        // On Day (dark ink on light bg), RGB and BGR should produce opposite R vs B edge polarity.
+        let mut rgb_b_darker_than_r = 0usize;
+        let mut bgr_r_darker_than_b = 0usize;
+        for (p_rgb, p_bgr) in rgb
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgr.rgba.as_chunks::<4>().0)
+        {
+            if i32::from(p_rgb[2]) + 15 < i32::from(p_rgb[0]) {
+                rgb_b_darker_than_r += 1;
+            }
+            if i32::from(p_bgr[0]) + 15 < i32::from(p_bgr[2]) {
+                bgr_r_darker_than_b += 1;
+            }
+        }
+        assert!(rgb_b_darker_than_r > 20);
+        assert!(bgr_r_darker_than_b > 20);
+
+        // Switching back to Grayscale hits its isolated cache entry.
+        renderer.set_subpixel_mode(SubpixelMode::Grayscale);
+        let gray_again = renderer.render_page(&chapter, 0, palette, 1, 1);
+        assert!(gray_again.from_cache);
+        assert_eq!(gray_again.rgba, gray.rgba);
     }
 }

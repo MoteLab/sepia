@@ -16,8 +16,8 @@ use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use directories::ProjectDirs;
 use sepia_core::{
-    BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, ThemeKind, TocItem,
-    book_key_for_path,
+    BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
+    TocItem, book_key_for_path,
 };
 use sepia_epub::EpubBook;
 use sepia_render::RenderCacheStats;
@@ -451,6 +451,7 @@ impl SepiaApp {
                 .settings
                 .page_params(self.show_toc, (w, h), self.scale_factor),
             palette: self.settings.theme.palette(),
+            subpixel_mode: self.settings.subpixel_mode,
             mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
             scroll_anchor_delta: self.session.scroll_anchor_delta(),
@@ -614,6 +615,20 @@ impl SepiaApp {
             return;
         }
         // Theme change ONLY bumps paint_generation — layout is reused verbatim.
+        self.session.gens.bump_paint();
+        self.session.pending_prefetch_dir = 0;
+        self.schedule(Action::Theme);
+    }
+
+    fn set_subpixel_mode(&mut self, mode: SubpixelMode) {
+        if self.settings.subpixel_mode == mode {
+            return;
+        }
+        self.settings.subpixel_mode = mode;
+        if self.shelf.is_some() {
+            return;
+        }
+        // Subpixel AA change ONLY bumps paint_generation — layout is reused verbatim.
         self.session.gens.bump_paint();
         self.session.pending_prefetch_dir = 0;
         self.schedule(Action::Theme);

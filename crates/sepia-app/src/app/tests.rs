@@ -3075,3 +3075,27 @@ fn same_book_dual_window_exit_order_preserves_latest_progress() {
     let verify_2 = open_window(dir.path(), &book_path);
     assert_eq!(verify_2.session.current_anchor, anchor_b2);
 }
+
+#[test]
+fn subpixel_mode_change_only_repaints_without_relayout() {
+    let (mut app, _wakes) = reader((900, 620));
+    assert_eq!(app.settings.subpixel_mode, SubpixelMode::Grayscale);
+    render(&mut app);
+    let anchor = app.session.current_anchor.clone();
+    let prev = app.session.gens;
+
+    for mode in [
+        SubpixelMode::LcdRgb,
+        SubpixelMode::LcdBgr,
+        SubpixelMode::Grayscale,
+    ] {
+        app.set_subpixel_mode(mode);
+        let result = request(&mut app);
+        app.apply_result(result);
+        assert_eq!(app.session.current_anchor, anchor);
+        assert_eq!(app.session.gens.layout, prev.layout);
+        assert!(app.last_layout_reused);
+        assert_eq!(app.last_layout_us, 0);
+    }
+    assert_eq!(app.session.gens.paint, prev.paint + 3);
+}

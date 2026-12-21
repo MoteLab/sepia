@@ -118,6 +118,25 @@ const fn rgb(hex: u32) -> [u8; 4] {
     [r, g, b, 255]
 }
 
+/// Text anti-aliasing mode. Grayscale is the default across all displays;
+/// LCD RGB/BGR subpixel modes are experimental and only intended for 1:1 physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubpixelMode {
+    #[default]
+    Grayscale,
+    LcdRgb,
+    LcdBgr,
+}
+
+impl SubpixelMode {
+    pub const CHOICES: [(Self, &'static str); 3] = [
+        (Self::Grayscale, "灰度（默认）"),
+        (Self::LcdRgb, "LCD RGB（实验）"),
+        (Self::LcdBgr, "LCD BGR（实验）"),
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypographyConfig {
     pub font_size: f32,
