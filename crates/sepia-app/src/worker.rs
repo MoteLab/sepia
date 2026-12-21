@@ -6,13 +6,21 @@ use std::thread;
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender};
 use sepia_core::{BookId, BookSource, ChapterDoc, ReadingAnchor, ThemePalette};
-use sepia_layout::{ChapterLayout, LayoutEngine, LayoutParams, ReflowCache, discover_font_dir};
+use sepia_layout::{
+    ChapterLayout, DEFAULT_LAYOUT_CACHE_BYTES, LayoutEngine, LayoutParams, ReflowCache,
+    discover_font_dir,
+};
 use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
 
 use crate::app::toc::ChapterToc;
 use crate::frame_log::Trace;
 use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, pair_pages};
 use crate::session::PageTarget;
+
+pub enum WorkerCommand {
+    Render(Box<RenderRequest>),
+    ReleaseForShelf,
+}
 
 pub struct RenderRequest {
     pub selection: Option<crate::search::Selection>,
@@ -54,6 +62,7 @@ pub struct RenderResult {
     pub layout_reused: bool,
     pub from_cache: bool,
     pub stats: RenderCacheStats,
+    pub layout_cache_bytes: usize,
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<[u8]>,
@@ -69,7 +78,126 @@ struct CachedLayout {
     chunk_index: usize,
     // Local page numbers repeat in each chunk, even within a single UI generation.
     cache_generation: u64,
+    bytes: usize,
+    last_used: u64,
     layout: ChapterLayout,
+}
+
+struct LayoutCache {
+    max_bytes: usize,
+    cur_bytes: usize,
+    tick: u64,
+    entries: Vec<CachedLayout>,
+}
+
+impl LayoutCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            cur_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.cur_bytes = 0;
+    }
+
+    fn clear_other_books(&mut self, book_id: BookId) {
+        self.entries.retain(|e| {
+            let keep = e.book_id == book_id;
+            if !keep {
+                self.cur_bytes = self.cur_bytes.saturating_sub(e.bytes);
+            }
+            keep
+        });
+    }
+
+    fn clear_inactive_scroll_frames(&mut self, active: usize) {
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if i != active
+                && let Some(map) = &mut entry.scroll_map
+            {
+                map.clear_frame();
+            }
+        }
+    }
+
+    fn find(
+        &mut self,
+        book_id: BookId,
+        spine_index: usize,
+        chunk_index: usize,
+        viewport: &LayoutParams,
+        spread: bool,
+    ) -> Option<usize> {
+        let pos = self.entries.iter().position(|cl| {
+            cl.book_id == book_id
+                && cl.spine_index == spine_index
+                && cl.chunk_index == chunk_index
+                && cl.viewport == *viewport
+                && cl.spread == spread
+        })?;
+        self.tick += 1;
+        self.entries[pos].last_used = self.tick;
+        Some(pos)
+    }
+
+    fn insert(&mut self, mut entry: CachedLayout) -> usize {
+        self.tick += 1;
+        entry.last_used = self.tick;
+        self.cur_bytes = self.cur_bytes.saturating_add(entry.bytes);
+        self.entries.push(entry);
+        self.entries.len() - 1
+    }
+
+    fn evict_to_fit(
+        &mut self,
+        active: &mut usize,
+        shared: &crate::scheduler::Shared,
+        reflow: &mut ReflowCache,
+    ) {
+        let total = |cache: &Self, reflow: &ReflowCache| {
+            cache
+                .cur_bytes
+                .saturating_add(reflow.approx_bytes())
+                .saturating_add(shared.doc_cache_bytes())
+        };
+        if total(self, reflow) <= self.max_bytes {
+            return;
+        }
+        // Under layout budget pressure: evict prefetched neighbor docs first,
+        // then non-active chapter layouts, then reflow shaping state.
+        shared.evict_prefetch();
+        while total(self, reflow) > self.max_bytes && self.entries.len() > 1 {
+            let Some(pos) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != *active)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let removed = self.entries.swap_remove(pos);
+            self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+            if *active == self.entries.len() {
+                *active = pos;
+            }
+        }
+        if total(self, reflow) > self.max_bytes {
+            reflow.clear();
+        }
+    }
+
+    fn total_bytes(&self, shared: &crate::scheduler::Shared, reflow: &ReflowCache) -> usize {
+        self.cur_bytes
+            .saturating_add(reflow.approx_bytes())
+            .saturating_add(shared.doc_cache_bytes())
+    }
 }
 
 /// Decodes a book's cover resource into a compact display thumbnail (never full-res).
@@ -101,7 +229,7 @@ pub fn decode_cover_thumbnail(
 
 pub fn spawn_render_worker(
     shared: crate::scheduler::Shared,
-    cmd_rx: Receiver<RenderRequest>,
+    cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<RenderResult>,
     latest_request: Arc<AtomicU64>,
     waker: Waker,
@@ -113,14 +241,27 @@ pub fn spawn_render_worker(
             let mut layout_engine = LayoutEngine::new(font_dir.as_deref());
             let mut renderer = PageRenderer::default();
             let mut reflow = ReflowCache::default();
-            let mut cached_layout: Option<CachedLayout> = None;
+            let mut layouts = LayoutCache::new(DEFAULT_LAYOUT_CACHE_BYTES);
             let mut dim_cache: HashMap<(BookId, String), Option<(u32, u32)>> = HashMap::new();
+            let mut last_book: Option<BookId> = None;
 
-            while let Ok(mut req) = cmd_rx.recv() {
+            while let Ok(mut cmd) = cmd_rx.recv() {
                 // Coalesce burst requests (rapid page flips / window resize drags).
                 while let Ok(newer) = cmd_rx.try_recv() {
-                    req = newer;
+                    cmd = newer;
                 }
+                let mut req = match cmd {
+                    WorkerCommand::ReleaseForShelf => {
+                        renderer.release_for_shelf();
+                        layouts.clear();
+                        reflow.clear();
+                        dim_cache.clear();
+                        shared.clear_other_books(None);
+                        last_book = None;
+                        continue;
+                    }
+                    WorkerCommand::Render(req) => *req,
+                };
                 let cancelled = || latest_request.load(Ordering::Relaxed) != req.request_id;
                 if cancelled() {
                     continue;
@@ -128,6 +269,12 @@ pub fn spawn_render_worker(
 
                 if let Some(trace) = &mut req.trace {
                     trace.worker_started();
+                }
+                if last_book != Some(req.book_id) {
+                    layouts.clear_other_books(req.book_id);
+                    dim_cache.retain(|(id, _), _| *id == req.book_id);
+                    shared.clear_other_books(Some(req.book_id));
+                    last_book = Some(req.book_id);
                 }
                 let doc = match shared.load(req.book_id, req.book.as_ref(), req.spine_index) {
                     Ok(doc) => doc,
@@ -154,6 +301,7 @@ pub fn spawn_render_worker(
                             layout_reused: false,
                             from_cache: false,
                             stats: renderer.stats(),
+                            layout_cache_bytes: layouts.total_bytes(&shared, &reflow),
                             width: 0,
                             height: 0,
                             rgba: Arc::from([]),
@@ -196,81 +344,96 @@ pub fn spawn_render_worker(
 
                 let decoder = renderer.set_book(req.book_id, req.book.as_ref());
                 let spread = req.mode == ReadingMode::Spread;
-                let (layout_reused, layout_elapsed_us) = match &cached_layout {
-                    Some(cl)
-                        if cl.book_id == req.book_id
-                            && cl.spine_index == req.spine_index
-                            && cl.chunk_index == chunk_index
-                            && cl.viewport == req.params
-                            && cl.spread == spread =>
-                    {
-                        (true, 0)
-                    }
-                    _ => {
-                        let book_ref = req.book.as_ref();
-                        let book_id = req.book_id;
-                        let mut sizer =
-                            |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
-                                if img.is_svg
-                                    && let Some(inline) = img.inline_svg.as_deref()
-                                {
-                                    return decoder.probe_dimensions(inline.as_bytes(), true).ok();
-                                }
-                                let cache_key = (book_id, img.resource_key.clone());
-                                if let Some(&cached) = dim_cache.get(&cache_key) {
-                                    return cached;
-                                }
-                                let dims = book_ref.load_resource(&img.resource_key).ok().and_then(
-                                    |res| decoder.probe_dimensions(&res.bytes, img.is_svg).ok(),
-                                );
-                                if dim_cache.len() > 256 {
-                                    dim_cache.clear();
-                                }
-                                dim_cache.insert(cache_key, dims);
-                                dims
-                            };
-
-                        let Some(mut ch) = reflow.try_layout_chunk(
-                            &mut layout_engine,
-                            &doc,
-                            chunk_index,
-                            &req.mode.column_params(&req.params),
-                            &mut sizer,
-                            &cancelled,
-                        ) else {
-                            continue;
-                        };
-                        if spread {
-                            pair_pages(&mut ch, req.params.viewport_width_px);
+                let (mut active_idx, layout_reused, layout_elapsed_us) = if let Some(idx) = layouts
+                    .find(
+                        req.book_id,
+                        req.spine_index,
+                        chunk_index,
+                        &req.params,
+                        spread,
+                    ) {
+                    (idx, true, 0)
+                } else {
+                    let book_ref = req.book.as_ref();
+                    let book_id = req.book_id;
+                    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
+                        if img.is_svg
+                            && let Some(inline) = img.inline_svg.as_deref()
+                        {
+                            return decoder.probe_dimensions(inline.as_bytes(), true).ok();
                         }
-                        let elapsed = ch.layout_elapsed_us;
-                        cached_layout = Some(CachedLayout {
-                            book_id: req.book_id,
-                            spine_index: req.spine_index,
-                            viewport: req.params.clone(),
-                            spread,
-                            scroll_map: None,
-                            chunk_index,
-                            cache_generation: req.request_id,
-                            layout: ch,
-                        });
-                        (false, elapsed)
+                        let cache_key = (book_id, img.resource_key.clone());
+                        if let Some(&cached) = dim_cache.get(&cache_key) {
+                            return cached;
+                        }
+                        let dims = book_ref
+                            .load_resource(&img.resource_key)
+                            .ok()
+                            .and_then(|res| decoder.probe_dimensions(&res.bytes, img.is_svg).ok());
+                        if dim_cache.len() > 256 {
+                            dim_cache.clear();
+                        }
+                        dim_cache.insert(cache_key, dims);
+                        dims
+                    };
+
+                    let Some(mut ch) = reflow.try_layout_chunk(
+                        &mut layout_engine,
+                        &doc,
+                        chunk_index,
+                        &req.mode.column_params(&req.params),
+                        &mut sizer,
+                        &cancelled,
+                    ) else {
+                        continue;
+                    };
+                    if spread {
+                        pair_pages(&mut ch, req.params.viewport_width_px);
                     }
+                    let elapsed = ch.layout_elapsed_us;
+                    let bytes = ch.approx_bytes();
+                    let idx = layouts.insert(CachedLayout {
+                        book_id: req.book_id,
+                        spine_index: req.spine_index,
+                        viewport: req.params.clone(),
+                        spread,
+                        scroll_map: None,
+                        chunk_index,
+                        cache_generation: req.request_id,
+                        bytes,
+                        last_used: 0,
+                        layout: ch,
+                    });
+                    (idx, false, elapsed)
                 };
+                layouts.evict_to_fit(&mut active_idx, &shared, &mut reflow);
+                layouts.clear_inactive_scroll_frames(active_idx);
 
                 if cancelled() {
                     continue;
                 }
 
-                let cached = cached_layout.as_mut().unwrap();
+                let cached = &mut layouts.entries[active_idx];
                 let chapter = &cached.layout;
                 let page_count = chapter.page_count();
                 if req.mode == ReadingMode::Scroll {
+                    let old_map_bytes = cached
+                        .scroll_map
+                        .as_ref()
+                        .map_or(0, ScrollMap::approx_bytes);
                     cached
                         .scroll_map
                         .get_or_insert_with(|| ScrollMap::new(chapter));
-                } else {
-                    cached.scroll_map = None;
+                    let new_map_bytes = cached
+                        .scroll_map
+                        .as_ref()
+                        .map_or(0, ScrollMap::approx_bytes);
+                    cached.bytes = cached
+                        .bytes
+                        .saturating_sub(old_map_bytes)
+                        .saturating_add(new_map_bytes);
+                } else if let Some(old_map) = cached.scroll_map.take() {
+                    cached.bytes = cached.bytes.saturating_sub(old_map.approx_bytes());
                 }
                 let map = cached.scroll_map.as_mut();
                 let (page_index, anchor, scroll) = locate(&req, chapter, &doc, map.as_deref());
@@ -312,6 +475,7 @@ pub fn spawn_render_worker(
                     continue;
                 }
 
+                let cache_generation = cached.cache_generation;
                 if let Some(trace) = &mut req.trace {
                     trace.worker_finished();
                 }
@@ -334,6 +498,7 @@ pub fn spawn_render_worker(
                     layout_reused,
                     from_cache: rendered.from_cache,
                     stats: renderer.stats(),
+                    layout_cache_bytes: layouts.total_bytes(&shared, &reflow),
                     width: rendered.width,
                     height: rendered.height,
                     rgba: rendered.rgba,
@@ -342,20 +507,22 @@ pub fn spawn_render_worker(
                 });
                 waker.wake();
 
-                // P2 prefetch: pre-render adjacent page into L2 cache if no newer request arrived.
+                // P2 prefetch: pre-render adjacent page into L2 cache if budget allows
+                // without evicting the visible page and no newer request arrived.
                 let skip_prefetch = || cancelled() || shared.interaction_pending();
                 if scroll.is_none() && req.prefetch_dir != 0 && !skip_prefetch() {
                     let next_page = (page_index as isize + req.prefetch_dir as isize)
                         .clamp(0, page_count.saturating_sub(1) as isize)
                         as usize;
                     if next_page != page_index {
+                        let chapter = &layouts.entries[active_idx].layout;
                         let mut prefetch_loader =
                             |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
-                        let _ = renderer.try_render_page(
+                        let _ = renderer.try_prefetch_page(
                             chapter,
                             next_page,
                             req.palette,
-                            (cached.cache_generation, req.paint_generation),
+                            (cache_generation, req.paint_generation),
                             Some(&mut prefetch_loader),
                             &skip_prefetch,
                         );

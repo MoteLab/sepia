@@ -822,17 +822,23 @@ impl SepiaApp {
         } else {
             format!("光栅 {:.1}ms", self.last_render_us as f64 / 1000.0)
         };
+        let search_bytes = self
+            .search
+            .as_ref()
+            .map_or(0, crate::search::Search::approx_bytes);
         let dpi = self.scale_factor / ui.zoom() * 100.0;
         let muted = ui.theme().muted_foreground;
         ui.icon(IconName::Info).size(15).text_color(muted).tooltip(format_args!(
-            "B{}:@{}  ·  DPI {:.0}%  ·  {}×{}\n{}  ·  {}\n图 {:.1} MB  ·  字 {:.0} KB  ·  页 {:.1} MB",
+            "B{}:@{}  ·  DPI {:.0}%  ·  {}×{}\n{}  ·  {}\n字 {:.1} MB  ·  页 {:.1} MB  ·  图 {:.1} MB  ·  排 {:.1} MB  ·  搜 {:.1} MB",
             self.session.current_anchor.block_index,
             self.session.current_anchor.byte_offset,
             dpi,
             self.viewport_phys.0, self.viewport_phys.1, layout, render,
-            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
-            self.last_stats.glyph_bytes as f64 / 1024.0,
+            self.last_stats.glyph_bytes as f64 / (1024.0 * 1024.0),
             self.last_stats.page_bytes as f64 / (1024.0 * 1024.0),
+            self.last_stats.image_bytes as f64 / (1024.0 * 1024.0),
+            self.last_layout_cache_bytes as f64 / (1024.0 * 1024.0),
+            search_bytes as f64 / (1024.0 * 1024.0),
         ));
     }
 }

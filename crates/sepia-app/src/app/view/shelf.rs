@@ -595,6 +595,11 @@ impl SepiaApp {
             self.marks = None;
             self.show_toc = false;
             self.set_toc_sliding(false);
+            self.clear_page(None);
+            self.last_layout_cache_bytes = 0;
+            if let Some(tx) = &self.worker_tx {
+                let _ = tx.send(crate::worker::WorkerCommand::ReleaseForShelf);
+            }
         }
     }
 

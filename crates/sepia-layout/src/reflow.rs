@@ -5,8 +5,12 @@ use sepia_core::{ChapterDoc, ImageBlockData};
 
 use crate::{ChapterLayout, LayoutEngine, LayoutParams, RunColorKind, chunk_range};
 
+/// Resident byte budget for chapter layouts, reflow state, and parsed chapter docs (16 MiB).
+pub const DEFAULT_LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) struct Shaped {
     pub leading: f32,
+    pub approx_bytes: usize,
     pub layout: Layout<RunColorKind>,
 }
 
@@ -23,6 +27,22 @@ pub struct ReflowCache {
 }
 
 impl ReflowCache {
+    pub fn approx_bytes(&self) -> usize {
+        let mut total =
+            std::mem::size_of::<Self>() + self.blocks.capacity() * std::mem::size_of::<Slot>();
+        for slot in self.blocks.iter().flatten() {
+            total += slot.approx_bytes;
+        }
+        total
+    }
+
+    pub fn clear(&mut self) {
+        self.doc = Weak::new();
+        self.previous = None;
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+    }
+
     pub fn layout_chunk<F>(
         &mut self,
         engine: &mut LayoutEngine,

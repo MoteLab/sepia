@@ -10,6 +10,8 @@ use sepia_core::{BookId, BookSource, ChapterDoc, SearchSegment};
 use crate::scheduler::Shared;
 
 const LIMIT: usize = 5000;
+/// Resident byte budget for search results and normalized text buffers (8 MiB).
+pub const DEFAULT_SEARCH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -22,6 +24,12 @@ pub struct Match {
     pub selection: Selection,
     pub excerpt: String,
     pub chapter: Arc<str>,
+}
+
+impl Match {
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.excerpt.capacity()
+    }
 }
 
 fn lower(text: &str) -> String {
@@ -78,9 +86,11 @@ fn scan(
     spine: usize,
     keyword: &str,
     remaining: usize,
+    remaining_bytes: usize,
     cancelled: impl Fn() -> bool,
 ) -> Vec<Match> {
     let mut hits = Vec::new();
+    let mut bytes_used = 0usize;
     let finder = Finder::new(keyword);
     let mut folded = Folded::default();
     let mut tail = String::new();
@@ -108,7 +118,7 @@ fn scan(
             let start = before.char_indices().rev().nth(11).map_or(0, |(i, _)| i);
             let end = to as usize + after.char_indices().nth(26).map_or(after.len(), |(i, _)| i);
             let excerpt = tail[start..end].replace(['\n', '\r'], " ");
-            hits.push(Match {
+            let hit = Match {
                 selection: Selection {
                     spine,
                     block: block.block_index,
@@ -116,7 +126,13 @@ fn scan(
                 },
                 excerpt,
                 chapter: chapter.clone(),
-            });
+            };
+            let hit_bytes = hit.approx_bytes();
+            if bytes_used.saturating_add(hit_bytes) > remaining_bytes {
+                return hits;
+            }
+            bytes_used += hit_bytes;
+            hits.push(hit);
             if hits.len() >= remaining {
                 return hits;
             }
@@ -136,7 +152,9 @@ fn scan(
 
 struct Batch {
     matches: Vec<Match>,
+    bytes: usize,
     failed: bool,
+    capped: bool,
     last: bool,
 }
 
@@ -151,7 +169,7 @@ struct Task {
 }
 
 impl Task {
-    fn submit(self, spine: usize, remaining: usize) {
+    fn submit(self, spine: usize, remaining: usize, remaining_bytes: usize) {
         self.shared.clone().interactive(move || {
             let cancelled = || self.token.strong_count() == 0;
             if cancelled() {
@@ -162,16 +180,29 @@ impl Task {
             };
             let doc = self.shared.for_search(self.id, book.as_ref(), spine);
             let matches = doc.as_ref().map_or_else(Vec::new, |doc| {
-                scan(doc, spine, &self.keyword, remaining, cancelled)
+                scan(
+                    doc,
+                    spine,
+                    &self.keyword,
+                    remaining,
+                    remaining_bytes,
+                    cancelled,
+                )
             });
+            let batch_bytes: usize = matches.iter().map(Match::approx_bytes).sum();
             let left = remaining - matches.len();
-            let last = left == 0 || spine + 1 >= book.spine().len();
+            let left_bytes = remaining_bytes.saturating_sub(batch_bytes);
+            let budget_full = left_bytes < std::mem::size_of::<Match>() + 64;
+            let capped = left == 0 || budget_full;
+            let last = capped || spine + 1 >= book.spine().len();
             if cancelled()
                 || self
                     .results
                     .send(Batch {
                         matches,
+                        bytes: batch_bytes,
                         failed: doc.is_none(),
+                        capped,
                         last,
                     })
                     .is_err()
@@ -180,7 +211,7 @@ impl Task {
             }
             self.waker.wake();
             if !last {
-                self.submit(spine + 1, left);
+                self.submit(spine + 1, left, left_bytes);
             }
         });
     }
@@ -191,15 +222,28 @@ pub struct Search {
     pub query: String,
     pub matches: Vec<Match>,
     pub skipped: usize,
+    match_bytes: usize,
+    capped: bool,
     token: Option<Arc<()>>,
     batches: Option<Receiver<Batch>>,
     pub focus: bool,
 }
 
 impl Search {
+    pub fn approx_bytes(&self) -> usize {
+        self.query.capacity()
+            + self.matches.capacity() * std::mem::size_of::<Match>()
+            + self
+                .match_bytes
+                .saturating_sub(self.matches.len() * std::mem::size_of::<Match>())
+    }
+
     pub fn start(&mut self, shared: Shared, id: BookId, book: &Arc<dyn BookSource>, waker: Waker) {
         self.cancel();
         self.matches.clear();
+        self.matches.shrink_to_fit();
+        self.match_bytes = 0;
+        self.capped = false;
         self.skipped = 0;
         let keyword = lower(self.query.trim());
         if keyword.is_empty() || book.spine().is_empty() {
@@ -218,7 +262,8 @@ impl Search {
             waker,
         };
         self.token = Some(token);
-        task.submit(0, LIMIT);
+        let budget = DEFAULT_SEARCH_CACHE_BYTES.saturating_sub(self.query.capacity());
+        task.submit(0, LIMIT, budget);
     }
 
     pub fn cancel(&mut self) {
@@ -228,8 +273,10 @@ impl Search {
 
     pub fn poll(&mut self) {
         while let Some(batch) = self.batches.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.match_bytes = self.match_bytes.saturating_add(batch.bytes);
             self.matches.extend(batch.matches);
             self.skipped += usize::from(batch.failed);
+            self.capped |= batch.capped;
             if batch.last {
                 self.cancel();
             }
@@ -240,7 +287,7 @@ impl Search {
         let n = self.matches.len();
         if self.batches.is_some() {
             format!("正在搜索 · {n} 处")
-        } else if n == LIMIT {
+        } else if self.capped || n == LIMIT {
             format!("仅显示前 {n} 处")
         } else if self.skipped > 0 {
             format!("{n} 处 · 跳过 {} 章", self.skipped)
@@ -280,7 +327,7 @@ mod tests {
             ("k后", "K后"),
             ("后", "后"),
         ] {
-            let hits = scan(&doc, 0, q, 5, || false);
+            let hits = scan(&doc, 0, q, 5, DEFAULT_SEARCH_CACHE_BYTES, || false);
             assert_eq!(hits.len(), 1);
             let range = &hits[0].selection.bytes;
             assert_eq!(
@@ -300,9 +347,38 @@ mod tests {
         );
         let doc = ChapterDoc::new("a", "章", vec![block]);
         assert!(doc.blocks.len() > 1);
-        let hits = scan(&doc, 0, "abc", 10, || false);
+        let hits = scan(&doc, 0, "abc", 10, DEFAULT_SEARCH_CACHE_BYTES, || false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].selection.bytes, 4095..4098);
-        assert!(scan(&doc, 0, "x", 10, || true).is_empty());
+        assert!(scan(&doc, 0, "x", 10, DEFAULT_SEARCH_CACHE_BYTES, || true).is_empty());
+    }
+
+    #[test]
+    fn search_respects_byte_budget_and_reclaims_memory_on_clear() {
+        let repeated = "测试关键词出现很多次。".repeat(300);
+        let doc = ChapterDoc::from_plain_text("a", "章", &repeated);
+        let hits = scan(&doc, 0, "关键词", 5000, 1024, || false);
+        let bytes: usize = hits.iter().map(Match::approx_bytes).sum();
+        assert!(!hits.is_empty());
+        assert!(bytes <= 1024, "expected search scan <= 1024 B, got {bytes}");
+
+        let mut search = Search {
+            query: "关键词".into(),
+            matches: hits,
+            match_bytes: bytes,
+            ..Default::default()
+        };
+        assert!(search.approx_bytes() > 0 && search.approx_bytes() <= DEFAULT_SEARCH_CACHE_BYTES);
+        search.query.clear();
+        let book: Arc<dyn BookSource> =
+            Arc::new(sepia_core::PlainTextBook::single_chapter("书", "a", "x"));
+        search.start(
+            crate::scheduler::Scheduler::default().shared,
+            BookId(1),
+            &book,
+            Waker::new(|| {}),
+        );
+        assert!(search.matches.is_empty());
+        assert_eq!(search.matches.capacity(), 0);
     }
 }

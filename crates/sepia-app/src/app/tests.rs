@@ -2730,3 +2730,48 @@ fn find_cancels_older_queries_jumps_and_highlights_only_the_matching_text() {
     assert!(changed > 100 && changed < 6000, "{changed} changed pixels");
     assert_eq!(app.page_revision, revision);
 }
+
+#[test]
+fn cache_budgets_stay_within_88_mib_during_4k_flips_and_zoom() {
+    use sepia_layout::DEFAULT_LAYOUT_CACHE_BYTES;
+    use sepia_render::{
+        DEFAULT_GLYPH_CACHE_BYTES, DEFAULT_IMAGE_CACHE_BYTES, DEFAULT_PAGE_CACHE_BYTES,
+    };
+
+    let (mut app, _wakes) = reader((3840, 2160));
+    app.set_viewport((3840, 2160), 2.0);
+    render(&mut app);
+
+    // Rapid 4K page turns: page cache must stay <= 32 MiB and prefetch must not evict visible.
+    for _ in 0..4 {
+        if app.session.page_index + 1 < app.session.page_count {
+            app.turn_page(1);
+            render(&mut app);
+        }
+        let s = app.last_stats;
+        let layout = app.last_layout_cache_bytes;
+        let search = app
+            .search
+            .as_ref()
+            .map_or(0, crate::search::Search::approx_bytes);
+        assert!(s.glyph_bytes <= DEFAULT_GLYPH_CACHE_BYTES);
+        assert!(s.page_bytes <= DEFAULT_PAGE_CACHE_BYTES);
+        assert!(s.image_bytes <= DEFAULT_IMAGE_CACHE_BYTES);
+        assert!(layout <= DEFAULT_LAYOUT_CACHE_BYTES);
+        assert!(search <= crate::search::DEFAULT_SEARCH_CACHE_BYTES);
+        let total = s.glyph_bytes + s.page_bytes + s.image_bytes + layout + search;
+        assert!(
+            total <= 88 * 1024 * 1024,
+            "total cache exceeded 88 MiB: {total}"
+        );
+        assert_eq!(s.page_evictions_visible, 0);
+    }
+
+    // Zoom / DPI transitions drop stale page generations immediately.
+    for (w, h, scale) in [(1920, 1080, 1.25), (2560, 1440, 1.5), (1280, 720, 1.0)] {
+        app.set_viewport((w, h), scale);
+        render(&mut app);
+        assert!(app.last_stats.page_bytes <= DEFAULT_PAGE_CACHE_BYTES);
+        assert!(app.last_layout_cache_bytes <= DEFAULT_LAYOUT_CACHE_BYTES);
+    }
+}

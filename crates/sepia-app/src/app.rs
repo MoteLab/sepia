@@ -27,7 +27,7 @@ use crate::frame_log::{Action, FrameLog, Trace};
 use crate::presentation::ReadingMode;
 use crate::scheduler::{Plan, Scheduler};
 use crate::session::{PageTarget, ReadingSession};
-use crate::worker::{RenderRequest, RenderResult, spawn_render_worker};
+use crate::worker::{RenderRequest, RenderResult, WorkerCommand, spawn_render_worker};
 use cover::CoverLoader;
 use progress::ProgressWriter;
 use settings::{Settings, SettingsFile};
@@ -183,6 +183,7 @@ pub(crate) struct SepiaApp {
     last_layout_reused: bool,
     last_from_cache: bool,
     last_stats: RenderCacheStats,
+    last_layout_cache_bytes: usize,
     pub(crate) stale_drops: u64,
 
     library_dir: Option<PathBuf>,
@@ -191,7 +192,7 @@ pub(crate) struct SepiaApp {
     restore_failed: bool,
     close_failed: bool,
 
-    worker_tx: Option<Sender<RenderRequest>>,
+    worker_tx: Option<Sender<WorkerCommand>>,
     pub(crate) worker_rx: Option<Receiver<RenderResult>>,
 }
 
@@ -241,6 +242,7 @@ impl SepiaApp {
             last_layout_reused: false,
             last_from_cache: false,
             last_stats: RenderCacheStats::default(),
+            last_layout_cache_bytes: 0,
             stale_drops: 0,
             library_dir: None,
             library: None,
@@ -432,7 +434,7 @@ impl SepiaApp {
         }
         let entry = &self.books[self.active_book_idx];
         let request_id = self.session.next_request();
-        let _ = tx.send(RenderRequest {
+        let _ = tx.send(WorkerCommand::Render(Box::new(RenderRequest {
             selection: self.selection.clone(),
             request_id,
             trace: self
@@ -454,7 +456,7 @@ impl SepiaApp {
             scroll_anchor_delta: self.session.scroll_anchor_delta(),
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
-        });
+        })));
     }
 
     fn poll_render_results(&mut self) {
@@ -511,6 +513,7 @@ impl SepiaApp {
         self.last_layout_reused = res.layout_reused;
         self.last_from_cache = res.from_cache;
         self.last_stats = res.stats;
+        self.last_layout_cache_bytes = res.layout_cache_bytes;
         self.regions = res.regions;
         self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
         self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);

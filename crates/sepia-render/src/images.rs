@@ -5,8 +5,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use image::imageops::FilterType;
-use image::{ImageReader, Limits};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits};
 use sepia_core::{BookSource, MAX_IMAGE_PIXELS};
 
 pub const DEFAULT_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -216,19 +215,17 @@ impl ImageDecoder {
             .decode()
             .map_err(|e| ImageError::DecodeFailed(e.to_string()))?;
 
-        // Drop the original buffer before converting the resized image to RGBA.
-        let rgba_img = if img.width() != out_w || img.height() != out_h {
-            let resized = img.resize_exact(out_w, out_h, FilterType::Triangle);
-            drop(img);
-            resized.to_rgba8()
+        // Resample directly into the final RGBA8 display buffer without allocating
+        // an intermediate full-width Rgba32F image (saves ~100–200 MiB on 12–32M px images).
+        let raw = if img.width() != out_w || img.height() != out_h {
+            resample_to_rgba8(&img, out_w, out_h)
         } else {
-            img.to_rgba8()
+            img.into_rgba8().into_raw()
         };
-        let (w, h) = rgba_img.dimensions();
         Ok(DecodedImage {
-            width: w,
-            height: h,
-            rgba: Arc::from(rgba_img.into_raw()),
+            width: out_w,
+            height: out_h,
+            rgba: Arc::from(raw),
         })
     }
 
@@ -349,6 +346,242 @@ fn fit_preserving_aspect(nat_w: u32, nat_h: u32, max_w: u32, max_h: u32) -> (u32
     let w = ((nat_w as f64 * scale).round() as u32).clamp(1, max_w.max(1));
     let h = ((nat_h as f64 * scale).round() as u32).clamp(1, max_h.max(1));
     (w, h)
+}
+
+/// Resamples `img` directly into a straight-alpha RGBA8 buffer of `(out_w, out_h)`.
+/// Uses exact area-box averaging for downscaling (~`out_w * 16 B` scratch) and
+/// bilinear interpolation when upscaling, avoiding `image::resize_exact`'s huge
+/// `Rgba32FImage` intermediate allocation on multi-megapixel book illustrations.
+fn resample_to_rgba8(img: &DynamicImage, out_w: u32, out_h: u32) -> Vec<u8> {
+    let (src_w, src_h) = img.dimensions();
+    if out_w <= src_w && out_h <= src_h {
+        downscale_area_rgba8(img, src_w, src_h, out_w, out_h)
+    } else {
+        upscale_bilinear_rgba8(img, src_w, src_h, out_w, out_h)
+    }
+}
+
+#[inline]
+fn sample_rgba(img: &DynamicImage, x: u32, y: u32) -> [f32; 4] {
+    match img {
+        DynamicImage::ImageRgba8(buf) => {
+            let p = buf.get_pixel(x, y).0;
+            [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]
+        }
+        DynamicImage::ImageRgb8(buf) => {
+            let p = buf.get_pixel(x, y).0;
+            [p[0] as f32, p[1] as f32, p[2] as f32, 255.0]
+        }
+        DynamicImage::ImageLuma8(buf) => {
+            let v = buf.get_pixel(x, y).0[0] as f32;
+            [v, v, v, 255.0]
+        }
+        DynamicImage::ImageLumaA8(buf) => {
+            let p = buf.get_pixel(x, y).0;
+            let v = p[0] as f32;
+            [v, v, v, p[1] as f32]
+        }
+        other => {
+            let p = other.get_pixel(x, y).0;
+            [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]
+        }
+    }
+}
+
+struct AxisSpan {
+    start: u32,
+    end: u32,
+    first_w: f32,
+    last_w: f32,
+}
+
+fn build_area_spans(src: u32, dst: u32) -> Vec<AxisSpan> {
+    let scale = src as f32 / dst as f32;
+    (0..dst)
+        .map(|o| {
+            let f0 = o as f32 * scale;
+            let f1 = ((o + 1) as f32 * scale).min(src as f32);
+            let start = (f0.floor() as u32).min(src - 1);
+            let end = (f1.ceil() as u32).clamp(start + 1, src);
+            let first_w = if end == start + 1 {
+                f1 - f0
+            } else {
+                (start + 1) as f32 - f0
+            };
+            let last_w = if end == start + 1 {
+                0.0
+            } else {
+                (f1 - (end - 1) as f32).max(0.0)
+            };
+            AxisSpan {
+                start,
+                end,
+                first_w,
+                last_w,
+            }
+        })
+        .collect()
+}
+
+fn downscale_area_rgba8(
+    img: &DynamicImage,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    let x_spans = build_area_spans(src_w, out_w);
+    let y_spans = build_area_spans(src_h, out_h);
+    let inv_area = (out_w as f32 * out_h as f32) / (src_w as f32 * src_h as f32);
+    let mut row_accum = vec![[0.0f32; 4]; out_w as usize];
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+
+    for (oy, ys) in y_spans.iter().enumerate() {
+        row_accum.fill([0.0; 4]);
+        for sy in ys.start..ys.end {
+            let wy = if sy == ys.start {
+                ys.first_w
+            } else if sy + 1 == ys.end {
+                ys.last_w
+            } else {
+                1.0
+            };
+            if wy <= 0.0 {
+                continue;
+            }
+            match img {
+                DynamicImage::ImageRgba8(buf) => {
+                    let row = &buf.as_raw()[(sy as usize) * (src_w as usize) * 4..];
+                    accumulate_row_rgba(&x_spans, row, wy, &mut row_accum);
+                }
+                DynamicImage::ImageRgb8(buf) => {
+                    let row = &buf.as_raw()[(sy as usize) * (src_w as usize) * 3..];
+                    accumulate_row_rgb(&x_spans, row, wy, &mut row_accum);
+                }
+                _ => {
+                    for (ox, xs) in x_spans.iter().enumerate() {
+                        let mut acc = [0.0f32; 4];
+                        for sx in xs.start..xs.end {
+                            let wx = if sx == xs.start {
+                                xs.first_w
+                            } else if sx + 1 == xs.end {
+                                xs.last_w
+                            } else {
+                                1.0
+                            };
+                            let p = sample_rgba(img, sx, sy);
+                            acc[0] += p[0] * wx;
+                            acc[1] += p[1] * wx;
+                            acc[2] += p[2] * wx;
+                            acc[3] += p[3] * wx;
+                        }
+                        row_accum[ox][0] += acc[0] * wy;
+                        row_accum[ox][1] += acc[1] * wy;
+                        row_accum[ox][2] += acc[2] * wy;
+                        row_accum[ox][3] += acc[3] * wy;
+                    }
+                }
+            }
+        }
+        let dst_row = &mut out[oy * (out_w as usize) * 4..(oy + 1) * (out_w as usize) * 4];
+        for (ox, acc) in row_accum.iter().enumerate() {
+            let d = ox * 4;
+            dst_row[d] = (acc[0] * inv_area).round().clamp(0.0, 255.0) as u8;
+            dst_row[d + 1] = (acc[1] * inv_area).round().clamp(0.0, 255.0) as u8;
+            dst_row[d + 2] = (acc[2] * inv_area).round().clamp(0.0, 255.0) as u8;
+            dst_row[d + 3] = (acc[3] * inv_area).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+fn accumulate_row_rgba(x_spans: &[AxisSpan], row: &[u8], wy: f32, row_accum: &mut [[f32; 4]]) {
+    for (ox, xs) in x_spans.iter().enumerate() {
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut a = 0.0f32;
+        for sx in xs.start..xs.end {
+            let wx = if sx == xs.start {
+                xs.first_w
+            } else if sx + 1 == xs.end {
+                xs.last_w
+            } else {
+                1.0
+            };
+            let idx = (sx as usize) * 4;
+            r += row[idx] as f32 * wx;
+            g += row[idx + 1] as f32 * wx;
+            b += row[idx + 2] as f32 * wx;
+            a += row[idx + 3] as f32 * wx;
+        }
+        row_accum[ox][0] += r * wy;
+        row_accum[ox][1] += g * wy;
+        row_accum[ox][2] += b * wy;
+        row_accum[ox][3] += a * wy;
+    }
+}
+
+fn accumulate_row_rgb(x_spans: &[AxisSpan], row: &[u8], wy: f32, row_accum: &mut [[f32; 4]]) {
+    for (ox, xs) in x_spans.iter().enumerate() {
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for sx in xs.start..xs.end {
+            let wx = if sx == xs.start {
+                xs.first_w
+            } else if sx + 1 == xs.end {
+                xs.last_w
+            } else {
+                1.0
+            };
+            let idx = (sx as usize) * 3;
+            r += row[idx] as f32 * wx;
+            g += row[idx + 1] as f32 * wx;
+            b += row[idx + 2] as f32 * wx;
+            w_sum += wx;
+        }
+        row_accum[ox][0] += r * wy;
+        row_accum[ox][1] += g * wy;
+        row_accum[ox][2] += b * wy;
+        row_accum[ox][3] += 255.0 * w_sum * wy;
+    }
+}
+
+fn upscale_bilinear_rgba8(
+    img: &DynamicImage,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let scale_x = src_w as f32 / out_w as f32;
+    let scale_y = src_h as f32 / out_h as f32;
+    for oy in 0..out_h {
+        let fy = ((oy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+        for ox in 0..out_w {
+            let fx = ((ox as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+            let c00 = sample_rgba(img, x0, y0);
+            let c10 = sample_rgba(img, x1, y0);
+            let c01 = sample_rgba(img, x0, y1);
+            let c11 = sample_rgba(img, x1, y1);
+            let d = (oy as usize * out_w as usize + ox as usize) * 4;
+            for ch in 0..4 {
+                let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+                let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+                out[d + ch] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Lightweight SVG natural dimension probe (`viewBox` or `width`/`height` attributes).
@@ -494,7 +727,7 @@ pub(crate) struct CachedImageEntry {
 
 /// Byte-budgeted LRU cache for downsampled display-sized images (24 MiB default).
 pub(crate) struct ImageCache {
-    max_bytes: usize,
+    pub(crate) max_bytes: usize,
     pub(crate) cur_bytes: usize,
     tick: u64,
     pub(crate) hits: u64,
@@ -517,6 +750,21 @@ impl ImageCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.cur_bytes = 0;
+    }
+
+    pub(crate) fn evict_to_bytes(&mut self, target_bytes: usize) {
+        while self.cur_bytes > target_bytes && !self.entries.is_empty() {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest
+                && let Some(removed) = self.entries.remove(&k)
+            {
+                self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+            }
+        }
     }
 
     pub(crate) fn get(&mut self, key: &ImageCacheKey) -> Option<DecodedImage> {
@@ -548,17 +796,6 @@ impl ImageCache {
             self.cur_bytes = self.cur_bytes.saturating_sub(old.bytes);
         }
         self.cur_bytes += bytes;
-        while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| *k);
-            if let Some(k) = oldest
-                && let Some(removed) = self.entries.remove(&k)
-            {
-                self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
-            }
-        }
+        self.evict_to_bytes(self.max_bytes);
     }
 }

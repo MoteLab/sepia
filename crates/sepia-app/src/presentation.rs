@@ -143,6 +143,14 @@ impl ScrollMap {
         }
     }
 
+    pub fn clear_frame(&mut self) {
+        self.previous = None;
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.starts.capacity() * std::mem::size_of::<u32>()
+    }
+
     fn position(&self, y: u32) -> ScrollPosition {
         let limit = self.starts.last().unwrap().saturating_sub(self.visible);
         ScrollPosition {
