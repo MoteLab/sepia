@@ -100,52 +100,85 @@ impl LayoutEngine {
     ) where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
-        let needs_clusters = chapter.pages.iter().any(|page| {
-            page.lines
-                .iter()
-                .any(|line| line.block_index == block_index && line.clusters.is_empty())
-        });
-        if !needs_clusters {
-            return;
+        self.try_populate_block_clusters(
+            doc,
+            chapter,
+            column_params,
+            block_index,
+            image_sizer,
+            &|| false,
+        )
+        .expect("unconditional cluster computation");
+    }
+
+    /// Stop between fragments on superseding navigation, leaving the cached layout intact.
+    pub fn try_populate_block_clusters<F>(
+        &mut self,
+        doc: &ChapterDoc,
+        chapter: &mut ChapterLayout,
+        column_params: &LayoutParams,
+        block_index: u32,
+        image_sizer: &mut F,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<()>
+    where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let mut lines = chapter
+            .pages
+            .iter()
+            .flat_map(|page| &page.lines)
+            .filter(|line| line.block_index == block_index);
+        let Some(first) = lines.next() else {
+            return Some(());
+        };
+        if !first.clusters.is_empty() && !lines.clone().any(|line| line.clusters.is_empty()) {
+            return Some(());
         }
-        let start = doc.blocks.partition_point(|b| b.block_index < block_index);
-        let end = doc.blocks[start..].partition_point(|b| b.block_index == block_index) + start;
-        if start >= end {
-            return;
+        // Bound the semantic block by the source bytes represented in this layout.
+        // The last line's exclusive end may be the start of the next virtual chunk.
+        let last = lines.next_back().unwrap_or(first);
+        let after_fragment = |offset| {
+            doc.blocks
+                .partition_point(|b| (b.block_index, b.base_byte_offset) <= (block_index, offset))
+        };
+        let start = after_fragment(first.byte_start).saturating_sub(1);
+        let end = after_fragment(last.byte_end.saturating_sub(1).max(first.byte_start));
+        if start >= end || doc.blocks[start].block_index != block_index {
+            return Some(());
         }
-        let Some(items) = self.shape_blocks(
+        let items = self.shape_blocks(
             doc,
             start..end,
             column_params,
             image_sizer,
             &mut [],
-            &|| false,
+            cancelled,
             true,
-        ) else {
-            return;
-        };
-        let computed: Vec<_> = items
-            .into_iter()
-            .filter_map(|item| match item {
-                FlowItem::Line(line) => Some((line.byte_start, line.byte_end, line.clusters)),
-                _ => None,
-            })
-            .collect();
-        if computed.is_empty() {
-            return;
+        )?;
+        if cancelled() {
+            return None;
         }
-        for page in &mut chapter.pages {
-            for line in &mut page.lines {
-                if line.block_index == block_index
-                    && line.clusters.is_empty()
-                    && let Some((_, _, clusters)) = computed
-                        .iter()
-                        .find(|(s, e, _)| *s == line.byte_start && *e == line.byte_end)
-                {
-                    line.clusters = clusters.clone();
-                }
+        // Pagination and spread pairing preserve line order. Move the clusters
+        // in one pass instead of searching all reshaped lines for every line.
+        let computed = items.into_iter().filter_map(|item| match item {
+            FlowItem::Line(line) => Some(line),
+            _ => None,
+        });
+        let lines = chapter
+            .pages
+            .iter_mut()
+            .flat_map(|page| &mut page.lines)
+            .filter(|line| line.block_index == block_index);
+        for (line, shaped) in lines.zip(computed) {
+            if line.clusters.is_empty()
+                && (line.byte_start, line.byte_end, line.inline_offset)
+                    == (shaped.byte_start, shaped.byte_end, shaped.inline_offset)
+            {
+                line.clusters = shaped.clusters;
             }
         }
+        Some(())
     }
 
     fn layout_block_range_with_images<F>(

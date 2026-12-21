@@ -422,13 +422,16 @@ pub fn spawn_render_worker(
                         LayoutEngine::new_lazy(font_dir.as_deref())
                     });
                     let old_bytes = layouts.entries[active_idx].layout.approx_bytes();
-                    engine.populate_block_clusters(
+                    let Some(()) = engine.try_populate_block_clusters(
                         &doc,
                         &mut layouts.entries[active_idx].layout,
                         &req.mode.column_params(&req.params),
                         sel.block,
                         &mut sizer,
-                    );
+                        &cancelled,
+                    ) else {
+                        continue;
+                    };
                     let delta = layouts.entries[active_idx]
                         .layout
                         .approx_bytes()
