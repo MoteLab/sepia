@@ -11,5 +11,6 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+image = { workspace = true, features = ["ico"] }
 png.workspace = true
 zip.workspace = true

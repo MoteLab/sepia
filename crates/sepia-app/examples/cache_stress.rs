@@ -1,10 +1,10 @@
 //! SEPIA-32 stress test: verify the 88 MiB resident cache ceiling
 //! (glyph 8 + page 32 + image 24 + layout 16 + search 8 MiB) and measure
 //! transient memory peaks during 4K page flips, large-image decoding, and zoom.
-#[path = "../../../fixtures/epub.rs"]
+#[path = "../tests/support/epub.rs"]
 mod epub;
 #[allow(dead_code)]
-#[path = "../../../fixtures/images.rs"]
+#[path = "../tests/support/images.rs"]
 mod images;
 mod support;
 
@@ -54,7 +54,7 @@ fn build_stress_book() -> Result<EpubBook, Box<dyn Error>> {
     let mut manifest = String::new();
     let mut spine = String::new();
     let mut chapters = Vec::new();
-    let mixed = include_str!("../../../fixtures/mixed.txt")
+    let mixed = sepia_core::test_fixtures::MIXED
         .lines()
         .skip(1)
         .filter(|l| !l.is_empty())

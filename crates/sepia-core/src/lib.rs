@@ -1,6 +1,8 @@
 pub mod document;
 pub mod progress;
 pub mod source;
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures;
 
 use serde::{Deserialize, Serialize};
 

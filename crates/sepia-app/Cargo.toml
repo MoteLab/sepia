@@ -33,6 +33,7 @@ tempfile.workspace = true
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [dev-dependencies]
+sepia-core = { workspace = true, features = ["test-fixtures"] }
 zip.workspace = true
 png.workspace = true
 

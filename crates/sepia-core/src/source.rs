@@ -158,7 +158,7 @@ pub trait BookSource: Send + Sync {
     }
 }
 
-/// Simple in-memory plain-text adapter so v0.0 sample fixtures share the exact same `BookSource` path.
+/// Simple in-memory plain-text adapter sharing the same `BookSource` path.
 pub struct PlainTextBook {
     metadata: BookMetadata,
     spine: Vec<SpineItem>,

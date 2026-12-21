@@ -7,6 +7,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 unicode-segmentation.workspace = true
 serde.workspace = true

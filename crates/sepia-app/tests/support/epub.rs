@@ -1,4 +1,4 @@
-//! Shared EPUB fixtures for integration tests and the benchmark samples.
+//! Shared EPUB archive builder for `sepia-app` tests and examples.
 
 use std::io::{Seek, Write};
 

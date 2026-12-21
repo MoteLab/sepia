@@ -149,10 +149,7 @@ fn layout_snapshot() {
         let doc = if name == "illustrated" {
             illustrated_paragraph()
         } else {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures")
-                .join(name);
-            ChapterDoc::from_plain_text(name, name, &std::fs::read_to_string(path).unwrap())
+            ChapterDoc::from_plain_text(name, name, sepia_core::test_fixtures::by_name(name))
         };
         for _ in 0..3 {
             layout(&mut engine, &doc);

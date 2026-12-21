@@ -4,7 +4,7 @@ mod app;
 mod benchmark;
 mod cli;
 #[cfg(test)]
-#[path = "../../../fixtures/epub.rs"]
+#[path = "../tests/support/epub.rs"]
 mod epub;
 mod epub_bench;
 #[cfg(test)]
