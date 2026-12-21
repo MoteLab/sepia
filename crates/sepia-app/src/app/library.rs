@@ -406,7 +406,7 @@ impl SepiaApp {
         }
     }
 
-    pub(super) fn poll_library(&mut self) {
+    pub(crate) fn poll_library(&mut self) {
         let Some(client) = &mut self.library else {
             return;
         };

@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })?;
             }
         }
-        benchmark::run_benchmark(cli.epub_path.as_deref());
+        benchmark::run_benchmark(cli.bench_mode.as_deref(), cli.epub_path.as_deref());
     } else {
         panic_log::install();
         app::run(cli)?;

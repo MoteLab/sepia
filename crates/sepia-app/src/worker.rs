@@ -234,12 +234,15 @@ pub fn spawn_render_worker(
     res_tx: Sender<RenderResult>,
     latest_request: Arc<AtomicU64>,
     waker: Waker,
+    preload_fonts: bool,
 ) {
     thread::Builder::new()
         .name("sepia-render-worker".into())
         .spawn(move || {
-            let font_dir = discover_font_dir();
-            let mut layout_engine = LayoutEngine::new(font_dir.as_deref());
+            let mut layout_engine = preload_fonts.then(|| {
+                let font_dir = discover_font_dir();
+                LayoutEngine::new(font_dir.as_deref())
+            });
             let mut renderer = PageRenderer::default();
             let mut reflow = ReflowCache::default();
             let mut layouts = LayoutCache::new(DEFAULT_LAYOUT_CACHE_BYTES);
@@ -379,8 +382,12 @@ pub fn spawn_render_worker(
                         dims
                     };
 
+                    let engine = layout_engine.get_or_insert_with(|| {
+                        let font_dir = discover_font_dir();
+                        LayoutEngine::new(font_dir.as_deref())
+                    });
                     let Some(mut ch) = reflow.try_layout_chunk(
-                        &mut layout_engine,
+                        engine,
                         &doc,
                         chunk_index,
                         &req.mode.column_params(&req.params),

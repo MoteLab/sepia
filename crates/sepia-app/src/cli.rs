@@ -4,6 +4,7 @@ use std::path::PathBuf;
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct CliArgs {
     pub(crate) bench: bool,
+    pub(crate) bench_mode: Option<String>,
     pub(crate) empty_window: bool,
     pub(crate) progress_file: Option<PathBuf>,
     pub(crate) epub_path: Option<PathBuf>,
@@ -19,6 +20,12 @@ fn parse_cli_args_from(args: impl IntoIterator<Item = OsString>) -> CliArgs {
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--bench") => cli.bench = true,
+            Some("--bench-mode") => {
+                cli.bench = true;
+                if let Some(mode) = iter.next() {
+                    cli.bench_mode = Some(mode.to_string_lossy().into_owned());
+                }
+            }
             Some("--empty-window") => cli.empty_window = true,
             Some("--progress-file") => {
                 if let Some(p) = iter.next() {

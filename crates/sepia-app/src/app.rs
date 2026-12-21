@@ -378,7 +378,7 @@ impl SepiaApp {
         }
     }
 
-    fn start_worker(&mut self, waker: Waker) {
+    pub(crate) fn start_worker(&mut self, waker: Waker) {
         if let Some(dir) = self.library_dir.take() {
             self.library = Some(library::Client::start(dir, waker.clone()));
             if self.shelf.is_some() {
@@ -392,15 +392,51 @@ impl SepiaApp {
         }
         let (cmd_tx, cmd_rx) = unbounded();
         let (res_tx, res_rx) = unbounded();
+        let preload_fonts = self.shelf.is_none();
         spawn_render_worker(
             self.scheduler.shared.clone(),
             cmd_rx,
             res_tx,
             Arc::clone(&self.session.latest_request),
             waker,
+            preload_fonts,
         );
         self.worker_tx = Some(cmd_tx);
         self.worker_rx = Some(res_rx);
+    }
+
+    pub(crate) fn init_shelf_for_bench(&mut self, dir: PathBuf) {
+        self.library_dir = Some(dir.clone());
+        self.shelf = Some(view::Shelf::default());
+        self.load_settings(dir.join("config.toml"));
+        let _ = self.windows.load(dir.join("window_state.toml"));
+    }
+
+    pub(crate) fn init_library_for_bench(&mut self, dir: PathBuf) {
+        self.library_dir = Some(dir.clone());
+        self.load_settings(dir.join("config.toml"));
+        let _ = self.windows.load(dir.join("window_state.toml"));
+    }
+
+    pub(crate) fn flush_library_for_bench(&self) {
+        if let Some(client) = &self.library {
+            let _ = client.flush();
+        }
+    }
+
+    pub(crate) fn last_cache_summary(&self) -> (usize, usize, usize, usize, usize) {
+        let s = self.last_stats;
+        let search = self
+            .search
+            .as_ref()
+            .map_or(0, crate::search::Search::approx_bytes);
+        (
+            s.glyph_bytes,
+            s.page_bytes,
+            s.image_bytes,
+            self.last_layout_cache_bytes,
+            search,
+        )
     }
 
     pub(crate) fn schedule(&mut self, action: Action) {
