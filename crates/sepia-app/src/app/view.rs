@@ -12,8 +12,8 @@ mod theme_tile;
 pub(super) use settings::SettingsView;
 
 use cpui::{
-    App, Button, Color, Element, Font, FontWeight, Gradient, IconName, Key, Motion, Place, Rect,
-    Shortcut, Theme, Ui,
+    App, Button, Color, Edges, Element, Font, FontWeight, Gradient, IconName, Key, Motion, Place,
+    Rect, Shortcut, Theme, Ui,
 };
 use sepia_core::ThemeKind;
 
@@ -96,6 +96,11 @@ impl SepiaApp {
         let kind = self.display_theme();
         let motion = self.settings.motion;
         apply_theme(ui, kind, motion);
+        let footer_h = STATUSBAR_H.max(ui.theme().control_height_sm + 2.0);
+        ui.set_toast_insets(Edges {
+            bottom: footer_h,
+            ..Edges::default()
+        });
         if let Some(message) = self.notice.take() {
             ui.toast(message).warning();
         }
@@ -154,8 +159,33 @@ impl SepiaApp {
     }
 
     fn handle_files(&mut self, ui: &mut Ui<'_>) {
+        let on_shelf = self.shelf.is_some();
         if ui.shortcut_pressed(Shortcut::command('o')) {
-            contents::choose_book(ui);
+            if on_shelf {
+                shelf::import_books(ui);
+            } else {
+                contents::choose_book(ui);
+            }
+        }
+        if on_shelf {
+            let mut paths: Vec<_> = ui
+                .dropped_files()
+                .iter()
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
+                })
+                .cloned()
+                .collect();
+            if let Some(chosen) = ui.file_dialog_result("import-epub") {
+                paths.extend(chosen.iter().cloned());
+            }
+            if !paths.is_empty()
+                && let (Some(shelf), Some(client)) = (&mut self.shelf, &self.library)
+            {
+                shelf.import(client, paths);
+            }
+            return;
         }
         let drop = ui
             .dropped_files()

@@ -2087,32 +2087,73 @@ fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_js
 }
 
 #[test]
-fn empty_shelf_opens_sample_without_registering_it_as_a_book() {
+fn empty_shelf_imports_books_without_opening_and_omits_removed_controls() {
+    use cpui::{FileDialogKind, accesskit::Role};
+
     let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let broken = dir.path().join("broken.epub");
+    std::fs::write(&broken, b"not an epub").unwrap();
+
     let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.settings.motion = false;
     app.library_dir = Some(dir.path().to_owned());
     app.shelf = Some(view::Shelf::default());
     attach_worker(&mut app);
     assert!(app.library.as_ref().unwrap().flush());
+
     let mut ctx = cpui::Context::new(Theme::light());
     let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    let now = Instant::now();
+    ctx.input.time = Some(now);
     ctx.frame(&mut surface, &mut app);
-    assert!(bounds(&ctx, "打开 EPUB").is_some());
-    click_control(&mut ctx, "试读样本");
+
+    let import = bounds(&ctx, "导入书籍").expect("import button");
+    assert!(bounds(&ctx, "打开 EPUB").is_none());
+    assert!(bounds(&ctx, "试读样本").is_none());
+    assert!(bounds(&ctx, "切换阅读主题").is_none());
+
+    ctx.input.pointer = Some((
+        ((import.x0 + import.x1) * 0.5) as f32,
+        ((import.y0 + import.y1) * 0.5) as f32,
+    ));
     ctx.frame(&mut surface, &mut app);
-    assert!(app.shelf.is_none());
-    assert!(app.is_sample_mode);
+    ctx.input.time = Some(now + Duration::from_secs(1));
     ctx.frame(&mut surface, &mut app);
-    app.apply_result(receive_page(&app));
-    assert!(app.page_bitmap.is_some());
-    assert!(app.library.as_ref().unwrap().flush());
     assert!(
-        sepia_storage::Library::open(dir.path())
-            .unwrap()
-            .shelf()
-            .unwrap()
-            .is_empty()
+        !ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Tooltip)
     );
+
+    click_control(&mut ctx, "导入书籍");
+    let (id, dialog) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    assert_eq!(dialog.kind, FileDialogKind::OpenFiles);
+    ctx.input.file_dialog = Some((id, vec![broken]));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_some());
+    assert!(bounds(&ctx, "海边手记").is_none());
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::Status
+                && node.label() == Some("无法导入这本书，请检查文件位置或格式"))
+    );
+
+    click_control(&mut ctx, "导入书籍");
+    let (id, _) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
+    ctx.input.file_dialog = Some((id, vec![path]));
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_some());
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_some());
+    assert!(bounds(&ctx, "海边手记").is_some());
 }
 
 #[test]
@@ -2125,6 +2166,8 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     app.settings.motion = false;
     let mut ctx = cpui::Context::new(Theme::light());
     let mut surface = cpui::Offscreen::new(532., 418., 1.).unwrap();
+    let mut now = Instant::now();
+    ctx.input.time = Some(now);
     ctx.frame(&mut surface, &mut app);
     app.turn_page(1);
     let turn = request(&mut app);
@@ -2146,6 +2189,30 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     let thumbnail = db.thumbnail(books[0].id).unwrap().unwrap();
     assert_eq!((thumbnail.width, thumbnail.height), (180, 256));
     assert_eq!(thumbnail.rgba.len(), 180 * 256 * 4);
+
+    assert!(bounds(&ctx, "试读样本").is_none());
+    assert!(bounds(&ctx, "切换阅读主题").is_none());
+    assert!(bounds(&ctx, "打开 EPUB").is_none());
+    for label in ["导入书籍", "书架排序"] {
+        let rect = bounds(&ctx, label).unwrap_or_else(|| panic!("missing {label}"));
+        ctx.input.pointer = Some((
+            ((rect.x0 + rect.x1) * 0.5) as f32,
+            ((rect.y0 + rect.y1) * 0.5) as f32,
+        ));
+        ctx.frame(&mut surface, &mut app);
+        now += Duration::from_secs(1);
+        ctx.input.time = Some(now);
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Tooltip),
+            "{label} should not show a tooltip"
+        );
+    }
+    ctx.input.pointer = None;
+
     ctx.input.shortcuts.push(cpui::Shortcut::command('k'));
     ctx.frame(&mut surface, &mut app);
     let tree = ctx.accessibility();
@@ -2173,13 +2240,13 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
         assert_eq!(bounds(&ctx, "海边手记").is_some(), shown);
     }
     // The previous page may still have a cached bitmap in a different theme.
-    click_control(&mut ctx, "切换阅读主题");
+    open_settings(&mut ctx, &mut surface, &mut app);
+    click_control(&mut ctx, "纸白");
     ctx.frame(&mut surface, &mut app);
     assert_eq!(
         ctx.theme().surface,
         view::reader_theme(ThemeKind::Day, false).surface
     );
-    open_settings(&mut ctx, &mut surface, &mut app);
     ctx.input.keys.push(Key::Escape);
     ctx.frame(&mut surface, &mut app);
     ctx.frame(&mut surface, &mut app);
@@ -2196,18 +2263,49 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     assert!(app.library.as_ref().unwrap().flush());
     ctx.frame(&mut surface, &mut app);
     assert!(bounds(&ctx, "从书架移除").is_none());
-    click_control(&mut ctx, "更多操作");
+
+    // Hovering a book card must not show a top-right menu button; removal uses the context menu.
+    let card = bounds(&ctx, "海边手记").unwrap();
+    ctx.input.pointer = Some((
+        ((card.x0 + card.x1) * 0.5) as f32,
+        ((card.y0 + card.y1) * 0.5) as f32,
+    ));
     ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "更多操作").is_none());
+    ctx.input.secondary = true;
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.secondary = false;
     assert!(app.shelf.is_some());
     click_control(&mut ctx, "从书架移除");
     ctx.frame(&mut surface, &mut app);
     assert!(app.library.as_ref().unwrap().flush());
     ctx.frame(&mut surface, &mut app);
-    assert!(bounds(&ctx, "试读样本").is_some());
+    assert!(ctx.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == Role::Status
+            && node.label() == Some("已从书架移除")
+            && node.description().is_none()
+    }));
+    assert!(bounds(&ctx, "导入书籍").is_some());
+    assert!(bounds(&ctx, "试读样本").is_none());
     assert!(db.shelf().unwrap().is_empty());
     assert!(db.position(books[0].id).unwrap().is_some());
     assert!(EpubBook::open(&path).is_ok());
+
+    // Dropping the same removed book back shows it on the shelf instead of opening it immediately.
     ctx.input.dropped.push(path);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_some());
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_some());
+    assert!(bounds(&ctx, "海边手记").is_some());
+    assert!(
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(&percent))
+    );
+    click_control(&mut ctx, "海边手记");
     ctx.frame(&mut surface, &mut app);
     assert!(app.shelf.is_none());
     assert_eq!(app.active_entry().book.metadata().title, "海边手记");

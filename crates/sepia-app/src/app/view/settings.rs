@@ -648,7 +648,7 @@ fn shortcuts(ui: &mut Ui<'_>, query: &str) -> bool {
     let apple = cfg!(target_vendor = "apple");
     let items = [
         ("展开或收起目录", contents.as_str()),
-        ("打开 EPUB", if apple { "⌘O" } else { "Ctrl + O" }),
+        ("导入或打开 EPUB", if apple { "⌘O" } else { "Ctrl + O" }),
         ("搜索书架", if apple { "⌘K" } else { "Ctrl + K" }),
         ("搜索本书", if apple { "⌘F" } else { "Ctrl + F" }),
         ("添加书签", if apple { "⌘D" } else { "Ctrl + D" }),

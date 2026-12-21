@@ -1,13 +1,13 @@
 //! One ordered stream per window. A quick lookup can update the first frame,
 //! but no turn, bookmark or cache entry can pass the full identity check.
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use sepia_core::{BookId, BookMetadata, ReadingAnchor};
+use sepia_core::{BookId, BookMetadata, BookSource, ReadingAnchor};
 use sepia_epub::EpubBook;
 use sepia_storage::{Bookmark, ShelfBook, Thumbnail};
 use sepia_storage::{Library, LibraryId, Probe, interaction_time};
@@ -29,11 +29,18 @@ pub(super) enum MarkEdit {
     Delete(i64),
 }
 
+pub(super) struct ImportOutcome {
+    pub books: Vec<ShelfBook>,
+    pub imported: usize,
+    pub failed: usize,
+}
+
 enum Job {
     Open(Box<Opening>),
     Save(BookId, i64, ReadingAnchor, Option<f32>),
     Weights(BookId, Vec<u64>),
     Shelf(Option<LibraryId>, Sender<Vec<ShelfBook>>),
+    Import(Vec<PathBuf>, Sender<ImportOutcome>),
     Cover(LibraryId, String, Sender<Option<cpui::Bitmap>>),
     Marks(BookId, MarkEdit, Sender<Vec<Bookmark>>),
 }
@@ -62,6 +69,20 @@ impl Worker {
         if self.results.send(data).is_ok() {
             self.waker.wake();
         }
+    }
+
+    fn import_one(&mut self, path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+        let Ok(epub) = EpubBook::open(path) else {
+            return Ok(false);
+        };
+        let Ok(mut probe) = Probe::open(path) else {
+            return Ok(false);
+        };
+        let Ok(file) = probe.verify() else {
+            return Ok(false);
+        };
+        self.library.register(&file, epub.metadata())?;
+        Ok(true)
     }
 
     fn run(&mut self, job: &mut Job) -> Result<(), Box<dyn std::error::Error>> {
@@ -101,6 +122,23 @@ impl Worker {
                     self.library.remove_from_shelf(id)?;
                 }
                 let _ = reply.send(self.library.shelf()?);
+                self.waker.wake();
+            }
+            Job::Import(paths, reply) => {
+                let mut imported = 0;
+                let mut failed = 0;
+                for path in paths.iter() {
+                    if self.import_one(path)? {
+                        imported += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                let _ = reply.send(ImportOutcome {
+                    books: self.library.shelf()?,
+                    imported,
+                    failed,
+                });
                 self.waker.wake();
             }
             Job::Cover(id, path, reply) => {
@@ -254,6 +292,12 @@ impl Client {
     pub fn shelf(&self, remove: Option<LibraryId>) -> Receiver<Vec<ShelfBook>> {
         let (send, rx) = bounded(1);
         self.send(Command::Queue(Job::Shelf(remove, send)));
+        rx
+    }
+
+    pub fn import(&self, paths: Vec<PathBuf>) -> Receiver<ImportOutcome> {
+        let (send, rx) = bounded(1);
+        self.send(Command::Queue(Job::Import(paths, send)));
         rx
     }
 

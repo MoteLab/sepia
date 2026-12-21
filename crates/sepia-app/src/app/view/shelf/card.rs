@@ -1,4 +1,4 @@
-use cpui::{Align, Bitmap, Color, IconName, Key, Sizing, Ui, accesskit::Role};
+use cpui::{Bitmap, Color, IconName, Key, Sizing, Ui, accesskit::Role};
 use sepia_storage::ShelfBook;
 
 pub(super) const CARD_PAD: f32 = 8.0;
@@ -61,12 +61,7 @@ impl Layout {
             .children(|ui| {
                 self.book_cover(ui, book, cover);
                 book_info(ui, book, author);
-                card_actions(
-                    ui,
-                    book,
-                    author,
-                    self.width - self.cover_width - CARD_PAD + 6.0,
-                )
+                card_actions(ui, book, author)
             })
     }
 
@@ -142,14 +137,9 @@ fn book_info(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) {
     });
 }
 
-fn card_actions(
-    ui: &mut Ui<'_>,
-    book: &ShelfBook,
-    author: &str,
-    menu_right: f32,
-) -> Option<BookAction> {
-    // One keyboard and pointer target for the entire card, with a separate
-    // menu button above it. The title stays free to wrap like normal text.
+fn card_actions(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) -> Option<BookAction> {
+    // One keyboard and pointer target for the entire card. The title stays free
+    // to wrap like normal text.
     let card = ui.column().absolute().inset(0).children(|ui| {
         ui.canvas(Sizing::FILL, Sizing::FILL)
             .keys(&[Key::Enter, Key::Space])
@@ -162,31 +152,6 @@ fn card_actions(
     if card.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
-    let show_more = ui.animate("more", f32::from(card.hovered() || card.focused()));
-    let more = ui
-        .column()
-        .absolute()
-        .top(CARD_PAD + 6.0)
-        .right(menu_right)
-        .bg_surface()
-        .rounded_md()
-        .opacity(show_more)
-        .hover(|s| s.opacity(1.0))
-        .focus_within(|s| s.opacity(1.0))
-        .children(|ui| {
-            ui.button("更多操作")
-                .small()
-                .ghost()
-                .icon(IconName::More)
-                .icon_only()
-                .aria_description(&book.title)
-                .tooltip("更多操作")
-                .response()
-        });
-    let menu = ui
-        .dropdown_menu(&more)
-        .align(Align::End)
-        .children(book_menu);
     let context = ui.context_menu(&card).children(book_menu);
     if card.clicked()
         || ui.key_pressed_on(&card, Key::Enter)
@@ -194,7 +159,7 @@ fn card_actions(
     {
         Some(BookAction::Open)
     } else {
-        menu.or(context).flatten()
+        context.flatten()
     }
 }
 
