@@ -85,6 +85,35 @@ fn upgrading_v1_keeps_existing_anchors_without_guessing_a_percentage() {
 }
 
 #[test]
+fn opening_an_existing_v2_library_installs_the_shelf_order_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Library::open(dir.path()).unwrap();
+    db.db
+        .execute_batch(
+            "DROP INDEX books_shelf_order;
+             PRAGMA user_version = 2;
+             INSERT INTO books(path,title,last_opened_at) VALUES('old.epub','Old',1);",
+        )
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let db = Library::open(dir.path()).unwrap();
+        assert_eq!(db.shelf().unwrap()[0].title, "Old");
+        let indexed: bool = db
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('books')
+                 WHERE name='books_shelf_order')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(indexed);
+    }
+}
+
+#[test]
 fn invalid_json_can_be_repaired_and_future_databases_are_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("progress.json");

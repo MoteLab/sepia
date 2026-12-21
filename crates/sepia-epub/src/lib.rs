@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod css;
+mod css_cache;
 pub mod dom;
 pub mod limits;
 pub mod opf;
@@ -18,16 +19,18 @@ use sepia_core::{
 pub use limits::ResourceLimits;
 
 use archive::EpubArchive;
+use css_cache::StylesheetCache;
 use limits::resolve_relative_href;
 use opf::{ManifestItem, parse_container_xml, parse_opf};
 use toc::{fallback_toc_from_spine, parse_epub3_nav, parse_ncx};
-use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter};
+use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter_with_css_cache};
 
 /// Lazy, on-demand EPUB 2/3 book source backed by a bounded ZIP archive.
 /// Opening only reads `META-INF/container.xml`, the OPF package, and the TOC (plus optional cover wrapper)
 /// without decompressing any body chapters.
 pub struct EpubBook {
     archive: EpubArchive,
+    css_cache: StylesheetCache,
     background_ceiling: u64,
     metadata: BookMetadata,
     manifest_by_href: HashMap<String, ManifestItem>,
@@ -143,6 +146,7 @@ impl EpubBook {
 
         Ok(Self {
             archive,
+            css_cache: StylesheetCache::default(),
             background_ceiling,
             metadata: parsed.metadata,
             manifest_by_href,
@@ -170,12 +174,13 @@ impl EpubBook {
             .find(|t| t.spine_index == Some(spine_idx))
             .map(|t| t.title.as_str())
             .unwrap_or(&self.metadata.title);
-        parse_xhtml_chapter(
+        parse_xhtml_chapter_with_css_cache(
             &item.href,
             fallback_title,
             &raw_bytes,
             &self.archive,
             limits,
+            Some(&self.css_cache),
         )
     }
 }
@@ -265,6 +270,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::xhtml::parse_xhtml_chapter;
 
     fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -286,6 +292,56 @@ mod tests {
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>"#;
+
+    #[test]
+    fn external_css_cache_evicts_by_size_and_preserves_styles_on_reload() {
+        let css = ".hidden { display: none }";
+        let large = css.repeat(64);
+        let archive = EpubArchive::open_bytes(
+            build_zip(&[
+                ("a.css", css.as_bytes()),
+                ("b.css", css.as_bytes()),
+                ("c.css", css.as_bytes()),
+                ("large.css", large.as_bytes()),
+            ]),
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let mut sample = css::StyleSheet::default();
+        sample.parse_append(css);
+        // Room for two small parsed sheets plus their keys, but not three.
+        let cache = StylesheetCache::new(sample.approx_bytes() * 5 / 2);
+        let load = |path: &str| {
+            let html = format!(
+                r#"<head><link rel="stylesheet" href="{path}"/></head>
+                   <body><p>Visible</p><p class="hidden">Hidden</p></body>"#,
+            );
+            let before = archive.total_decompressed_bytes();
+            let doc = parse_xhtml_chapter_with_css_cache(
+                "ch.xhtml",
+                "Chapter",
+                html.as_bytes(),
+                &archive,
+                archive.limits(),
+                Some(&cache),
+            )
+            .unwrap();
+            assert_eq!(doc.blocks.len(), 1);
+            assert_eq!(doc.blocks[0].text, "Visible");
+            archive.total_decompressed_bytes() - before
+        };
+
+        let read = css.len() as u64;
+        assert_eq!(load("a.css"), read);
+        assert_eq!(load("b.css"), read);
+        assert_eq!(load("a.css"), 0); // Refresh a, making b the eviction candidate.
+        assert_eq!(load("c.css"), read);
+        assert_eq!(load("large.css"), large.len() as u64);
+        assert_eq!(load("large.css"), large.len() as u64);
+        assert_eq!(load("a.css"), 0);
+        assert_eq!(load("c.css"), 0);
+        assert_eq!(load("b.css"), read);
+    }
 
     #[test]
     fn background_css_cannot_spend_the_foreground_reserve() {

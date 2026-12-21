@@ -276,8 +276,10 @@ impl ArenaSink {
             children: Vec::new(),
             data: NodeData::Document,
         };
+        let mut nodes = Vec::with_capacity(64);
+        nodes.push(root);
         Self {
-            nodes: RefCell::new(vec![root]),
+            nodes: RefCell::new(nodes),
             limits,
             text_bytes: Cell::new(0),
             limit_exceeded,
@@ -585,7 +587,7 @@ impl TreeSink for ArenaSink {
     }
 }
 
-const PARSE_CHUNK_BYTES: usize = 2048;
+const PARSE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Fault-tolerant HTML5 parsing into a flat arena DOM with node-count & text-size guards.
 pub fn parse_html(

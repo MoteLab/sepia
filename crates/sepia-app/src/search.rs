@@ -36,6 +36,23 @@ fn lower(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// True when no distinct Unicode scalar ever lowercases into any char of `keyword`,
+/// allowing SIMD byte matching directly on the original UTF-8 text without folding.
+fn is_case_invariant(keyword: &str) -> bool {
+    keyword.chars().all(|c| {
+        matches!(
+            c,
+            ' '
+                | '0'..='9'
+                | '\u{3000}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{20000}'..='\u{323AF}'
+        )
+    })
+}
+
 // Most text has a 1:1 byte correspondence. Store exceptions only, mapping
 // both halves of a lowercase expansion back to the entire original character.
 #[derive(Default)]
@@ -48,15 +65,30 @@ impl Folded {
     fn normalize(&mut self, block: u32, raw: &str) {
         self.text.clear();
         self.changes.clear();
+        if raw.is_ascii() {
+            self.text.push_str(raw);
+            self.text.make_ascii_lowercase();
+            return;
+        }
+        self.text.reserve(raw.len());
         for (i, c) in raw.char_indices() {
-            let from = self.text.len();
-            self.text.extend(c.to_lowercase());
-            if self.text.len() - from != c.len_utf8() {
-                self.changes.push(SearchSegment {
-                    normalized_range: from as u32..self.text.len() as u32,
-                    source_range: i as u32..(i + c.len_utf8()) as u32,
-                    block_index: block,
-                });
+            if c.is_ascii() {
+                self.text.push(c.to_ascii_lowercase());
+            } else if matches!(
+                c,
+                '\u{3000}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{323AF}'
+            ) {
+                self.text.push(c);
+            } else {
+                let from = self.text.len();
+                self.text.extend(c.to_lowercase());
+                if self.text.len() - from != c.len_utf8() {
+                    self.changes.push(SearchSegment {
+                        normalized_range: from as u32..self.text.len() as u32,
+                        source_range: i as u32..(i + c.len_utf8()) as u32,
+                        block_index: block,
+                    });
+                }
             }
         }
     }
@@ -92,6 +124,7 @@ fn scan(
     let mut hits = Vec::new();
     let mut bytes_used = 0usize;
     let finder = Finder::new(keyword);
+    let direct = is_case_invariant(keyword);
     let mut folded = Folded::default();
     let mut tail = String::new();
     let mut previous = None;
@@ -106,10 +139,21 @@ fn scan(
         let prefix = tail.len();
         let base = block.base_byte_offset - prefix as u32;
         tail.push_str(&block.text);
-        folded.normalize(block.block_index, &tail);
-        for at in finder.find_iter(folded.text.as_bytes()) {
-            let from = folded.original(at, false);
-            let to = folded.original(at + keyword.len(), true);
+        let haystack = if direct {
+            tail.as_bytes()
+        } else {
+            folded.normalize(block.block_index, &tail);
+            folded.text.as_bytes()
+        };
+        for at in finder.find_iter(haystack) {
+            let (from, to) = if direct {
+                (at as u32, (at + keyword.len()) as u32)
+            } else {
+                (
+                    folded.original(at, false),
+                    folded.original(at + keyword.len(), true),
+                )
+            };
             if to <= prefix as u32 {
                 continue;
             }

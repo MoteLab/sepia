@@ -28,7 +28,7 @@ pub struct Bookmark {
 impl Library {
     pub fn shelf(&self) -> rusqlite::Result<Vec<ShelfBook>> {
         self.db
-            .prepare(
+            .prepare_cached(
                 "SELECT b.id, b.path, b.title, b.authors, r.progress
                  FROM books b LEFT JOIN reading_state r ON r.book_id = b.id
                  WHERE b.on_shelf = 1 ORDER BY b.last_opened_at DESC, b.id DESC",
@@ -48,42 +48,44 @@ impl Library {
     /// Keep progress and bookmarks for a later reopen. Never touch the EPUB.
     pub fn remove_from_shelf(&self, id: LibraryId) -> rusqlite::Result<()> {
         retry(|| {
-            self.db
-                .execute("UPDATE books SET on_shelf=0 WHERE id=?", [id.0])
+            let mut stmt = self
+                .db
+                .prepare_cached("UPDATE books SET on_shelf=0 WHERE id=?")?;
+            stmt.execute([id.0])
         })?;
         Ok(())
     }
 
     pub fn thumbnail(&self, id: LibraryId) -> rusqlite::Result<Option<Thumbnail>> {
-        self.db
-            .query_row(
-                "SELECT width,height,rgba FROM covers WHERE book_id=? AND width BETWEEN 1 AND 180
-                            AND height BETWEEN 1 AND 256 AND length(rgba)=width*height*4",
-                [id.0],
-                |r| {
-                    Ok(Thumbnail {
-                        width: r.get(0)?,
-                        height: r.get(1)?,
-                        rgba: r.get(2)?,
-                    })
-                },
-            )
-            .optional()
+        let mut stmt = self.db.prepare_cached(
+            "SELECT width,height,rgba FROM covers WHERE book_id=? AND width BETWEEN 1 AND 180
+             AND height BETWEEN 1 AND 256 AND length(rgba)=width*height*4",
+        )?;
+        stmt.query_row([id.0], |r| {
+            Ok(Thumbnail {
+                width: r.get(0)?,
+                height: r.get(1)?,
+                rgba: r.get(2)?,
+            })
+        })
+        .optional()
     }
 
     pub fn cache_thumbnail(&self, id: LibraryId, cover: &Thumbnail) -> rusqlite::Result<()> {
         retry(|| {
-            self.db.execute(
+            let mut stmt = self.db.prepare_cached(
                 "INSERT OR REPLACE INTO covers(book_id,width,height,rgba) VALUES(?,?,?,?)",
-                params![id.0, cover.width, cover.height, cover.rgba],
-            )
+            )?;
+            stmt.execute(params![id.0, cover.width, cover.height, cover.rgba])
         })?;
         Ok(())
     }
 
     pub fn bookmarks(&self, id: LibraryId) -> rusqlite::Result<Vec<Bookmark>> {
         self.db
-            .prepare("SELECT * FROM bookmarks WHERE book_id=? ORDER BY created_at DESC,id DESC")?
+            .prepare_cached(
+                "SELECT * FROM bookmarks WHERE book_id=? ORDER BY created_at DESC,id DESC",
+            )?
             .query_map([id.0], |r| {
                 Ok(Bookmark {
                     id: r.get("id")?,
@@ -103,20 +105,33 @@ impl Library {
         excerpt: &str,
     ) -> rusqlite::Result<()> {
         retry(|| {
-            self.db.execute("INSERT INTO bookmarks
-          (book_id,spine_href,block_index,byte_offset,inline_offset,element_id,context,chapter,excerpt,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(book_id,spine_href,block_index,byte_offset,inline_offset) DO NOTHING",
-          params![id.0,a.spine_href,a.block_index,a.byte_offset,a.inline_offset,a.element_id,a.context,chapter,excerpt,interaction_time()])
+            let mut stmt = self.db.prepare_cached(
+                "INSERT INTO bookmarks
+                 (book_id,spine_href,block_index,byte_offset,inline_offset,element_id,context,chapter,excerpt,created_at)
+                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(book_id,spine_href,block_index,byte_offset,inline_offset) DO NOTHING",
+            )?;
+            stmt.execute(params![
+                id.0,
+                a.spine_href,
+                a.block_index,
+                a.byte_offset,
+                a.inline_offset,
+                a.element_id,
+                a.context,
+                chapter,
+                excerpt,
+                interaction_time()
+            ])
         })?;
         Ok(())
     }
 
     pub fn delete_bookmark(&self, id: LibraryId, mark: i64) -> rusqlite::Result<()> {
         retry(|| {
-            self.db.execute(
-                "DELETE FROM bookmarks WHERE book_id=? AND id=?",
-                params![id.0, mark],
-            )
+            let mut stmt = self
+                .db
+                .prepare_cached("DELETE FROM bookmarks WHERE book_id=? AND id=?")?;
+            stmt.execute(params![id.0, mark])
         })?;
         Ok(())
     }

@@ -10,7 +10,9 @@ use parley::{
     Alignment, AlignmentOptions, FontFamily, GlyphRun, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty,
 };
-use sepia_core::{BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, TextBlock, has_cjk};
+use sepia_core::{
+    BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, InlineSpan, TextBlock, has_cjk,
+};
 
 use crate::{
     FlowItem, LayoutEngine, LayoutParams, PositionedGlyph, PositionedGlyphRun, RawLine,
@@ -25,10 +27,13 @@ struct Shaper<'a> {
     cjk_stack: String,
     latin_stack: String,
     mono_stack: String,
+    force_clusters: bool,
+    bullet_cache: Option<(u32, Vec<PositionedGlyphRun>)>,
     items: Vec<FlowItem>,
 }
 
 impl LayoutEngine {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn shape_blocks<F>(
         &mut self,
         doc: &ChapterDoc,
@@ -37,10 +42,50 @@ impl LayoutEngine {
         image_sizer: &mut F,
         cached: &mut [crate::reflow::Slot],
         cancelled: &dyn Fn() -> bool,
+        force_clusters: bool,
     ) -> Option<Vec<FlowItem>>
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
+        if !self.pending_fonts.is_empty() {
+            let (mut latin, mut cjk, mut italic, mut mono) = (false, false, false, false);
+            for block in &doc.blocks[block_range.clone()] {
+                match &block.kind {
+                    BlockKind::ThematicBreak => continue,
+                    BlockKind::CodeBlock => {
+                        mono = true;
+                        if !cjk && !block.text.is_ascii() {
+                            cjk = has_cjk(&block.text) || block.text.chars().any(cjk::han);
+                        }
+                    }
+                    BlockKind::Image(img) => {
+                        if let Some(cap) = &img.caption {
+                            latin = true;
+                            if !cjk && !cap.is_ascii() {
+                                cjk = has_cjk(cap) || cap.chars().any(cjk::han);
+                            }
+                        }
+                    }
+                    _ => {
+                        latin = true;
+                        if !cjk && !block.text.is_ascii() {
+                            cjk = has_cjk(&block.text) || block.text.chars().any(cjk::han);
+                        }
+                        for span in &block.spans {
+                            match span {
+                                InlineSpan::Text { style, .. } | InlineSpan::Link { style, .. } => {
+                                    italic |= style.italic;
+                                    mono |= style.code;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            self.ensure_fonts(&params.typography, latin, cjk, italic, mono);
+        }
+
         let scale = params.scale_factor.max(0.5);
         let content_w = params.content_width_px();
         let para_gap = (params.typography.paragraph_spacing * scale).round();
@@ -66,6 +111,8 @@ impl LayoutEngine {
             cjk_stack,
             latin_stack,
             mono_stack,
+            force_clusters,
+            bullet_cache: None,
             items: Vec::new(),
         };
 
@@ -262,7 +309,11 @@ impl Shaper<'_> {
                 }
             }
             out.push(RawLine {
-                clusters: text_clusters(&line, &[], |byte| base_byte_offset + byte as u32),
+                clusters: if self.force_clusters {
+                    text_clusters(&line, &[], |byte| base_byte_offset + byte as u32)
+                } else {
+                    Vec::new()
+                },
                 line_height_px: metrics.line_height,
                 baseline_in_line,
                 x_offset_px: 0.0,
@@ -325,6 +376,14 @@ impl Shaper<'_> {
     }
 
     fn shape_list_marker(&mut self, marker: &str, font_size: f32) -> Vec<PositionedGlyphRun> {
+        if marker == "•" {
+            let key = font_size.to_bits();
+            if let Some((cached_key, runs)) = &self.bullet_cache
+                && *cached_key == key
+            {
+                return runs.clone();
+            }
+        }
         let scale = self.scale;
         let cjk_stack = self.cjk_stack.as_str();
         let latin_stack = self.latin_stack.as_str();
@@ -356,6 +415,9 @@ impl Shaper<'_> {
                     runs.push(run);
                 }
             }
+        }
+        if marker == "•" {
+            self.bullet_cache = Some((font_size.to_bits(), runs.clone()));
         }
         runs
     }

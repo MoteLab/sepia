@@ -46,11 +46,69 @@ pub struct PositionedGlyph {
     pub y_offset: f32,
 }
 
+/// Inline storage for up to 2 variable-font axes (covering Literata's `[opsz, wght]` and
+/// all static fonts with zero heap allocations), spilling to a boxed slice only for 3+ axes.
+#[derive(Debug, Clone)]
+pub enum NormalizedCoords {
+    Inline { coords: [i16; 2], len: u8 },
+    Heap(Box<[i16]>),
+}
+
+impl NormalizedCoords {
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(slice) => slice.len() * std::mem::size_of::<i16>(),
+        }
+    }
+}
+
+impl FromIterator<i16> for NormalizedCoords {
+    fn from_iter<T: IntoIterator<Item = i16>>(iter: T) -> Self {
+        let mut iter = iter.into_iter();
+        let mut coords = [0i16; 2];
+        let mut len = 0u8;
+        for val in iter.by_ref() {
+            if usize::from(len) < coords.len() {
+                coords[usize::from(len)] = val;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(3 + iter.size_hint().0);
+                vec.extend_from_slice(&coords);
+                vec.push(val);
+                vec.extend(iter);
+                return Self::Heap(vec.into_boxed_slice());
+            }
+        }
+        Self::Inline { coords, len }
+    }
+}
+
+impl std::ops::Deref for NormalizedCoords {
+    type Target = [i16];
+
+    fn deref(&self) -> &[i16] {
+        match self {
+            Self::Inline { coords, len } => &coords[..usize::from(*len)],
+            Self::Heap(slice) => slice,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a NormalizedCoords {
+    type Item = &'a i16;
+    type IntoIter = std::slice::Iter<'a, i16>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PositionedGlyphRun {
     pub font_data: FontData,
     pub font_size_px: f32,
-    pub normalized_coords: Vec<i16>,
+    pub normalized_coords: NormalizedCoords,
     /// Synthetic bold requested by Parley when the selected face lacks a bold weight.
     pub embolden: bool,
     pub color_kind: RunColorKind,
@@ -201,6 +259,20 @@ impl ChapterLayout {
         let mut best_page = 0usize;
 
         for page in &self.pages {
+            // Fast path: skip text-only pages that end completely before `target`.
+            if page.images.is_empty()
+                && let (Some(first), Some(last)) = (page.lines.first(), page.lines.last())
+            {
+                let first_start = (first.block_index, first.byte_start);
+                if first_start > target {
+                    return best_page;
+                }
+                let last_end = (last.block_index, last.byte_end);
+                if last_end <= target && (last.block_index, last.byte_start) < last_end {
+                    best_page = page.page_index;
+                    continue;
+                }
+            }
             for img in &page.images {
                 let pos = (img.block_index, img.byte_offset);
                 if pos == target {
@@ -249,7 +321,7 @@ impl ChapterLayout {
             {
                 total += runs.capacity() * std::mem::size_of::<PositionedGlyphRun>();
                 for run in runs {
-                    total += run.normalized_coords.capacity() * std::mem::size_of::<i16>()
+                    total += run.normalized_coords.heap_bytes()
                         + run.glyphs.capacity() * std::mem::size_of::<PositionedGlyph>();
                 }
             }

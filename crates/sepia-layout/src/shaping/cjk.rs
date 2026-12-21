@@ -4,18 +4,58 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::RunColorKind;
 
-const OPEN: &str = "（〔［《〈【「『“‘";
-const CLOSE: &str = "）〕］》〉】」』”’，。、：；！？·…—";
-
-pub(super) fn han(ch: char) -> bool {
-    matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af)
+#[inline]
+fn is_open(ch: char) -> bool {
+    !ch.is_ascii()
+        && matches!(
+            ch,
+            '（' | '〔' | '［' | '《' | '〈' | '【' | '「' | '『' | '“' | '‘'
+        )
 }
 
+#[inline]
+fn is_close(ch: char) -> bool {
+    !ch.is_ascii()
+        && matches!(
+            ch,
+            '）' | '〕'
+                | '］'
+                | '》'
+                | '〉'
+                | '】'
+                | '」'
+                | '』'
+                | '”'
+                | '’'
+                | '，'
+                | '。'
+                | '、'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '·'
+                | '…'
+                | '—'
+        )
+}
+
+#[inline]
+pub(super) fn han(ch: char) -> bool {
+    !ch.is_ascii()
+        && matches!(
+            ch as u32,
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af
+        )
+}
+
+#[inline]
 fn western(ch: char) -> bool {
     ch.is_ascii_alphanumeric()
         || (matches!(ch as u32, 0xc0..=0x24f | 0x1e00..=0x1eff) && ch.is_alphabetic())
 }
 
+#[inline]
 fn needs_gap(a: char, b: char) -> bool {
     (han(a) && western(b)) || (western(a) && han(b))
 }
@@ -26,8 +66,9 @@ pub(super) fn apply_boundaries(
     font_size: f32,
     paragraph_end: bool,
 ) {
-    let body_end = text.trim_end_matches(|ch: char| CLOSE.contains(ch)).len();
+    let body_end = text.trim_end_matches(is_close).len();
     let mut inside_pair = false;
+    let mut pending_nowrap: Option<(usize, usize)> = None;
     let mut pairs = text.grapheme_indices(true).peekable();
     while let Some((start, left)) = pairs.next() {
         let Some(&(end, right)) = pairs.peek() else {
@@ -37,6 +78,9 @@ pub(super) fn apply_boundaries(
         let b = right.chars().next().unwrap();
         if a.is_whitespace() || b.is_whitespace() {
             inside_pair = false;
+            if let Some((ns, ne)) = pending_nowrap.take() {
+                builder.push(StyleProperty::TextWrapMode(TextWrapMode::NoWrap), ns..ne);
+            }
             continue;
         }
         if paragraph_end && end + right.len() == body_end && han(a) && han(b) {
@@ -54,21 +98,30 @@ pub(super) fn apply_boundaries(
         // Keep emergency breaks available in punctuation longer than a column.
         inside_pair = !inside_pair && matches!(a, '…' | '—') && a == b;
         if inside_pair
-            || (OPEN.contains(a) && !OPEN.contains(b))
-            || (CLOSE.contains(b) && !CLOSE.contains(a))
+            || (is_open(a) && !is_open(b))
+            || (is_close(b) && !is_close(a))
             // Keep the first pair with preceding punctuation, but still
             // allow a break between pairs in a long run.
             || (matches!(b, '…' | '—') && !matches!(a, '…' | '—'))
         {
-            builder.push(
-                StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
-                start..end,
-            );
+            match &mut pending_nowrap {
+                Some((_, ne)) if *ne == start => *ne = end,
+                Some((ns, ne)) => {
+                    builder.push(StyleProperty::TextWrapMode(TextWrapMode::NoWrap), *ns..*ne);
+                    pending_nowrap = Some((start, end));
+                }
+                None => pending_nowrap = Some((start, end)),
+            }
+        } else if let Some((ns, ne)) = pending_nowrap.take() {
+            builder.push(StyleProperty::TextWrapMode(TextWrapMode::NoWrap), ns..ne);
         }
         if needs_gap(a, b) {
             // Charge 1/8 em to the preceding grapheme before measuring the line.
             builder.push(StyleProperty::LetterSpacing(font_size / 8.0), start..end);
         }
+    }
+    if let Some((ns, ne)) = pending_nowrap {
+        builder.push(StyleProperty::TextWrapMode(TextWrapMode::NoWrap), ns..ne);
     }
 }
 
@@ -110,8 +163,8 @@ pub(super) fn justify(line: &Line<'_, RunColorKind>, text: &str, em: f32) -> Vec
             if let Some(prev) = previous
                 && !cluster.is_ligature_continuation()
                 && (han(prev) || han(ch))
-                && !OPEN.contains(prev)
-                && !CLOSE.contains(ch)
+                && !is_open(prev)
+                && !is_close(ch)
                 && !ch.is_whitespace()
                 && prev != '\u{fffc}'
                 && ch != '\u{fffc}'

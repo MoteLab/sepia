@@ -15,8 +15,9 @@ use sepia_core::{ChapterDoc, ImageBlockData};
 
 pub use fonts::{LoadedFontInfo, discover_font_dir};
 pub use model::{
-    ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout, PositionedGlyph,
-    PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind, TextCluster,
+    ChapterLayout, FillKind, LayoutParams, NormalizedCoords, PageDecoration, PageLayout,
+    PositionedGlyph, PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind,
+    TextCluster,
 };
 pub use reflow::{DEFAULT_LAYOUT_CACHE_BYTES, ReflowCache};
 
@@ -24,6 +25,7 @@ pub struct LayoutEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<RunColorKind>,
     loaded_fonts: Vec<LoadedFontInfo>,
+    pending_fonts: Vec<std::path::PathBuf>,
     #[cfg(test)]
     text_passes: TextPasses,
 }
@@ -86,6 +88,99 @@ impl LayoutEngine {
         .expect("unconditional layout")
     }
 
+    /// On-demand cluster computation for a single semantic block (e.g. search highlight)
+    /// when normal layout skipped storing per-grapheme clusters for plain body text.
+    pub fn populate_block_clusters<F>(
+        &mut self,
+        doc: &ChapterDoc,
+        chapter: &mut ChapterLayout,
+        column_params: &LayoutParams,
+        block_index: u32,
+        image_sizer: &mut F,
+    ) where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        self.try_populate_block_clusters(
+            doc,
+            chapter,
+            column_params,
+            block_index,
+            image_sizer,
+            &|| false,
+        )
+        .expect("unconditional cluster computation");
+    }
+
+    /// Stop between fragments on superseding navigation, leaving the cached layout intact.
+    pub fn try_populate_block_clusters<F>(
+        &mut self,
+        doc: &ChapterDoc,
+        chapter: &mut ChapterLayout,
+        column_params: &LayoutParams,
+        block_index: u32,
+        image_sizer: &mut F,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<()>
+    where
+        F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
+    {
+        let mut lines = chapter
+            .pages
+            .iter()
+            .flat_map(|page| &page.lines)
+            .filter(|line| line.block_index == block_index);
+        let Some(first) = lines.next() else {
+            return Some(());
+        };
+        if !first.clusters.is_empty() && !lines.clone().any(|line| line.clusters.is_empty()) {
+            return Some(());
+        }
+        // Bound the semantic block by the source bytes represented in this layout.
+        // The last line's exclusive end may be the start of the next virtual chunk.
+        let last = lines.next_back().unwrap_or(first);
+        let after_fragment = |offset| {
+            doc.blocks
+                .partition_point(|b| (b.block_index, b.base_byte_offset) <= (block_index, offset))
+        };
+        let start = after_fragment(first.byte_start).saturating_sub(1);
+        let end = after_fragment(last.byte_end.saturating_sub(1).max(first.byte_start));
+        if start >= end || doc.blocks[start].block_index != block_index {
+            return Some(());
+        }
+        let items = self.shape_blocks(
+            doc,
+            start..end,
+            column_params,
+            image_sizer,
+            &mut [],
+            cancelled,
+            true,
+        )?;
+        if cancelled() {
+            return None;
+        }
+        // Pagination and spread pairing preserve line order. Move the clusters
+        // in one pass instead of searching all reshaped lines for every line.
+        let computed = items.into_iter().filter_map(|item| match item {
+            FlowItem::Line(line) => Some(line),
+            _ => None,
+        });
+        let lines = chapter
+            .pages
+            .iter_mut()
+            .flat_map(|page| &mut page.lines)
+            .filter(|line| line.block_index == block_index);
+        for (line, shaped) in lines.zip(computed) {
+            if line.clusters.is_empty()
+                && (line.byte_start, line.byte_end, line.inline_offset)
+                    == (shaped.byte_start, shaped.byte_end, shaped.inline_offset)
+            {
+                line.clusters = shaped.clusters;
+            }
+        }
+        Some(())
+    }
+
     fn layout_block_range_with_images<F>(
         &mut self,
         doc: &ChapterDoc,
@@ -105,7 +200,15 @@ impl LayoutEngine {
         let margin_x = params.margin_x_px();
         let margin_y = params.margin_y_px();
 
-        let items = self.shape_blocks(doc, block_range, params, image_sizer, cached, cancelled)?;
+        let items = self.shape_blocks(
+            doc,
+            block_range,
+            params,
+            image_sizer,
+            cached,
+            cancelled,
+            false,
+        )?;
         let total_lines = items
             .iter()
             .filter(|it| matches!(it, FlowItem::Line(_)))

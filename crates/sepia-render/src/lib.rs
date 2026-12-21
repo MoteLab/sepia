@@ -1,4 +1,5 @@
 pub mod images;
+mod lru;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -10,7 +11,7 @@ use sepia_layout::{
     ChapterLayout, FillKind, PageDecoration, PageLayout, PositionedGlyphRun, PositionedImage,
     RunColorKind,
 };
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 use swash::{CacheKey, FontRef};
 
@@ -20,6 +21,7 @@ pub use images::{
     probe_image_dimensions,
 };
 use images::{ImageCache, ImageCacheKey};
+use lru::ByteLru;
 
 pub const DEFAULT_GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -55,22 +57,10 @@ struct CachedGlyph {
     height: u32,
     content: GlyphContent,
     data: Vec<u8>,
-    last_used: u64,
 }
 
 impl CachedGlyph {
-    fn rasterize(
-        scale_cx: &mut ScaleContext,
-        font: FontRef<'_>,
-        run: &PositionedGlyphRun,
-        key: GlyphCacheKey,
-    ) -> Self {
-        let mut scaler = scale_cx
-            .builder(font)
-            .size(run.font_size_px)
-            .hint(true)
-            .normalized_coords(&run.normalized_coords)
-            .build();
+    fn rasterize(scaler: &mut Scaler<'_>, run: &PositionedGlyphRun, key: GlyphCacheKey) -> Self {
         let mut render = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -91,7 +81,7 @@ impl CachedGlyph {
             // Swash widens both edges. Keep interior gaps open in dense CJK headings.
             render.embolden(run.font_size_px / 56.0);
         }
-        let Some(img) = render.render(&mut scaler, key.glyph_id) else {
+        let Some(img) = render.render(scaler, key.glyph_id) else {
             return Self::default();
         };
         let (content, data) = match img.content {
@@ -114,7 +104,6 @@ impl CachedGlyph {
             height: img.placement.height,
             content,
             data,
-            last_used: 0,
         }
     }
 
@@ -124,66 +113,27 @@ impl CachedGlyph {
 }
 
 struct GlyphCache {
-    max_bytes: usize,
-    cur_bytes: usize,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-    entries: HashMap<GlyphCacheKey, CachedGlyph>,
+    lru: ByteLru<GlyphCacheKey, CachedGlyph>,
 }
 
 impl GlyphCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            max_bytes,
-            cur_bytes: 0,
-            tick: 0,
-            hits: 0,
-            misses: 0,
-            entries: HashMap::new(),
+            lru: ByteLru::new(max_bytes),
         }
+    }
+
+    fn clear(&mut self) {
+        self.lru.clear();
     }
 
     fn get(&mut self, key: &GlyphCacheKey) -> Option<&CachedGlyph> {
-        self.tick += 1;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_used = self.tick;
-            self.hits += 1;
-            Some(entry)
-        } else {
-            self.misses += 1;
-            None
-        }
+        self.lru.get(key)
     }
 
-    fn insert(&mut self, key: GlyphCacheKey, mut glyph: CachedGlyph) {
-        let entry_bytes = glyph.byte_len();
-        if entry_bytes > self.max_bytes {
-            return;
-        }
-        self.tick += 1;
-        glyph.last_used = self.tick;
-
-        if let Some(old) = self.entries.insert(key, glyph) {
-            self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_len());
-        }
-        self.cur_bytes += entry_bytes;
-        self.evict_if_needed();
-    }
-
-    fn evict_if_needed(&mut self) {
-        while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
-            let oldest_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| *k);
-            if let Some(k) = oldest_key
-                && let Some(removed) = self.entries.remove(&k)
-            {
-                self.cur_bytes = self.cur_bytes.saturating_sub(removed.byte_len());
-            }
-        }
+    fn insert(&mut self, key: GlyphCacheKey, glyph: CachedGlyph) {
+        let bytes = glyph.byte_len();
+        self.lru.insert(key, glyph, bytes);
     }
 }
 
@@ -377,15 +327,58 @@ impl PageCache {
         self.cur_bytes = 0;
     }
 
-    fn clear_stale(&mut self, layout_generation: u64, paint_generation: u64) {
+    fn evict_one_reusable(&mut self, expected_bytes: usize) -> Option<Arc<[u8]>> {
+        if self.cur_bytes.saturating_add(expected_bytes) <= self.max_bytes {
+            return None;
+        }
+        // Only pre-evict lowest-priority non-visible victims whose buffer can be reused in-place.
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.prefetch
+                    && e.page.rgba.len() == expected_bytes
+                    && Arc::strong_count(&e.page.rgba) == 1
+            })
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| (*k, 0u8))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(|(_, e)| {
+                        !e.visible
+                            && !e.prefetch
+                            && e.page.rgba.len() == expected_bytes
+                            && Arc::strong_count(&e.page.rgba) == 1
+                    })
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| (*k, 1u8))
+            })?;
+        let removed = self.entries.remove(&victim.0)?;
+        self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
+        if victim.1 == 0 {
+            self.evictions_prefetch += 1;
+        } else {
+            self.evictions_non_visible += 1;
+        }
+        Some(removed.page.rgba)
+    }
+
+    fn clear_stale(&mut self, layout_generation: u64, paint_generation: u64) -> Option<Arc<[u8]>> {
+        let mut reusable = None;
         self.entries.retain(|k, v| {
             let keep =
                 k.layout_generation == layout_generation && k.paint_generation == paint_generation;
             if !keep {
                 self.cur_bytes = self.cur_bytes.saturating_sub(v.bytes);
+                if reusable.is_none() && Arc::strong_count(&v.page.rgba) == 1 {
+                    reusable = Some(Arc::clone(&v.page.rgba));
+                }
             }
             keep
         });
+        // Dropping the map entry drops its strong count; confirm uniqueness for the caller.
+        reusable.filter(|buf| Arc::strong_count(buf) == 1)
     }
 }
 
@@ -419,8 +412,9 @@ pub struct PageRenderer {
     book_id: Option<BookId>,
     image_decoder: ImageDecoder,
     subpixel_mode: SubpixelMode,
-    /// Reusable scratch RGBA buffer to reduce transient allocation peaks.
-    scratch_rgba: Vec<u8>,
+    /// Transiently holds a just-evicted stale page buffer between `retain_generation`
+    /// and the immediate next `render_with_role` call (always `None` at rest).
+    pending_reuse: Option<Arc<[u8]>>,
 }
 
 impl Default for PageRenderer {
@@ -452,7 +446,7 @@ impl PageRenderer {
             book_id: None,
             image_decoder: ImageDecoder::default(),
             subpixel_mode: SubpixelMode::Grayscale,
-            scratch_rgba: Vec::new(),
+            pending_reuse: None,
         }
     }
 
@@ -480,10 +474,10 @@ impl PageRenderer {
             .filter(|e| e.prefetch)
             .count();
         RenderCacheStats {
-            glyph_bytes: self.glyph_cache.cur_bytes,
-            glyph_entries: self.glyph_cache.entries.len(),
-            glyph_hits: self.glyph_cache.hits,
-            glyph_misses: self.glyph_cache.misses,
+            glyph_bytes: self.glyph_cache.lru.cur_bytes(),
+            glyph_entries: self.glyph_cache.lru.len(),
+            glyph_hits: self.glyph_cache.lru.hits(),
+            glyph_misses: self.glyph_cache.lru.misses(),
             page_bytes: self.page_cache.cur_bytes,
             page_entries: self.page_cache.entries.len(),
             page_visible_entries,
@@ -493,38 +487,31 @@ impl PageRenderer {
             page_evictions_prefetch: self.page_cache.evictions_prefetch,
             page_evictions_non_visible: self.page_cache.evictions_non_visible,
             page_evictions_visible: self.page_cache.evictions_visible,
-            image_bytes: self.image_cache.cur_bytes,
-            image_entries: self.image_cache.entries.len(),
-            image_hits: self.image_cache.hits,
-            image_misses: self.image_cache.misses,
+            image_bytes: self.image_cache.cur_bytes(),
+            image_entries: self.image_cache.len(),
+            image_hits: self.image_cache.hits(),
+            image_misses: self.image_cache.misses(),
         }
     }
 
     /// Evict prefetched and non-visible pages first under memory pressure,
-    /// trim oversized scratch buffers, and halve decoded image residency if needed.
+    /// drop any transient reuse buffer, and halve decoded image residency if needed.
     pub fn evict_for_pressure(&mut self) {
+        self.pending_reuse = None;
         self.page_cache.evict_prefetch_and_non_visible();
-        let target_scratch = self
-            .page_cache
-            .entries
-            .values()
-            .map(|e| e.bytes)
-            .max()
-            .unwrap_or(0);
-        if self.scratch_rgba.capacity() > target_scratch.saturating_mul(2) {
-            self.scratch_rgba.clear();
-            self.scratch_rgba.shrink_to(target_scratch);
-        }
-        let half_images = self.image_cache.max_bytes / 2;
-        if self.image_cache.cur_bytes > half_images {
+        let half_images = self.image_cache.max_bytes() / 2;
+        if self.image_cache.cur_bytes() > half_images {
             self.image_cache.evict_to_bytes(half_images);
         }
     }
 
-    /// Drop page and scratch buffers when leaving the reader for the shelf.
+    /// Drop page, image, and glyph caches when leaving the reader for the shelf.
     pub fn release_for_shelf(&mut self) {
+        self.pending_reuse = None;
         self.page_cache.clear();
-        self.scratch_rgba = Vec::new();
+        self.image_cache.clear();
+        self.glyph_cache.clear();
+        self.font_keys.clear();
     }
 
     /// Scope resource paths and decoded pages to this book and its image budget.
@@ -534,6 +521,7 @@ impl PageRenderer {
         if self.book_id != Some(book_id) || self.image_decoder != decoder {
             self.book_id = Some(book_id);
             self.image_decoder = decoder;
+            self.pending_reuse = None;
             self.image_cache.clear();
             self.page_cache.clear();
         }
@@ -542,8 +530,12 @@ impl PageRenderer {
 
     /// Drops cached pages from superseded generations while preserving glyph and image caches.
     pub fn retain_generation(&mut self, layout_generation: u64, paint_generation: u64) {
-        self.page_cache
+        let stale = self
+            .page_cache
             .clear_stale(layout_generation, paint_generation);
+        if stale.is_some() {
+            self.pending_reuse = stale;
+        }
     }
 
     pub fn render_page(
@@ -670,32 +662,31 @@ impl PageRenderer {
 
         let started = Instant::now();
         let byte_len = (width as usize) * (height as usize) * 4;
-        // Release oversized scratch memory after shrinking from 4K to smaller viewports.
-        if self.scratch_rgba.capacity() > byte_len.saturating_mul(2)
-            && self.scratch_rgba.capacity() > 8 * 1024 * 1024
-        {
-            self.scratch_rgba.clear();
-            self.scratch_rgba.shrink_to(byte_len);
-        }
-        self.scratch_rgba.resize(byte_len, 0);
-        for px in self.scratch_rgba.as_chunks_mut::<4>().0 {
-            *px = palette.bg;
-        }
+        let reused = self
+            .pending_reuse
+            .take()
+            .filter(|b| b.len() == byte_len && Arc::strong_count(b) == 1)
+            .or_else(|| {
+                (!prefetch)
+                    .then(|| self.page_cache.evict_one_reusable(byte_len))
+                    .flatten()
+            });
+        let mut rgba = if let Some(mut buf_arc) = reused {
+            let buf = Arc::get_mut(&mut buf_arc).expect("unique recycled page buffer");
+            fill_bg(buf, palette.bg);
+            buf_arc
+        } else {
+            alloc_bg_arc(byte_len, palette.bg)
+        };
 
         if let Some(page) = chapter.pages.get(page_index) {
-            self.rasterize_page_into_scratch(
-                page,
-                chapter,
-                palette,
-                &mut resource_loader,
-                cancelled,
-            )?;
+            let buf = Arc::get_mut(&mut rgba).expect("unique page buffer");
+            self.rasterize_page_into(buf, page, chapter, palette, &mut resource_loader, cancelled)?;
         }
 
         if cancelled() {
             return None;
         }
-        let rgba: Arc<[u8]> = Arc::from(self.scratch_rgba.as_slice());
         let rendered = RenderedPage {
             width,
             height,
@@ -707,8 +698,9 @@ impl PageRenderer {
         Some(rendered)
     }
 
-    fn rasterize_page_into_scratch(
+    fn rasterize_page_into(
         &mut self,
+        buf: &mut [u8],
         page: &PageLayout,
         chapter: &ChapterLayout,
         palette: ThemePalette,
@@ -726,7 +718,7 @@ impl PageRenderer {
                 FillKind::CodeBg | FillKind::QuoteBar | FillKind::Rule | FillKind::ImagePlaceholder
             ) {
                 let color = decoration_color(deco.kind, palette);
-                fill_rect_alpha(&mut self.scratch_rgba, width, height, deco, color);
+                fill_rect_alpha(buf, width, height, deco, color);
             }
         }
 
@@ -735,7 +727,7 @@ impl PageRenderer {
             if cancelled() {
                 return None;
             }
-            self.draw_positioned_image(img, width, height, palette, resource_loader);
+            self.draw_positioned_image(buf, img, width, height, palette, resource_loader);
         }
 
         // 3. Text glyph runs.
@@ -744,6 +736,7 @@ impl PageRenderer {
                 return None;
             }
             self.draw_runs(
+                buf,
                 &line.runs,
                 chapter.margin_x_px + line.x_offset_px,
                 line.baseline_px,
@@ -760,14 +753,16 @@ impl PageRenderer {
                 FillKind::Underline | FillKind::LinkUnderline | FillKind::Strikethrough
             ) {
                 let color = decoration_color(deco.kind, palette);
-                fill_rect_alpha(&mut self.scratch_rgba, width, height, deco, color);
+                fill_rect_alpha(buf, width, height, deco, color);
             }
         }
         Some(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_runs(
         &mut self,
+        buf: &mut [u8],
         runs: &[PositionedGlyphRun],
         line_left: f32,
         baseline: f32,
@@ -793,14 +788,19 @@ impl PageRenderer {
                 .entry((font_blob_id, run.font_data.index))
                 .or_default();
             let coords_hash = hash_coords(&run.normalized_coords);
-
-            for glyph in &run.glyphs {
+            let half_pixel_gray =
+                self.subpixel_mode == SubpixelMode::Grayscale && run.font_size_px >= 18.0;
+            let glyph_key = |glyph: &sepia_layout::PositionedGlyph| {
                 let abs_x = line_left + glyph.x;
-                let origin_x = abs_x.floor() as i32;
-                let frac_x = (abs_x - origin_x as f32).clamp(0.0, 0.999);
-                let subpixel_bin = (frac_x * 4.0) as u8;
+                let (origin_x, subpixel_bin) = if half_pixel_gray {
+                    let half = (abs_x * 2.0).round() as i32;
+                    (half.div_euclid(2), (half.rem_euclid(2) as u8) * 2)
+                } else {
+                    let origin_x = abs_x.floor() as i32;
+                    let frac_x = (abs_x - origin_x as f32).clamp(0.0, 0.999);
+                    (origin_x, (frac_x * 4.0) as u8)
+                };
                 let origin_y = baseline_y + glyph.y_offset.round() as i32;
-
                 let gkey = GlyphCacheKey {
                     font_blob_id,
                     font_index: run.font_data.index,
@@ -811,64 +811,46 @@ impl PageRenderer {
                     coords_hash,
                     subpixel_mode: self.subpixel_mode,
                 };
+                (origin_x, origin_y, gkey)
+            };
 
-                let mut rasterized = None;
-                let cg = match self.glyph_cache.get(&gkey) {
-                    Some(cached) => cached,
-                    None => rasterized.insert(CachedGlyph::rasterize(
-                        &mut self.scale_cx,
-                        font_ref,
-                        run,
-                        gkey,
-                    )),
-                };
-                if cg.width > 0 && cg.height > 0 {
-                    let dst_x0 = origin_x + cg.left;
-                    let dst_y0 = origin_y - cg.top;
-                    match cg.content {
-                        GlyphContent::Color => blit_color_glyph(
-                            &mut self.scratch_rgba,
-                            width,
-                            height,
-                            dst_x0,
-                            dst_y0,
-                            cg.width,
-                            cg.height,
-                            &cg.data,
-                        ),
-                        GlyphContent::Subpixel => blit_subpixel_glyph(
-                            &mut self.scratch_rgba,
-                            width,
-                            height,
-                            dst_x0,
-                            dst_y0,
-                            cg.width,
-                            cg.height,
-                            &cg.data,
-                            fg,
-                        ),
-                        GlyphContent::Alpha => blit_alpha_glyph(
-                            &mut self.scratch_rgba,
-                            width,
-                            height,
-                            dst_x0,
-                            dst_y0,
-                            cg.width,
-                            cg.height,
-                            &cg.data,
-                            fg,
-                        ),
+            for (idx, glyph) in run.glyphs.iter().enumerate() {
+                let (origin_x, origin_y, gkey) = glyph_key(glyph);
+                if let Some(cg) = self.glyph_cache.get(&gkey) {
+                    blit_cached_glyph(buf, width, height, origin_x, origin_y, cg, fg);
+                    continue;
+                }
+
+                // Lazily build one Scaler per run on the first cache miss, then finish the run.
+                let mut scaler = self
+                    .scale_cx
+                    .builder(font_ref)
+                    .size(run.font_size_px)
+                    .hint(true)
+                    .normalized_coords(&run.normalized_coords)
+                    .build();
+                let first = CachedGlyph::rasterize(&mut scaler, run, gkey);
+                blit_cached_glyph(buf, width, height, origin_x, origin_y, &first, fg);
+                self.glyph_cache.insert(gkey, first);
+
+                for rest in &run.glyphs[idx + 1..] {
+                    let (ox, oy, key) = glyph_key(rest);
+                    if let Some(cg) = self.glyph_cache.get(&key) {
+                        blit_cached_glyph(buf, width, height, ox, oy, cg, fg);
+                    } else {
+                        let fresh = CachedGlyph::rasterize(&mut scaler, run, key);
+                        blit_cached_glyph(buf, width, height, ox, oy, &fresh, fg);
+                        self.glyph_cache.insert(key, fresh);
                     }
                 }
-                if let Some(glyph) = rasterized {
-                    self.glyph_cache.insert(gkey, glyph);
-                }
+                break;
             }
         }
     }
 
     fn draw_positioned_image(
         &mut self,
+        buf: &mut [u8],
         img: &PositionedImage,
         viewport_w: u32,
         viewport_h: u32,
@@ -889,24 +871,37 @@ impl PageRenderer {
         } else {
             let decoder = self.image_decoder.for_page();
             let loaded = if img.is_svg {
-                let raw_svg = if let Some(inline) = &img.inline_svg {
-                    Some(inline.as_bytes().to_vec())
-                } else {
-                    resource_loader
-                        .as_deref_mut()
-                        .and_then(|loader| loader(&img.resource_key))
-                };
-                raw_svg.and_then(|bytes| {
-                    let mut load = |k: &str| resource_loader.as_deref_mut().and_then(|f| f(k));
+                let mut load = |k: &str| resource_loader.as_deref_mut().and_then(|f| f(k));
+                let decoded_svg = if let Some(inline) = &img.inline_svg {
                     decoder
                         .decode_svg(
-                            &bytes,
+                            inline.as_bytes(),
                             &img.resource_key,
                             (target_w, target_h),
                             (viewport_w, viewport_h),
                             Some(&mut load),
                         )
                         .ok()
+                } else {
+                    let raw = resource_loader
+                        .as_deref_mut()
+                        .and_then(|loader| loader(&img.resource_key));
+                    raw.and_then(|bytes| {
+                        let mut load = |k: &str| resource_loader.as_deref_mut().and_then(|f| f(k));
+                        decoder
+                            .decode_svg(
+                                &bytes,
+                                &img.resource_key,
+                                (target_w, target_h),
+                                (viewport_w, viewport_h),
+                                Some(&mut load),
+                            )
+                            .ok()
+                    })
+                };
+                decoded_svg.map(|d| {
+                    let opaque = d.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+                    (d, opaque)
                 })
             } else {
                 resource_loader
@@ -915,36 +910,50 @@ impl PageRenderer {
                     .and_then(|bytes| {
                         // Drop prefetched/non-visible pages before decoding large images
                         // to keep transient full-RGBA memory peaks bounded (§4.4 / SEPIA-32).
-                        if let Ok((w, h)) = decoder.probe_dimensions(&bytes, false)
-                            && u64::from(w).saturating_mul(u64::from(h)) >= 1_000_000
-                        {
-                            self.page_cache.evict_prefetch_and_non_visible();
-                        }
+                        let page_cache = &mut self.page_cache;
                         decoder
-                            .decode_raster(&bytes, (target_w, target_h), (viewport_w, viewport_h))
+                            .decode_raster_with_hook(
+                                &bytes,
+                                (target_w, target_h),
+                                (viewport_w, viewport_h),
+                                || page_cache.evict_prefetch_and_non_visible(),
+                            )
                             .ok()
                     })
             };
 
-            if let Some(ref d) = loaded {
-                self.image_cache.insert(ckey, d.clone());
+            if let Some((ref d, opaque)) = loaded {
+                self.image_cache.insert(ckey, d.clone(), opaque);
             }
             loaded
         };
 
-        if let Some(decoded) = decoded {
+        if let Some((decoded, opaque)) = decoded {
             let dst_x0 = (img.x + (img.width - decoded.width as f32) * 0.5).round() as i32;
             let dst_y0 = (img.y + (img.height - decoded.height as f32) * 0.5).round() as i32;
-            blit_color_glyph(
-                &mut self.scratch_rgba,
-                viewport_w,
-                viewport_h,
-                dst_x0,
-                dst_y0,
-                decoded.width,
-                decoded.height,
-                &decoded.rgba,
-            );
+            if opaque {
+                blit_opaque_rgba(
+                    buf,
+                    viewport_w,
+                    viewport_h,
+                    dst_x0,
+                    dst_y0,
+                    decoded.width,
+                    decoded.height,
+                    &decoded.rgba,
+                );
+            } else {
+                blit_color_glyph(
+                    buf,
+                    viewport_w,
+                    viewport_h,
+                    dst_x0,
+                    dst_y0,
+                    decoded.width,
+                    decoded.height,
+                    &decoded.rgba,
+                );
+            }
         } else {
             // Subtle placeholder when an image is missing, over budget or SVG is disabled.
             let box_deco = PageDecoration {
@@ -955,16 +964,64 @@ impl PageRenderer {
                 kind: FillKind::ImagePlaceholder,
             };
             let bg = decoration_color(FillKind::ImagePlaceholder, palette);
-            fill_rect_alpha(
-                &mut self.scratch_rgba,
+            fill_rect_alpha(buf, viewport_w, viewport_h, &box_deco, bg);
+            self.draw_runs(
+                buf,
+                &img.alt_runs,
+                img.x,
+                img.y,
                 viewport_w,
                 viewport_h,
-                &box_deco,
-                bg,
+                palette,
             );
-            self.draw_runs(&img.alt_runs, img.x, img.y, viewport_w, viewport_h, palette);
         }
     }
+}
+
+#[inline]
+fn blit_cached_glyph(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    cg: &CachedGlyph,
+    fg: [u8; 4],
+) {
+    if cg.width == 0 || cg.height == 0 {
+        return;
+    }
+    let dst_x0 = origin_x + cg.left;
+    let dst_y0 = origin_y - cg.top;
+    match cg.content {
+        GlyphContent::Color => blit_color_glyph(
+            buf, width, height, dst_x0, dst_y0, cg.width, cg.height, &cg.data,
+        ),
+        GlyphContent::Subpixel => blit_subpixel_glyph(
+            buf, width, height, dst_x0, dst_y0, cg.width, cg.height, &cg.data, fg,
+        ),
+        GlyphContent::Alpha => blit_alpha_glyph(
+            buf, width, height, dst_x0, dst_y0, cg.width, cg.height, &cg.data, fg,
+        ),
+    }
+}
+
+#[inline]
+fn fill_bg(buf: &mut [u8], bg: [u8; 4]) {
+    for px in buf.as_chunks_mut::<4>().0 {
+        *px = bg;
+    }
+}
+
+fn alloc_bg_arc(byte_len: usize, bg: [u8; 4]) -> Arc<[u8]> {
+    (0..byte_len).map(|i| bg[i & 3]).collect()
+}
+
+/// Bit-exact `(v + 127) / 255` for all `v` in `0..=65025` without hardware division.
+#[inline(always)]
+fn div255_round(v: u32) -> u8 {
+    let t = v + 128;
+    ((t + (t >> 8)) >> 8) as u8
 }
 
 fn decoration_color(kind: FillKind, palette: ThemePalette) -> [u8; 4] {
@@ -980,33 +1037,39 @@ fn decoration_color(kind: FillKind, palette: ThemePalette) -> [u8; 4] {
 }
 
 fn fill_rect_alpha(buf: &mut [u8], buf_w: u32, buf_h: u32, deco: &PageDecoration, color: [u8; 4]) {
-    let a = color[3] as u16;
+    let a = color[3] as u32;
     if a == 0 {
         return;
     }
-    let x0 = (deco.x.floor() as i32).clamp(0, buf_w as i32) as u32;
-    let y0 = (deco.y.floor() as i32).clamp(0, buf_h as i32) as u32;
-    let x1 = ((deco.x + deco.width).ceil() as i32).clamp(0, buf_w as i32) as u32;
-    let y1 = ((deco.y + deco.height).ceil() as i32).clamp(0, buf_h as i32) as u32;
-    let inv = 255 - a;
-
-    for y in y0..y1 {
-        let row = (y as usize) * (buf_w as usize);
-        for x in x0..x1 {
-            let idx = (row + x as usize) * 4;
-            if a == 255 {
-                buf[idx] = color[0];
-                buf[idx + 1] = color[1];
-                buf[idx + 2] = color[2];
-                buf[idx + 3] = 255;
-            } else {
-                buf[idx] = ((color[0] as u16 * a + buf[idx] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 1] =
-                    ((color[1] as u16 * a + buf[idx + 1] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 2] =
-                    ((color[2] as u16 * a + buf[idx + 2] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 3] = 255;
+    let x0 = (deco.x.floor() as i32).clamp(0, buf_w as i32) as usize;
+    let y0 = (deco.y.floor() as i32).clamp(0, buf_h as i32) as usize;
+    let x1 = ((deco.x + deco.width).ceil() as i32).clamp(0, buf_w as i32) as usize;
+    let y1 = ((deco.y + deco.height).ceil() as i32).clamp(0, buf_h as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let bw = buf_w as usize;
+    if a == 255 {
+        let opaque = [color[0], color[1], color[2], 255];
+        for y in y0..y1 {
+            let row = &mut buf[(y * bw + x0) * 4..(y * bw + x1) * 4];
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = opaque;
             }
+        }
+        return;
+    }
+    let inv = 255 - a;
+    let sr = color[0] as u32 * a;
+    let sg = color[1] as u32 * a;
+    let sb = color[2] as u32 * a;
+    for y in y0..y1 {
+        let row = &mut buf[(y * bw + x0) * 4..(y * bw + x1) * 4];
+        for px in row.as_chunks_mut::<4>().0 {
+            px[0] = div255_round(sr + px[0] as u32 * inv);
+            px[1] = div255_round(sg + px[1] as u32 * inv);
+            px[2] = div255_round(sb + px[2] as u32 * inv);
+            px[3] = 255;
         }
     }
 }
@@ -1031,33 +1094,41 @@ fn blit_alpha_glyph(
 ) {
     let bw = buf_w as i32;
     let bh = buf_h as i32;
-    let x_start = (-dst_x0).max(0) as u32;
-    let y_start = (-dst_y0).max(0) as u32;
-    let x_end = (bw - dst_x0).min(gw as i32).max(0) as u32;
-    let y_end = (bh - dst_y0).min(gh as i32).max(0) as u32;
+    let x_start = (-dst_x0).max(0) as usize;
+    let y_start = (-dst_y0).max(0) as usize;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as usize;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let span = x_end - x_start;
+    let dst_x = (dst_x0 + x_start as i32) as usize;
+    let gw_usize = gw as usize;
+    let bw_usize = buf_w as usize;
+    let fg_r = fg[0] as u32;
+    let fg_g = fg[1] as u32;
+    let fg_b = fg[2] as u32;
+    let fg_opaque = [fg[0], fg[1], fg[2], 255];
 
     for gy in y_start..y_end {
         let dy = (dst_y0 + gy as i32) as usize;
-        let row_src = (gy * gw) as usize;
-        let row_dst = dy * buf_w as usize;
-        for gx in x_start..x_end {
-            let cov = alpha_mask[row_src + gx as usize];
+        let src_start = gy * gw_usize + x_start;
+        let dst_start = (dy * bw_usize + dst_x) * 4;
+        let src_row = &alpha_mask[src_start..src_start + span];
+        let dst_row = &mut buf[dst_start..dst_start + span * 4];
+        for (&cov, px) in src_row.iter().zip(dst_row.as_chunks_mut::<4>().0) {
             if cov == 0 {
                 continue;
             }
-            let idx = (row_dst + (dst_x0 + gx as i32) as usize) * 4;
             if cov == 255 {
-                buf[idx] = fg[0];
-                buf[idx + 1] = fg[1];
-                buf[idx + 2] = fg[2];
-                buf[idx + 3] = 255;
+                *px = fg_opaque;
             } else {
-                let a = cov as u16;
+                let a = cov as u32;
                 let inv = 255 - a;
-                buf[idx] = ((fg[0] as u16 * a + buf[idx] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 1] = ((fg[1] as u16 * a + buf[idx + 1] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 2] = ((fg[2] as u16 * a + buf[idx + 2] as u16 * inv + 127) / 255) as u8;
-                buf[idx + 3] = 255;
+                px[0] = div255_round(fg_r * a + px[0] as u32 * inv);
+                px[1] = div255_round(fg_g * a + px[1] as u32 * inv);
+                px[2] = div255_round(fg_b * a + px[2] as u32 * inv);
+                px[3] = 255;
             }
         }
     }
@@ -1107,47 +1178,89 @@ fn blit_subpixel_glyph(
     ];
     let bw = buf_w as i32;
     let bh = buf_h as i32;
-    let x_start = (-dst_x0).max(0) as u32;
-    let y_start = (-dst_y0).max(0) as u32;
-    let x_end = (bw - dst_x0).min(gw as i32).max(0) as u32;
-    let y_end = (bh - dst_y0).min(gh as i32).max(0) as u32;
+    let x_start = (-dst_x0).max(0) as usize;
+    let y_start = (-dst_y0).max(0) as usize;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as usize;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let span = x_end - x_start;
+    let dst_x = (dst_x0 + x_start as i32) as usize;
+    let gw_usize = gw as usize;
+    let bw_usize = buf_w as usize;
+    let fg_opaque = [fg[0], fg[1], fg[2], 255];
 
     for gy in y_start..y_end {
         let dy = (dst_y0 + gy as i32) as usize;
-        let row_src = (gy * gw) as usize;
-        let row_dst = dy * buf_w as usize;
-        for gx in x_start..x_end {
-            let s = (row_src + gx as usize) * 3;
-            let cr = rgb_mask[s];
-            let cg = rgb_mask[s + 1];
-            let cb = rgb_mask[s + 2];
+        let src_start = (gy * gw_usize + x_start) * 3;
+        let dst_start = (dy * bw_usize + dst_x) * 4;
+        let src_row = &rgb_mask[src_start..src_start + span * 3];
+        let dst_row = &mut buf[dst_start..dst_start + span * 4];
+        for (covs, px) in src_row
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            let [cr, cg, cb] = *covs;
             if (cr | cg | cb) == 0 {
                 continue;
             }
-            let d = (row_dst + (dst_x0 + gx as i32) as usize) * 4;
             if (cr & cg & cb) == 255 {
-                buf[d] = fg[0];
-                buf[d + 1] = fg[1];
-                buf[d + 2] = fg[2];
-                buf[d + 3] = 255;
+                *px = fg_opaque;
             } else {
                 for (ch, cov) in [cr, cg, cb].into_iter().enumerate() {
                     if cov == 0 {
                         continue;
                     }
                     if cov == 255 {
-                        buf[d + ch] = fg[ch];
+                        px[ch] = fg[ch];
                     } else {
                         let a = u32::from(cov);
                         let inv = 255 - a;
-                        let bg_lin = u32::from(lut.to_linear[buf[d + ch] as usize]);
+                        let bg_lin = u32::from(lut.to_linear[px[ch] as usize]);
                         let mixed = ((fg_lin[ch] * a + bg_lin * inv + 127) / 255) as usize;
-                        buf[d + ch] = lut.from_linear[mixed.min(4095)];
+                        px[ch] = lut.from_linear[mixed.min(4095)];
                     }
                 }
-                buf[d + 3] = 255;
+                px[3] = 255;
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_opaque_rgba(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    dst_x0: i32,
+    dst_y0: i32,
+    gw: u32,
+    gh: u32,
+    rgba_src: &[u8],
+) {
+    let bw = buf_w as i32;
+    let bh = buf_h as i32;
+    let x_start = (-dst_x0).max(0) as usize;
+    let y_start = (-dst_y0).max(0) as usize;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as usize;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let row_bytes = (x_end - x_start) * 4;
+    let dst_x = (dst_x0 + x_start as i32) as usize;
+    let gw_usize = gw as usize;
+    let bw_usize = buf_w as usize;
+
+    for gy in y_start..y_end {
+        let dy = (dst_y0 + gy as i32) as usize;
+        let src_start = (gy * gw_usize + x_start) * 4;
+        let dst_start = (dy * bw_usize + dst_x) * 4;
+        buf[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&rgba_src[src_start..src_start + row_bytes]);
     }
 }
 
@@ -1164,27 +1277,43 @@ fn blit_color_glyph(
 ) {
     let bw = buf_w as i32;
     let bh = buf_h as i32;
-    let x_start = (-dst_x0).max(0) as u32;
-    let y_start = (-dst_y0).max(0) as u32;
-    let x_end = (bw - dst_x0).min(gw as i32).max(0) as u32;
-    let y_end = (bh - dst_y0).min(gh as i32).max(0) as u32;
+    let x_start = (-dst_x0).max(0) as usize;
+    let y_start = (-dst_y0).max(0) as usize;
+    let x_end = (bw - dst_x0).min(gw as i32).max(0) as usize;
+    let y_end = (bh - dst_y0).min(gh as i32).max(0) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let span = x_end - x_start;
+    let dst_x = (dst_x0 + x_start as i32) as usize;
+    let gw_usize = gw as usize;
+    let bw_usize = buf_w as usize;
 
     for gy in y_start..y_end {
         let dy = (dst_y0 + gy as i32) as usize;
-        let row_src = (gy * gw) as usize;
-        let row_dst = dy * buf_w as usize;
-        for gx in x_start..x_end {
-            let s = (row_src + gx as usize) * 4;
-            let a = rgba_src[s + 3] as u16;
+        let src_start = (gy * gw_usize + x_start) * 4;
+        let dst_start = (dy * bw_usize + dst_x) * 4;
+        let src_row = &rgba_src[src_start..src_start + span * 4];
+        let dst_row = &mut buf[dst_start..dst_start + span * 4];
+        for (src, dst) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            let a = src[3] as u32;
             if a == 0 {
                 continue;
             }
-            let d = (row_dst + (dst_x0 + gx as i32) as usize) * 4;
-            let inv = 255 - a;
-            buf[d] = ((rgba_src[s] as u16 * a + buf[d] as u16 * inv + 127) / 255) as u8;
-            buf[d + 1] = ((rgba_src[s + 1] as u16 * a + buf[d + 1] as u16 * inv + 127) / 255) as u8;
-            buf[d + 2] = ((rgba_src[s + 2] as u16 * a + buf[d + 2] as u16 * inv + 127) / 255) as u8;
-            buf[d + 3] = 255;
+            if a == 255 {
+                *dst = [src[0], src[1], src[2], 255];
+            } else {
+                let inv = 255 - a;
+                dst[0] = div255_round(src[0] as u32 * a + dst[0] as u32 * inv);
+                dst[1] = div255_round(src[1] as u32 * a + dst[1] as u32 * inv);
+                dst[2] = div255_round(src[2] as u32 * a + dst[2] as u32 * inv);
+                dst[3] = 255;
+            }
         }
     }
 }
@@ -1346,16 +1475,17 @@ mod tests {
             inline_svg: None,
         };
         let mut renderer = PageRenderer::default();
-        renderer.scratch_rgba.resize(240 * 200 * 4, 0);
+        let mut buf = vec![0u8; 240 * 200 * 4];
         let mut loader = |_: &str| Some(png.clone());
         renderer.draw_positioned_image(
+            &mut buf,
             &image,
             240,
             200,
             ThemeKind::Sepia.palette(),
             &mut Some(&mut loader),
         );
-        let pixels = renderer.scratch_rgba.as_chunks::<4>().0;
+        let pixels = buf.as_chunks::<4>().0;
         assert_eq!(pixels.iter().filter(|&&px| px == color).count(), 200 * 160);
     }
 
@@ -1847,6 +1977,13 @@ mod tests {
         assert!(stats.page_evictions_prefetch >= 1);
         assert!(stats.image_bytes <= DEFAULT_IMAGE_CACHE_BYTES);
         assert!(peak_concurrent_large_decodes() <= 1);
+    }
+
+    #[test]
+    fn div255_round_matches_exact_division() {
+        for v in 0..=65025u32 {
+            assert_eq!(div255_round(v), ((v + 127) / 255) as u8, "v={v}");
+        }
     }
 
     #[test]

@@ -259,8 +259,12 @@ impl ScrollMap {
         let width = chapter.viewport_width_px;
         let height = chapter.viewport_height_px;
         let stride = width as usize * 4;
-        let mut pixels = Vec::with_capacity(stride * height as usize);
-        pixels.extend(palette.bg.repeat(width as usize * self.margin as usize));
+        let total_bytes = stride * height as usize;
+        let mut rgba: Arc<[u8]> = std::iter::repeat_n(0u8, total_bytes).collect();
+        let buf = Arc::get_mut(&mut rgba).expect("freshly allocated scroll buffer");
+        let top_bytes = (self.margin as usize * stride).min(total_bytes);
+        fill_rgba(&mut buf[..top_bytes], palette.bg);
+        let mut cursor = top_bytes;
         let mut from_cache = true;
         let end = pos.offset.saturating_add(self.visible);
         let previous = self
@@ -282,17 +286,17 @@ impl ScrollMap {
                 && last <= prev.offset.saturating_add(self.visible)
             {
                 let src = (first - prev.offset + self.margin) as usize * stride;
-                pixels.extend_from_slice(&prev.rgba[src..src + len]);
+                buf[cursor..cursor + len].copy_from_slice(&prev.rgba[src..src + len]);
+                cursor += len;
                 continue;
             }
             let tile = page(index)?;
             from_cache &= tile.from_cache;
             let src = (first - top + self.margin) as usize * stride;
-            pixels.extend_from_slice(&tile.rgba[src..src + len]);
+            buf[cursor..cursor + len].copy_from_slice(&tile.rgba[src..src + len]);
+            cursor += len;
         }
-        let remaining = (stride * height as usize - pixels.len()) / 4;
-        pixels.extend(palette.bg.repeat(remaining));
-        let rgba: Arc<[u8]> = pixels.into();
+        fill_rgba(&mut buf[cursor..], palette.bg);
         self.previous = Some(ScrollFrame {
             offset: pos.offset,
             paint_generation,
@@ -306,5 +310,11 @@ impl ScrollMap {
             render_elapsed_us: start.elapsed().as_micros() as u64,
             from_cache,
         })
+    }
+}
+
+fn fill_rgba(dst: &mut [u8], bg: [u8; 4]) {
+    for px in dst.as_chunks_mut::<4>().0 {
+        *px = bg;
     }
 }

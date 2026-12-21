@@ -241,7 +241,7 @@ pub fn spawn_render_worker(
         .spawn(move || {
             let mut layout_engine = preload_fonts.then(|| {
                 let font_dir = discover_font_dir();
-                LayoutEngine::new(font_dir.as_deref())
+                LayoutEngine::new_lazy(font_dir.as_deref())
             });
             let mut renderer = PageRenderer::default();
             let mut reflow = ReflowCache::default();
@@ -257,6 +257,7 @@ pub fn spawn_render_worker(
                 let mut req = match cmd {
                     WorkerCommand::ReleaseForShelf => {
                         renderer.release_for_shelf();
+                        layout_engine = None;
                         layouts.clear();
                         reflow.clear();
                         dim_cache.clear();
@@ -276,6 +277,7 @@ pub fn spawn_render_worker(
                 }
                 if last_book != Some(req.book_id) {
                     layouts.clear_other_books(req.book_id);
+                    reflow.clear();
                     dim_cache.retain(|(id, _), _| *id == req.book_id);
                     shared.clear_other_books(Some(req.book_id));
                     last_book = Some(req.book_id);
@@ -362,29 +364,12 @@ pub fn spawn_render_worker(
                     let book_ref = req.book.as_ref();
                     let book_id = req.book_id;
                     let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
-                        if img.is_svg
-                            && let Some(inline) = img.inline_svg.as_deref()
-                        {
-                            return decoder.probe_dimensions(inline.as_bytes(), true).ok();
-                        }
-                        let cache_key = (book_id, img.resource_key.clone());
-                        if let Some(&cached) = dim_cache.get(&cache_key) {
-                            return cached;
-                        }
-                        let dims = book_ref
-                            .load_resource(&img.resource_key)
-                            .ok()
-                            .and_then(|res| decoder.probe_dimensions(&res.bytes, img.is_svg).ok());
-                        if dim_cache.len() > 256 {
-                            dim_cache.clear();
-                        }
-                        dim_cache.insert(cache_key, dims);
-                        dims
+                        probe_image_dims(&mut dim_cache, book_id, book_ref, &decoder, img)
                     };
 
                     let engine = layout_engine.get_or_insert_with(|| {
                         let font_dir = discover_font_dir();
-                        LayoutEngine::new(font_dir.as_deref())
+                        LayoutEngine::new_lazy(font_dir.as_deref())
                     });
                     let Some(mut ch) = reflow.try_layout_chunk(
                         engine,
@@ -420,6 +405,40 @@ pub fn spawn_render_worker(
 
                 if cancelled() {
                     continue;
+                }
+
+                if let Some(sel) = req
+                    .selection
+                    .as_ref()
+                    .filter(|s| s.spine == req.spine_index)
+                {
+                    let book_ref = req.book.as_ref();
+                    let book_id = req.book_id;
+                    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
+                        probe_image_dims(&mut dim_cache, book_id, book_ref, &decoder, img)
+                    };
+                    let engine = layout_engine.get_or_insert_with(|| {
+                        let font_dir = discover_font_dir();
+                        LayoutEngine::new_lazy(font_dir.as_deref())
+                    });
+                    let old_bytes = layouts.entries[active_idx].layout.approx_bytes();
+                    let Some(()) = engine.try_populate_block_clusters(
+                        &doc,
+                        &mut layouts.entries[active_idx].layout,
+                        &req.mode.column_params(&req.params),
+                        sel.block,
+                        &mut sizer,
+                        &cancelled,
+                    ) else {
+                        continue;
+                    };
+                    let delta = layouts.entries[active_idx]
+                        .layout
+                        .approx_bytes()
+                        .saturating_sub(old_bytes);
+                    layouts.entries[active_idx].bytes =
+                        layouts.entries[active_idx].bytes.saturating_add(delta);
+                    layouts.cur_bytes = layouts.cur_bytes.saturating_add(delta);
                 }
 
                 let cached = &mut layouts.entries[active_idx];
@@ -543,6 +562,33 @@ pub fn spawn_render_worker(
             }
         })
         .expect("spawn render worker");
+}
+
+fn probe_image_dims(
+    dim_cache: &mut HashMap<(BookId, String), Option<(u32, u32)>>,
+    book_id: BookId,
+    book: &dyn BookSource,
+    decoder: &ImageDecoder,
+    img: &sepia_core::ImageBlockData,
+) -> Option<(u32, u32)> {
+    if img.is_svg
+        && let Some(inline) = img.inline_svg.as_deref()
+    {
+        return decoder.probe_dimensions(inline.as_bytes(), true).ok();
+    }
+    let cache_key = (book_id, img.resource_key.clone());
+    if let Some(&cached) = dim_cache.get(&cache_key) {
+        return cached;
+    }
+    let dims = book
+        .load_resource(&img.resource_key)
+        .ok()
+        .and_then(|res| decoder.probe_dimensions(&res.bytes, img.is_svg).ok());
+    if dim_cache.len() > 256 {
+        dim_cache.clear();
+    }
+    dim_cache.insert(cache_key, dims);
+    dims
 }
 
 fn locate(

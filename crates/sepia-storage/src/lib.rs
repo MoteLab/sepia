@@ -87,6 +87,8 @@ impl Library {
         if mode != "wal" {
             return Err(io::Error::other("SQLite WAL unavailable"));
         }
+        db.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(io::Error::other)?;
         if current < SCHEMA {
             let legacy = if current == 0 {
                 JsonProgressStore::new(directory.join("progress.json")).load_all()?
@@ -113,13 +115,21 @@ impl Library {
                 if previous < 2 {
                     // An anchor alone doesn't identify the old pagination or chapter weights.
                     tx.execute_batch(
-                        "ALTER TABLE reading_state ADD COLUMN progress REAL CHECK(progress BETWEEN 0 AND 1)"
+                        "ALTER TABLE reading_state ADD COLUMN progress REAL CHECK(progress BETWEEN 0 AND 1);",
                     )?;
                     tx.pragma_update(None, "user_version", SCHEMA)?;
                 }
                 tx.commit()
             }).map_err(io::Error::other)?;
         }
+        // Libraries already at v2 may predate the shelf index.
+        retry(|| {
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS books_shelf_order
+                 ON books(on_shelf, last_opened_at DESC, id DESC);",
+            )
+        })
+        .map_err(io::Error::other)?;
         Ok(Self {
             db,
             session: format!("{}-{}", std::process::id(), interaction_time()),
@@ -129,13 +139,14 @@ impl Library {
     /// Only suggest a unique candidate, preferring a path-only legacy row.
     /// Never disclose a writable ID before full verification.
     pub fn preview(&self, probe: &Probe) -> rusqlite::Result<Option<ReadingAnchor>> {
-        let id = self.db.query_row(
+        let mut stmt = self.db.prepare_cached(
             "SELECT COALESCE(
                 (SELECT id FROM books WHERE path=? AND full_hash IS NULL),
                 (SELECT MIN(id) FROM books WHERE quick_hash=? HAVING COUNT(*)=1))",
-            params![probe.path, probe.quick.as_bytes()],
-            |row| row.get::<_, Option<i64>>(0),
         )?;
+        let id = stmt.query_row(params![probe.path, probe.quick.as_bytes()], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
         match id {
             Some(id) => Ok(self.position(LibraryId(id))?.map(|p| p.anchor)),
             None => Ok(None),
@@ -206,19 +217,17 @@ impl Library {
     }
 
     pub fn position(&self, id: LibraryId) -> rusqlite::Result<Option<Position>> {
-        self.db
-            .query_row(
-                "SELECT * FROM reading_state WHERE book_id=?",
-                [id.0],
-                |row| {
-                    Ok(Position {
-                        anchor: read_anchor(row)?,
-                        revision: row.get("revision")?,
-                        last_interaction_at: row.get("last_interaction_at")?,
-                    })
-                },
-            )
-            .optional()
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT * FROM reading_state WHERE book_id=?")?;
+        stmt.query_row([id.0], |row| {
+            Ok(Position {
+                anchor: read_anchor(row)?,
+                revision: row.get("revision")?,
+                last_interaction_at: row.get("last_interaction_at")?,
+            })
+        })
+        .optional()
     }
 
     /// A stale window may resume writing only after a *newer* user action.
@@ -243,7 +252,7 @@ impl Library {
         progress: Option<f32>,
     ) -> rusqlite::Result<Option<i64>> {
         retry(|| {
-            self.db.query_row(
+            let mut stmt = self.db.prepare_cached(
                 "INSERT INTO reading_state
                  (book_id,spine_href,block_index,byte_offset,inline_offset,element_id,context,
                   document_model_version,text_normalization_version,session_id,revision,last_interaction_at,updated_at,progress)
@@ -257,29 +266,54 @@ impl Library {
                  WHERE excluded.last_interaction_at > reading_state.last_interaction_at OR
                  (reading_state.revision=? AND excluded.last_interaction_at=reading_state.last_interaction_at)
                  RETURNING revision",
-                params![id.0,a.spine_href,a.block_index,a.byte_offset,a.inline_offset,a.element_id,a.context,
-                        DOCUMENT_MODEL_VERSION,TEXT_NORMALIZATION_VERSION,self.session,at,interaction_time(),progress,revision],
-                |row|row.get(0)).optional()
+            )?;
+            stmt.query_row(
+                params![
+                    id.0,
+                    a.spine_href,
+                    a.block_index,
+                    a.byte_offset,
+                    a.inline_offset,
+                    a.element_id,
+                    a.context,
+                    DOCUMENT_MODEL_VERSION,
+                    TEXT_NORMALIZATION_VERSION,
+                    self.session,
+                    at,
+                    interaction_time(),
+                    progress,
+                    revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()
         })
     }
 
     pub fn save_weights(&self, id: LibraryId, weights: &[u64]) -> rusqlite::Result<()> {
         let bytes: Vec<_> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
         retry(|| {
-            self.db.execute(
-            "INSERT OR REPLACE INTO chapter_weights(book_id,document_model_version,text_normalization_version,weights)
-             VALUES(?,?,?,?)",
-            params![id.0,DOCUMENT_MODEL_VERSION,TEXT_NORMALIZATION_VERSION,bytes])
+            let mut stmt = self.db.prepare_cached(
+                "INSERT OR REPLACE INTO chapter_weights(book_id,document_model_version,text_normalization_version,weights)
+                 VALUES(?,?,?,?)",
+            )?;
+            stmt.execute(params![
+                id.0,
+                DOCUMENT_MODEL_VERSION,
+                TEXT_NORMALIZATION_VERSION,
+                bytes
+            ])
         })?;
         Ok(())
     }
 
     pub fn weights(&self, id: LibraryId, len: usize) -> rusqlite::Result<Option<Vec<u64>>> {
-        let bytes: Option<Vec<u8>> = self
-            .db
-            .query_row(
-                "SELECT weights FROM chapter_weights WHERE book_id=? AND document_model_version=?
+        let mut stmt = self.db.prepare_cached(
+            "SELECT weights FROM chapter_weights WHERE book_id=? AND document_model_version=?
              AND text_normalization_version=? AND length(weights)=?",
+        )?;
+        let bytes: Option<Vec<u8>> = stmt
+            .query_row(
                 params![
                     id.0,
                     DOCUMENT_MODEL_VERSION,

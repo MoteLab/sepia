@@ -17,6 +17,61 @@ fn load_fixture(name: &str) -> ChapterDoc {
 }
 
 #[test]
+fn highlight_only_reshapes_the_active_chunk_and_can_be_cancelled() {
+    use sepia_core::{MAX_PARAGRAPH_CHUNK_BYTES, build_virtual_chunks};
+    use std::cell::Cell;
+
+    let mut doc = ChapterDoc::from_plain_text("long", "Long", &"one two ".repeat(4096));
+    // Keep several fragments per chunk without having to lay out 200 KiB in the test.
+    doc.virtual_chunks = build_virtual_chunks(&doc.blocks, 2 * MAX_PARAGRAPH_CHUNK_BYTES);
+    assert!(doc.virtual_chunks.len() >= 3);
+    let range = doc.virtual_chunks[1].block_slice.clone();
+    assert_eq!(range.len(), 2);
+    let mut engine = LayoutEngine::new_lazy(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 800,
+        viewport_height_px: 600,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let mut layout = engine.layout_chunk_with_images(&doc, 1, &params, &mut |_| None);
+    let checks = Cell::new(0);
+    let before = engine.text_passes.shaped;
+    let result =
+        engine.try_populate_block_clusters(&doc, &mut layout, &params, 0, &mut |_| None, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        });
+    assert!(result.is_none());
+    assert_eq!(engine.text_passes.shaped - before, 1);
+    assert!(
+        layout
+            .pages
+            .iter()
+            .flat_map(|p| &p.lines)
+            .all(|l| l.clusters.is_empty())
+    );
+
+    let before = engine.text_passes.shaped;
+    engine.populate_block_clusters(&doc, &mut layout, &params, 0, &mut |_| None);
+    assert_eq!(engine.text_passes.shaped - before, range.len());
+    let first = &layout.pages[0].lines[0];
+    assert_eq!(
+        first.clusters[0].start,
+        doc.blocks[range.start].base_byte_offset
+    );
+    assert!(
+        layout
+            .pages
+            .iter()
+            .flat_map(|p| &p.lines)
+            .all(|l| !l.clusters.is_empty())
+    );
+    engine.populate_block_clusters(&doc, &mut layout, &params, 0, &mut |_| None);
+    assert_eq!(engine.text_passes.shaped - before, range.len());
+}
+
+#[test]
 fn consecutive_inline_images_keep_distinct_page_anchors() {
     let mut paragraph = TextBlock::plain(
         0,
@@ -181,6 +236,57 @@ fn superscript_and_subscript_keep_their_baseline_shift() {
     let baseline = runs[0].glyphs[0].y_offset;
     assert!(runs[1].glyphs[0].y_offset < baseline);
     assert!(runs[2].glyphs[0].y_offset > baseline);
+}
+
+#[test]
+fn lazy_fonts_follow_configured_families_across_roles() {
+    let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let defaults = TypographyConfig::default();
+    for (kind, family, file_name) in [
+        (
+            BlockKind::Paragraph,
+            &defaults.latin_font,
+            "Literata[opsz,wght].ttf",
+        ),
+        (
+            BlockKind::Paragraph,
+            &defaults.cjk_font,
+            "LXGWWenKaiGBScreen.ttf",
+        ),
+        (
+            BlockKind::CodeBlock,
+            &defaults.latin_font,
+            "Literata[opsz,wght].ttf",
+        ),
+    ] {
+        let mut engine = LayoutEngine::new_lazy(Some(&font_dir));
+        let mut typography = defaults.clone();
+        if matches!(kind, BlockKind::CodeBlock) {
+            typography.mono_font.clone_from(family);
+        } else {
+            typography.latin_font.clone_from(family);
+        }
+        let params = LayoutParams {
+            viewport_width_px: 800,
+            viewport_height_px: 600,
+            scale_factor: 1.0,
+            typography,
+        };
+        let block = TextBlock::plain(0, kind, "ASCII".into(), BlockStyle::default());
+        let doc = ChapterDoc::new("fonts", "Fonts", vec![block]);
+        let layout = engine.layout_chapter(&doc, &params);
+        let run = &layout.pages[0].lines[0].runs[0];
+        let expected = std::fs::read(font_dir.join(file_name)).unwrap();
+        assert!(
+            run.font_data.data.as_ref() == expected.as_slice(),
+            "expected {family}"
+        );
+        assert_eq!(
+            engine.loaded_fonts().len(),
+            1,
+            "unrelated fonts should stay lazy"
+        );
+    }
 }
 
 #[test]
