@@ -103,6 +103,7 @@ struct ScrollFrame {
     offset: u32,
     paint_generation: u64,
     palette: ThemePalette,
+    /// Shared via Arc with the UI's currently displayed `page_bitmap` (cleared on mode/layout/shelf switches).
     rgba: Arc<[u8]>,
 }
 

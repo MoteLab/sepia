@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cpui::{Context, Key, Offscreen, Theme, Waker};
@@ -193,8 +194,12 @@ fn bench_reading_rss(path: &Path, phys_w: u32, phys_h: u32, scale: f32) {
     let mut surface =
         Offscreen::new(phys_w as f32 / scale, phys_h as f32 / scale, scale).expect("offscreen rss");
 
-    let step = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| {
+    let step = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| -> bool {
+        let before = app.session.latest_request.load(Ordering::Relaxed);
         ctx.frame(surface, app);
+        if app.session.latest_request.load(Ordering::Relaxed) == before {
+            return false;
+        }
         let page = app
             .worker_rx
             .as_ref()
@@ -205,11 +210,14 @@ fn bench_reading_rss(path: &Path, phys_w: u32, phys_h: u32, scale: f32) {
         app.apply_result(page);
         ctx.frame(surface, app);
         app.start_after_paint();
+        true
     };
-    step(&mut app, &mut ctx, &mut surface);
+    assert!(step(&mut app, &mut ctx, &mut surface), "initial page");
     for _ in 0..8 {
         ctx.input.keys.push(Key::PageDown);
-        step(&mut app, &mut ctx, &mut surface);
+        if !step(&mut app, &mut ctx, &mut surface) {
+            break;
+        }
     }
     app.flush_library_for_bench();
     // Let P2 prefetch / background tasks settle before sampling resident RSS.
@@ -293,4 +301,32 @@ fn read_vm_rss_kb() -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epub;
+
+    #[test]
+    fn bench_reading_rss_stops_cleanly_on_single_page_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.epub");
+        let opf = br#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Short</dc:title></metadata>
+            <manifest><item id="c" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="c"/></spine>
+        </package>"#;
+        let chapter = br#"<html><body><h1>Short</h1><p>Single page.</p></body></html>"#;
+        epub::write_archive(
+            std::fs::File::create(&path).unwrap(),
+            &[
+                ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/ch.xhtml", chapter),
+            ],
+        )
+        .unwrap();
+        bench_reading_rss(&path, 1040, 760, 1.0);
+    }
 }

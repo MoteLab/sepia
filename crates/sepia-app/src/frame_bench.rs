@@ -183,16 +183,21 @@ fn v04_hit_miss_and_reflow() {
             misses.push(lat);
         }
 
-        // 3. Font-size reflow & anchor restore.
+        // 3. Font-size reflow & anchor restore: use 34 strictly distinct sizes (none equal to
+        //    the initial 18.0 pt) so every sample forces an uncached shaping + pagination reflow.
         let anchor = app.session.current_anchor.clone();
         let mut font_sizes = Vec::new();
-        for delta in [1.0f32, -1.0f32].into_iter().cycle().take(34) {
-            app.settings.typography.font_size += delta;
+        for i in 0..34 {
+            app.settings.typography.font_size = 16.0625 + (i as f32) * 0.125;
             app.session.reset_scroll();
             app.session.gens.bump_layout();
             app.session.page_count = 0;
             app.schedule(crate::frame_log::Action::FontSize);
-            let (lat, _, _) = drive(&mut app, &mut ctx, &mut surface);
+            let (lat, hit, reused) = drive(&mut app, &mut ctx, &mut surface);
+            assert!(
+                !hit && !reused,
+                "{label}: expected uncached font-size reflow"
+            );
             assert_eq!(app.session.current_anchor, anchor);
             font_sizes.push(lat);
         }

@@ -216,7 +216,6 @@ struct CachedPageEntry {
 
 struct PageCache {
     max_bytes: usize,
-    external_bytes: usize,
     cur_bytes: usize,
     tick: u64,
     hits: u64,
@@ -231,7 +230,6 @@ impl PageCache {
     fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            external_bytes: 0,
             cur_bytes: 0,
             tick: 0,
             hits: 0,
@@ -243,10 +241,6 @@ impl PageCache {
         }
     }
 
-    fn effective_max_bytes(&self) -> usize {
-        self.max_bytes.saturating_sub(self.external_bytes)
-    }
-
     fn visible_bytes(&self) -> usize {
         self.entries
             .values()
@@ -256,8 +250,7 @@ impl PageCache {
     }
 
     fn can_fit_prefetch(&self, bytes: usize) -> bool {
-        let limit = self.effective_max_bytes();
-        bytes <= limit && self.visible_bytes().saturating_add(bytes) <= limit
+        bytes <= self.max_bytes && self.visible_bytes().saturating_add(bytes) <= self.max_bytes
     }
 
     fn contains(&self, key: &PageCacheKey) -> bool {
@@ -292,8 +285,7 @@ impl PageCache {
 
     fn insert(&mut self, key: PageCacheKey, page: RenderedPage, prefetch: bool) {
         let bytes = page.rgba.len();
-        let limit = self.effective_max_bytes();
-        if bytes > limit {
+        if bytes > self.max_bytes {
             return;
         }
         if prefetch && !self.can_fit_prefetch(bytes) {
@@ -321,11 +313,6 @@ impl PageCache {
         self.evict_if_needed(Some(key), prefetch);
     }
 
-    fn set_external_bytes(&mut self, bytes: usize) {
-        self.external_bytes = bytes;
-        self.evict_if_needed(None, false);
-    }
-
     fn evict_prefetch_and_non_visible(&mut self) {
         self.entries.retain(|_, entry| {
             let keep = entry.visible && !entry.prefetch;
@@ -342,8 +329,7 @@ impl PageCache {
     }
 
     fn evict_if_needed(&mut self, protect: Option<PageCacheKey>, inserting_prefetch: bool) {
-        let limit = self.effective_max_bytes();
-        while self.cur_bytes > limit && !self.entries.is_empty() {
+        while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
             // Priority order under memory pressure:
             // 1. Prefetched pages (oldest first)
             // 2. Non-visible previously viewed pages (oldest first)
@@ -498,7 +484,7 @@ impl PageRenderer {
             glyph_entries: self.glyph_cache.entries.len(),
             glyph_hits: self.glyph_cache.hits,
             glyph_misses: self.glyph_cache.misses,
-            page_bytes: self.page_cache.cur_bytes + self.page_cache.external_bytes,
+            page_bytes: self.page_cache.cur_bytes,
             page_entries: self.page_cache.entries.len(),
             page_visible_entries,
             page_prefetch_entries,
@@ -512,11 +498,6 @@ impl PageRenderer {
             image_hits: self.image_cache.hits,
             image_misses: self.image_cache.misses,
         }
-    }
-
-    /// Account for an external scroll-strip framebuffer inside the 32 MiB page budget.
-    pub fn set_external_page_bytes(&mut self, bytes: usize) {
-        self.page_cache.set_external_bytes(bytes);
     }
 
     /// Evict prefetched and non-visible pages first under memory pressure,
@@ -543,7 +524,6 @@ impl PageRenderer {
     /// Drop page and scratch buffers when leaving the reader for the shelf.
     pub fn release_for_shelf(&mut self) {
         self.page_cache.clear();
-        self.page_cache.set_external_bytes(0);
         self.scratch_rgba = Vec::new();
     }
 
