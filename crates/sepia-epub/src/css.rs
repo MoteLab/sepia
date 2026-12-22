@@ -21,6 +21,9 @@ pub struct CssProps {
     pub strikethrough: Option<bool>,
     pub text_align: Option<TextAlign>,
     pub text_indent: Option<bool>,
+    /// Explicit inheritance overrides earlier declarations, unlike an omitted property.
+    pub inherit_text_align: bool,
+    pub inherit_text_indent: bool,
     pub margin_top: Option<BlockSpacing>,
     pub margin_bottom: Option<BlockSpacing>,
     pub display_none: Option<bool>,
@@ -44,11 +47,13 @@ impl CssProps {
         if other.strikethrough.is_some() {
             self.strikethrough = other.strikethrough;
         }
-        if other.text_align.is_some() {
+        if other.text_align.is_some() || other.inherit_text_align {
             self.text_align = other.text_align;
+            self.inherit_text_align = other.inherit_text_align;
         }
-        if other.text_indent.is_some() {
+        if other.text_indent.is_some() || other.inherit_text_indent {
             self.text_indent = other.text_indent;
+            self.inherit_text_indent = other.inherit_text_indent;
         }
         if other.margin_top.is_some() {
             self.margin_top = other.margin_top;
@@ -934,7 +939,11 @@ impl<'i> DeclarationParser<'i> for DeclItemParser {
                         "end" => Some(TextAlign::End),
                         "justify" => Some(TextAlign::Justify),
                         "left" => Some(TextAlign::Left),
-                        "start" | "initial" | "unset" => Some(TextAlign::Start),
+                        "start" | "initial" => Some(TextAlign::Start),
+                        "unset" | "inherit" => {
+                            out.inherit_text_align = true;
+                            None
+                        }
                         _ => None,
                     };
                 }
@@ -942,10 +951,12 @@ impl<'i> DeclarationParser<'i> for DeclItemParser {
             "text-indent" => {
                 if let Some(em) = parse_length_em(input) {
                     out.text_indent = Some(em > 0.25);
-                } else if let Ok(Token::Ident(s)) = input.next().cloned()
-                    && matches!(s.to_ascii_lowercase().as_str(), "initial" | "unset")
-                {
-                    out.text_indent = Some(false);
+                } else if let Ok(Token::Ident(s)) = input.next().cloned() {
+                    match s.to_ascii_lowercase().as_str() {
+                        "initial" => out.text_indent = Some(false),
+                        "unset" | "inherit" => out.inherit_text_indent = true,
+                        _ => {}
+                    }
                 }
             }
             "margin-top" => {

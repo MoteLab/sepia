@@ -179,9 +179,11 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
         if let Some(parent) = dom.node(body).parent
             && dom.node(parent).tag_name().is_some()
         {
-            apply_inherited_node_style(&mut initial_ctx, &sheets, &dom, parent);
+            let css = compute_cascade(&sheets, &dom, parent);
+            apply_inherited_node_style(&mut initial_ctx, dom.node(parent), &css);
         }
-        apply_inherited_node_style(&mut initial_ctx, &sheets, &dom, body);
+        let css = compute_cascade(&sheets, &dom, body);
+        apply_inherited_node_style(&mut initial_ctx, dom.node(body), &css);
     }
     let mut converter = ChapterConverter {
         dom: &dom,
@@ -366,22 +368,7 @@ impl<'a> ChapterConverter<'a> {
             self.flatten_block(node_id, ctx);
             return;
         }
-        if let Some(rtl) = html_dir_rtl(self.dom.node(node_id)) {
-            ctx.rtl = rtl;
-        }
-        if let Some(a) = css
-            .text_align
-            .or_else(|| html_align_attr(self.dom.node(node_id)))
-        {
-            ctx.text_align = Some(a);
-        }
-        if let Some(ind) = css.text_indent {
-            ctx.text_indent = Some(ind);
-        }
-        apply_text_emphasis(&mut ctx.inline_style, &css);
-        if let Some(scale) = css.relative_scale {
-            ctx.relative_scale = Some((ctx.relative_scale.unwrap_or(1.0) * scale).min(f32::MAX));
-        }
+        apply_inherited_node_style(&mut ctx, self.dom.node(node_id), &css);
 
         match tag {
             "img" | "svg" => self.handle_media_element(node_id, tag, None, css),
@@ -1121,24 +1108,19 @@ impl<'a> InlineBuilder<'a> {
     }
 }
 
-fn apply_inherited_node_style(
-    ctx: &mut InheritedContext,
-    sheets: &[&StyleSheet],
-    dom: &DomTree,
-    node_id: NodeId,
-) {
-    let node = dom.node(node_id);
+fn apply_inherited_node_style(ctx: &mut InheritedContext, node: &DomNode, css: &CssProps) {
     if let Some(rtl) = html_dir_rtl(node) {
         ctx.rtl = rtl;
     }
-    let css = compute_cascade(sheets, dom, node_id);
-    if let Some(a) = css.text_align.or_else(|| html_align_attr(node)) {
+    if !css.inherit_text_align
+        && let Some(a) = css.text_align.or_else(|| html_align_attr(node))
+    {
         ctx.text_align = Some(a);
     }
     if let Some(ind) = css.text_indent {
         ctx.text_indent = Some(ind);
     }
-    apply_text_emphasis(&mut ctx.inline_style, &css);
+    apply_text_emphasis(&mut ctx.inline_style, css);
     if let Some(scale) = css.relative_scale {
         ctx.relative_scale = Some((ctx.relative_scale.unwrap_or(1.0) * scale).min(f32::MAX));
     }

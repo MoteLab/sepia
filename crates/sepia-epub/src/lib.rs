@@ -1030,6 +1030,40 @@ mod tests {
     }
 
     #[test]
+    fn unset_inherits_alignment_and_indent_after_the_cascade() {
+        let html = br#"<style>
+            html { text-align: justify; text-indent: 2em }
+            body, p { text-align: right; text-indent: 0 }
+            .reset { text-align: unset; text-indent: unset }
+            #explicit { text-align: left; text-indent: 0 }
+        </style><body class="reset" align="center">
+            <p class="reset" align="right">Class wins</p>
+            <p style="text-align: left; text-align: unset; text-indent: 0; text-indent: unset">Inline wins</p>
+            <p class="reset" id="explicit">ID wins</p>
+            <p class="reset" style="text-align: initial; text-indent: initial">Initial</p>
+            <div style="text-align: center"><p class="reset">Centered</p></div>
+        </body>"#;
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "", html, &archive, limits).unwrap();
+        let styles: Vec<_> = doc
+            .blocks
+            .iter()
+            .map(|b| (b.style.align, b.style.first_line_indent))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                (TextAlign::Justify, true),
+                (TextAlign::Justify, true),
+                (TextAlign::Left, false),
+                (TextAlign::Start, false),
+                (TextAlign::Center, false),
+            ]
+        );
+    }
+
+    #[test]
     fn xhtml_self_closing_non_void_tags_do_not_leak_styles_or_pre() {
         let html = br#"<?xml version='1.0' encoding='utf-8'?>
         <html xmlns="http://www.w3.org/1999/xhtml"><head>
