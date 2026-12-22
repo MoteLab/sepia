@@ -364,11 +364,15 @@ impl PageCache {
         Some(removed.page.rgba)
     }
 
-    fn clear_stale(&mut self, layout_generation: u64, paint_generation: u64) -> Option<Arc<[u8]>> {
+    fn clear_stale(
+        &mut self,
+        layout_generations: &[u64],
+        paint_generation: u64,
+    ) -> Option<Arc<[u8]>> {
         let mut reusable = None;
         self.entries.retain(|k, v| {
-            let keep =
-                k.layout_generation == layout_generation && k.paint_generation == paint_generation;
+            let keep = k.paint_generation == paint_generation
+                && layout_generations.contains(&k.layout_generation);
             if !keep {
                 self.cur_bytes = self.cur_bytes.saturating_sub(v.bytes);
                 if reusable.is_none() && Arc::strong_count(&v.page.rgba) == 1 {
@@ -530,9 +534,14 @@ impl PageRenderer {
 
     /// Drops cached pages from superseded generations while preserving glyph and image caches.
     pub fn retain_generation(&mut self, layout_generation: u64, paint_generation: u64) {
+        self.retain_generations(&[layout_generation], paint_generation);
+    }
+
+    /// Drops cached pages outside the active layout generations while preserving glyph and image caches.
+    pub fn retain_generations(&mut self, layout_generations: &[u64], paint_generation: u64) {
         let stale = self
             .page_cache
-            .clear_stale(layout_generation, paint_generation);
+            .clear_stale(layout_generations, paint_generation);
         if stale.is_some() {
             self.pending_reuse = stale;
         }

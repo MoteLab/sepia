@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sepia_core::{ChapterDoc, ReadingAnchor, ThemePalette};
-use sepia_layout::{ChapterLayout, FillKind, LayoutParams, PageDecoration, PageLayout};
+use sepia_layout::{ChapterLayout, LayoutParams, PageLayout};
 use sepia_render::RenderedPage;
 use serde::{Deserialize, Serialize};
 
@@ -46,38 +46,78 @@ impl ReadingMode {
     }
 }
 
-/// Pair pages in reading order without copying their glyphs or scaling their bitmaps.
-/// The right half of an odd final spread is intentionally empty.
-pub fn pair_pages(chapter: &mut ChapterLayout, viewport_width: u32) {
-    let column = chapter.viewport_width_px as f32;
-    let dx = viewport_width as f32 - column;
-    chapter.viewport_width_px = viewport_width;
-    let mut pages = std::mem::take(&mut chapter.pages).into_iter();
-    while let Some(mut left) = pages.next() {
-        left.page_index = chapter.pages.len();
-        if let Some(mut right) = pages.next() {
-            for line in &mut right.lines {
-                line.x_offset_px += dx;
-            }
-            for image in &mut right.images {
-                image.x += dx;
-            }
-            for deco in &mut right.decorations {
-                deco.x += dx;
-            }
-            left.lines.append(&mut right.lines);
-            left.images.append(&mut right.images);
-            left.decorations.append(&mut right.decorations);
+/// Composes a left single-column rendered page and an optional right single-column
+/// rendered page (from the same chapter, next virtual chunk, or next chapter) into
+/// a full-viewport two-page spread with a subtle center divider rule.
+pub fn compose_spread(
+    left: &RenderedPage,
+    right: Option<&RenderedPage>,
+    viewport_width: u32,
+    margin_y_px: f32,
+    palette: ThemePalette,
+) -> RenderedPage {
+    let start = Instant::now();
+    let col_w = left.width as usize;
+    let width = viewport_width.max(1) as usize;
+    let height = left.height as usize;
+    let col_stride = col_w * 4;
+    let out_stride = width * 4;
+    let dx = width.saturating_sub(col_w);
+    let dx_bytes = dx * 4;
+
+    let mut rgba: Arc<[u8]> = std::iter::repeat_n(0u8, out_stride * height).collect();
+    let buf = Arc::get_mut(&mut rgba).expect("freshly allocated spread buffer");
+
+    for y in 0..height {
+        let dst = &mut buf[y * out_stride..(y + 1) * out_stride];
+        let src_range = y * col_stride..(y + 1) * col_stride;
+        dst[..col_stride].copy_from_slice(&left.rgba[src_range.clone()]);
+        if dx_bytes > col_stride {
+            fill_rgba(&mut dst[col_stride..dx_bytes], palette.bg);
         }
-        left.decorations.push(PageDecoration {
-            x: column,
-            y: chapter.margin_y_px,
-            width: 1.0,
-            height: (chapter.viewport_height_px as f32 - 2.0 * chapter.margin_y_px).max(1.0),
-            kind: FillKind::Rule,
-        });
-        chapter.pages.push(left);
+        if let Some(right) = right {
+            dst[dx_bytes..dx_bytes + col_stride].copy_from_slice(&right.rgba[src_range]);
+        } else {
+            fill_rgba(&mut dst[dx_bytes..], palette.bg);
+        }
     }
+
+    // Draw the 1px vertical spine rule matching sepia-render's FillKind::Rule alpha blend.
+    let rule_x = col_w.min(width.saturating_sub(1));
+    let rule_h = (height as f32 - 2.0 * margin_y_px).max(1.0);
+    let y0 = (margin_y_px.floor() as i32).clamp(0, height as i32) as usize;
+    let y1 = ((margin_y_px + rule_h).ceil() as i32).clamp(0, height as i32) as usize;
+    const RULE_ALPHA: u32 = 90;
+    const INV_ALPHA: u32 = 255 - RULE_ALPHA;
+    let sr = palette.muted[0] as u32 * RULE_ALPHA;
+    let sg = palette.muted[1] as u32 * RULE_ALPHA;
+    let sb = palette.muted[2] as u32 * RULE_ALPHA;
+    for y in y0..y1 {
+        let off = y * out_stride + rule_x * 4;
+        buf[off] = div255_round(sr + buf[off] as u32 * INV_ALPHA);
+        buf[off + 1] = div255_round(sg + buf[off + 1] as u32 * INV_ALPHA);
+        buf[off + 2] = div255_round(sb + buf[off + 2] as u32 * INV_ALPHA);
+        buf[off + 3] = 255;
+    }
+
+    let from_cache = left.from_cache && right.is_none_or(|r| r.from_cache);
+    let render_elapsed_us = left
+        .render_elapsed_us
+        .saturating_add(right.map_or(0, |r| r.render_elapsed_us))
+        .saturating_add(start.elapsed().as_micros() as u64);
+    RenderedPage {
+        width: viewport_width.max(1),
+        height: left.height,
+        rgba,
+        render_elapsed_us,
+        from_cache,
+    }
+}
+
+#[inline(always)]
+fn div255_round(v: u32) -> u8 {
+    let t = v + 128;
+    ((t + (t >> 8)) >> 8) as u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -113,7 +113,12 @@ impl State {
         Some(entry.doc.clone())
     }
 
-    fn cached_active(&self, book: BookId, index: usize) -> Option<Arc<ChapterDoc>> {
+    fn cached_active(
+        &self,
+        book: BookId,
+        index: usize,
+        keep_existing_active: bool,
+    ) -> Option<Arc<ChapterDoc>> {
         let mut cache = self.docs.lock().unwrap();
         let pos = cache
             .entries
@@ -121,8 +126,10 @@ impl State {
             .position(|d| (d.book, d.index) == (book, index))?;
         cache.tick += 1;
         let tick = cache.tick;
-        for entry in &mut cache.entries {
-            entry.active = false;
+        if !keep_existing_active {
+            for entry in &mut cache.entries {
+                entry.active = false;
+            }
         }
         let entry = &mut cache.entries[pos];
         entry.active = true;
@@ -132,7 +139,14 @@ impl State {
     }
 
     // Never hold the cache lock during archive I/O, parsing or destruction.
-    fn insert(&self, book: BookId, index: usize, doc: Arc<ChapterDoc>, prefetch: bool) {
+    fn insert(
+        &self,
+        book: BookId,
+        index: usize,
+        doc: Arc<ChapterDoc>,
+        prefetch: bool,
+        keep_existing_active: bool,
+    ) {
         let bytes = doc.approx_bytes();
         let mut cache = self.docs.lock().unwrap();
         if let Some(pos) = cache
@@ -143,8 +157,10 @@ impl State {
             cache.tick += 1;
             let tick = cache.tick;
             if !prefetch {
-                for entry in &mut cache.entries {
-                    entry.active = false;
+                if !keep_existing_active {
+                    for entry in &mut cache.entries {
+                        entry.active = false;
+                    }
                 }
                 cache.entries[pos].active = true;
                 cache.entries[pos].prefetch = false;
@@ -157,7 +173,7 @@ impl State {
         }
         cache.tick += 1;
         let tick = cache.tick;
-        if !prefetch {
+        if !prefetch && !keep_existing_active {
             for entry in &mut cache.entries {
                 entry.active = false;
             }
@@ -247,11 +263,31 @@ impl Shared {
         book: &dyn BookSource,
         index: usize,
     ) -> Result<Arc<ChapterDoc>, String> {
-        if let Some(doc) = self.state.cached_active(id, index) {
+        self.load_inner(id, book, index, false)
+    }
+
+    pub fn load_secondary(
+        &self,
+        id: BookId,
+        book: &dyn BookSource,
+        index: usize,
+    ) -> Result<Arc<ChapterDoc>, String> {
+        self.load_inner(id, book, index, true)
+    }
+
+    fn load_inner(
+        &self,
+        id: BookId,
+        book: &dyn BookSource,
+        index: usize,
+        keep_existing_active: bool,
+    ) -> Result<Arc<ChapterDoc>, String> {
+        if let Some(doc) = self.state.cached_active(id, index, keep_existing_active) {
             return Ok(doc);
         }
         let doc = Arc::new(book.load_chapter(index).map_err(|e| e.to_string())?);
-        self.state.insert(id, index, doc.clone(), false);
+        self.state
+            .insert(id, index, doc.clone(), false, keep_existing_active);
         Ok(doc)
     }
 
@@ -385,7 +421,7 @@ impl Scan {
             return false;
         };
         if neighbor.is_some() {
-            state.insert(plan.id, index, doc.clone(), true);
+            state.insert(plan.id, index, doc.clone(), true, false);
         }
         if self.stopped {
             return false;
@@ -657,8 +693,8 @@ mod tests {
             &"戊己庚辛".repeat(200_000),
         ));
         let tiny = Arc::new(ChapterDoc::from_plain_text("c", "Tiny", "短章"));
-        state.insert(BookId(1), 0, big.clone(), false);
-        state.insert(BookId(1), 1, pref.clone(), true);
+        state.insert(BookId(1), 0, big.clone(), false, false);
+        state.insert(BookId(1), 1, pref.clone(), true, false);
         assert!(state.doc_cache_bytes() <= DOC_CACHE_BYTES);
         // Oversized prefetch must not evict the active chapter.
         let giant_prefetch = Arc::new(ChapterDoc::from_plain_text(
@@ -666,11 +702,11 @@ mod tests {
             "Giant",
             &"壬癸子丑".repeat(600_000),
         ));
-        state.insert(BookId(1), 2, giant_prefetch, true);
+        state.insert(BookId(1), 2, giant_prefetch, true, false);
         assert!(state.cached(BookId(1), 0).is_some());
         assert!(state.cached(BookId(1), 2).is_none());
         // Pressure eviction drops prefetched neighbor while preserving active chapter.
-        state.insert(BookId(1), 3, tiny, true);
+        state.insert(BookId(1), 3, tiny, true, false);
         state.evict_prefetch();
         assert!(state.cached(BookId(1), 0).is_some());
         assert!(state.cached(BookId(1), 1).is_none());

@@ -506,6 +506,7 @@ impl SepiaApp {
             mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
             scroll_anchor_delta: self.session.scroll_anchor_delta(),
+            spread_left_odd: self.session.spread_left_odd,
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         })));
