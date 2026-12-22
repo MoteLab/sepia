@@ -55,6 +55,13 @@ impl PendingUpdate {
 }
 
 #[derive(Default)]
+pub(crate) struct ShelfCache {
+    books: Vec<ShelfBook>,
+    covers: HashMap<LibraryId, (Option<Bitmap>, u64)>,
+    cover_tick: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct Shelf {
     books: Vec<ShelfBook>,
     updates: VecDeque<PendingUpdate>,
@@ -67,6 +74,41 @@ pub(crate) struct Shelf {
 }
 
 impl Shelf {
+    pub(in crate::app) fn from_cache(cache: ShelfCache) -> Self {
+        let mut shelf = Self {
+            books: cache.books,
+            covers: cache.covers,
+            cover_tick: cache.cover_tick,
+            ..Default::default()
+        };
+        shelf.filter();
+        shelf
+    }
+
+    pub(in crate::app) fn into_cache(mut self) -> ShelfCache {
+        for (id, rx) in self.pending.drain() {
+            if let Ok(cover) = rx.try_recv() {
+                self.cover_tick += 1;
+                self.covers.insert(id, (cover, self.cover_tick));
+            }
+        }
+        ShelfCache {
+            books: self.books,
+            covers: self.covers,
+            cover_tick: self.cover_tick,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn cached_cover_count(&self) -> usize {
+        self.covers.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn pending_cover_count(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(in crate::app) fn refresh(&mut self, client: &Client, remove: Option<LibraryId>) {
         let rx = client.shelf(remove);
         self.updates.push_back(if remove.is_some() {
@@ -614,7 +656,12 @@ fn paint_empty_shelf(p: &mut Painter<'_>, theme: Theme) {
 impl SepiaApp {
     pub(in crate::app) fn show_shelf(&mut self) {
         if let Some(client) = &self.library {
-            let mut shelf = Shelf::default();
+            let cache = if let Some(existing) = self.shelf.take() {
+                existing.into_cache()
+            } else {
+                std::mem::take(&mut self.shelf_cache)
+            };
+            let mut shelf = Shelf::from_cache(cache);
             shelf.refresh(client, None);
             self.shelf = Some(shelf);
             self.search = None;

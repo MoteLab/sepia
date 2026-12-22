@@ -160,6 +160,7 @@ pub(crate) struct SepiaApp {
     after_paint: Option<Plan>,
     cover: CoverLoader,
     shelf: Option<view::Shelf>,
+    shelf_cache: view::ShelfCache,
     marks: Option<view::Marks>,
     note: Option<view::Note>,
     search: Option<crate::search::Search>,
@@ -221,6 +222,7 @@ impl SepiaApp {
             after_paint: None,
             cover: CoverLoader::default(),
             shelf: None,
+            shelf_cache: view::ShelfCache::default(),
             marks: None,
             note: None,
             search: None,
@@ -373,7 +375,9 @@ impl SepiaApp {
                 let book_key = book_key_for_path(path);
                 let title = epub.metadata().title.clone();
                 let entry = BookEntry::from_source(id, title, Some(book_key), Arc::new(epub));
-                self.shelf = None;
+                if let Some(shelf) = self.shelf.take() {
+                    self.shelf_cache = shelf.into_cache();
+                }
                 self.books = vec![entry];
                 self.active_book_idx = 0;
                 self.is_sample_mode = false;

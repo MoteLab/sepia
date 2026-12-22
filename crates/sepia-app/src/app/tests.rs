@@ -3156,3 +3156,97 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     assert!(back_origin.rgba == gray_rgba);
     assert!(back_origin.rgba != rgb_rgba);
 }
+
+fn write_titled_library_book(path: &Path, title: &str, author: &str, color: [u8; 4]) {
+    let cover = images::make_png(360, 512, color).unwrap();
+    let opf = format!(
+        r#"<package version="3.0" xmlns="http://www.idpf.org/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator></metadata>
+        <manifest>
+            <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="a"/></spine>
+    </package>"#
+    );
+    let body = format!("<html><body><p>{title}</p></body></html>");
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+            ("OEBPS/a.xhtml", body.as_bytes()),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn shelf_cards_reserve_title_height_and_preserve_covers_on_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let short_path = dir.path().join("short.epub");
+    let long_path = dir.path().join("long.epub");
+    write_titled_library_book(&short_path, "西遊記", "吴承恩", [24, 64, 88, 255]);
+    write_titled_library_book(
+        &long_path,
+        "白月光影后总对我图谋不轨的长标题测试",
+        "测试作者",
+        [88, 48, 32, 255],
+    );
+
+    let mut app = open_with_library(&short_path);
+    app.settings.motion = false;
+    let import = app.library.as_ref().unwrap().import(vec![long_path]);
+    assert!(app.library.as_ref().unwrap().flush());
+    let _ = import.recv_timeout(TIMEOUT).unwrap();
+
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(960., 700., 1.).unwrap();
+    // Frame 1 populates books and queues cover loads; flush + Frame 2 adopts cached covers.
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+
+    let shelf = app.shelf.as_ref().unwrap();
+    assert_eq!(shelf.cached_cover_count(), 2);
+    assert_eq!(shelf.pending_cover_count(), 0);
+
+    // Single-line and two-line titles must keep card heights and author baselines aligned.
+    let short_card = bounds(&ctx, "西遊記").unwrap();
+    let long_card = bounds(&ctx, "白月光影后总对我图谋不轨的长标题测试").unwrap();
+    assert!((short_card.y0 - long_card.y0).abs() < 0.5);
+    assert!((short_card.y1 - long_card.y1).abs() < 0.5);
+    let author_y = |name: &str| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some(name))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap()
+            .y0
+    };
+    assert!((author_y("吴承恩") - author_y("测试作者")).abs() < 0.5);
+
+    // Opening a book and returning to the shelf must reuse cached covers without re-fetching.
+    click_control(&mut ctx, "西遊記");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+
+    app.show_shelf();
+    ctx.frame(&mut surface, &mut app);
+    let shelf = app.shelf.as_ref().unwrap();
+    assert_eq!(shelf.cached_cover_count(), 2);
+    assert_eq!(shelf.pending_cover_count(), 0);
+    // Cover images are already displayed on the very first frame back on the shelf.
+    let cover_images = ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("封面"))
+        .count();
+    assert_eq!(cover_images, 2);
+}
+
