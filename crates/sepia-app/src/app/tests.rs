@@ -1520,6 +1520,51 @@ fn switching_books_flushes_only_adopted_anchors_and_close_offers_retry() {
 }
 
 #[test]
+fn reflow_preserves_pending_cross_chapter_spread_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((801, 430), 1.0);
+    app.set_mode(ReadingMode::Spread);
+    render(&mut app);
+
+    // The intro shares a spread with the first page of the next chapter.
+    app.turn_page(1);
+    let before_reflow = request(&mut app);
+    app.adjust_font_size(2.0);
+    app.adjust_line_height(1.9);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert_eq!(app.session.spread.unwrap().left_page, 1);
+
+    // Return to the intro, then narrow the viewport during the next turn.
+    app.turn_page(-1);
+    app.adjust_font_size(-2.0);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 0);
+    assert_eq!(app.session.spread.unwrap().left_page, 0);
+    app.turn_page(1);
+    app.set_viewport((400, 430), 1.0);
+    render(&mut app);
+    assert_eq!((app.session.spine_index, app.session.page_index), (1, 1));
+    assert!(app.session.page_count > 1);
+
+    // Turning back from an even-left spread targets the previous chapter's end.
+    app.set_viewport((801, 430), 1.0);
+    app.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut app);
+    app.turn_page(-1);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+    app.apply_result(before_reflow);
+    assert_eq!(app.stale_drops, 1);
+    assert_eq!(app.session.spine_index, 0);
+    assert!(app.session.scroll.is_some());
+}
+
+#[test]
 fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let (mut app, _wakes) = reader((400, 430));
     let left = request(&mut app);

@@ -224,10 +224,12 @@ impl ReadingSession {
 
     pub fn accepts(&self, res: &RenderResult, book_id: BookId, book: &dyn BookSource) -> bool {
         let spine_ok = res.spine_index == self.spine_index
-            || (matches!(
-                self.pending_target,
-                PageTarget::SpreadPrev | PageTarget::SpreadPrevChunk(_)
-            ) && res.spine_index + 1 == self.spine_index);
+            || (res.spread.is_some()
+                && matches!(
+                    self.pending_target,
+                    PageTarget::SpreadPrev | PageTarget::SpreadPrevChunk(_)
+                )
+                && res.spine_index + 1 == self.spine_index);
         if self.dirty
             || res.request_id != self.latest_request.load(Ordering::Relaxed)
             || res.book_id != book_id
@@ -243,43 +245,48 @@ impl ReadingSession {
         let Some(spine) = book.spine().get(res.spine_index) else {
             return false;
         };
-        let target_matches = match &self.pending_target {
-            PageTarget::Anchor {
-                anchor,
-                preserve_exact,
-            } => !*preserve_exact || res.anchor == *anchor,
-            PageTarget::Scroll { chunk, offset } => {
+        // A mode switch can land a pending spread turn in single-page or scroll
+        // mode. Match the same page or end-of-chunk fallback as worker::locate.
+        let target_matches = match (&self.pending_target, res.spread) {
+            (
+                PageTarget::Anchor {
+                    anchor,
+                    preserve_exact,
+                },
+                _,
+            ) => !*preserve_exact || res.anchor == *anchor,
+            (PageTarget::Scroll { chunk, offset }, _) => {
                 res.chunk_index == *chunk && res.scroll.is_some_and(|pos| pos.offset == *offset)
             }
-            PageTarget::LastPage => {
+            (PageTarget::LastPage, _) | (PageTarget::SpreadLast | PageTarget::SpreadPrev, None) => {
                 res.chunk_index + 1 == res.chunk_count && res.page_index + 1 == res.page_count
             }
-            PageTarget::ChunkEnd(chunk) => {
+            (PageTarget::ChunkEnd(chunk), _)
+            | (PageTarget::SpreadTail(chunk) | PageTarget::SpreadPrevChunk(chunk), None) => {
                 res.chunk_index == *chunk && res.page_index + 1 == res.page_count
             }
-            PageTarget::Index { chunk, page } => {
+            (PageTarget::Index { chunk, page }, _)
+            | (
+                PageTarget::SpreadPage {
+                    chunk,
+                    col_page: page,
+                },
+                None,
+            ) => {
                 res.chunk_index == *chunk
                     && res.page_index == (*page).min(res.page_count.saturating_sub(1))
             }
-            PageTarget::SpreadPage { chunk, col_page } => {
+            (PageTarget::SpreadPage { chunk, col_page }, Some(s)) => {
                 res.chunk_index == *chunk
-                    && res.spread.is_some_and(|s| {
-                        s.left_page == (*col_page).min(s.left_page_count.saturating_sub(1))
-                    })
+                    && s.left_page == (*col_page).min(s.left_page_count.saturating_sub(1))
             }
-            PageTarget::SpreadTail(chunk) => {
-                res.chunk_index == *chunk
-                    && res
-                        .spread
-                        .is_some_and(|s| s.left_page + 1 == s.left_page_count)
+            (PageTarget::SpreadTail(chunk), Some(s)) => {
+                res.chunk_index == *chunk && s.left_page + 1 == s.left_page_count
             }
-            PageTarget::SpreadLast => {
-                res.chunk_index + 1 == res.chunk_count
-                    && res
-                        .spread
-                        .is_some_and(|s| s.left_page + 1 == s.left_page_count)
+            (PageTarget::SpreadLast, Some(s)) => {
+                res.chunk_index + 1 == res.chunk_count && s.left_page + 1 == s.left_page_count
             }
-            PageTarget::SpreadPrevChunk(_) | PageTarget::SpreadPrev => res.spread.is_some(),
+            (PageTarget::SpreadPrevChunk(_) | PageTarget::SpreadPrev, Some(_)) => true,
         };
         res.anchor.spine_href == spine.href && target_matches
     }
@@ -343,20 +350,19 @@ impl ReadingSession {
     }
 
     pub fn reset_scroll(&mut self) {
-        // Pixel offsets and spread column indices are only valid for the old layout.
-        // Keep an explicit chapter jump intact when it races a mode switch.
         self.scroll = None;
         self.spread = None;
         self.spread_left_odd = false;
-        if matches!(
-            self.pending_target,
-            PageTarget::Scroll { .. }
-                | PageTarget::SpreadPage { .. }
-                | PageTarget::SpreadTail(_)
-                | PageTarget::SpreadLast
-                | PageTarget::SpreadPrevChunk(_)
-                | PageTarget::SpreadPrev
-        ) {
+        // Only discard offsets within the visible chunk. At a boundary the
+        // current anchor still belongs to the chunk or chapter we just left.
+        let use_visible_anchor = match self.pending_target {
+            PageTarget::Scroll { .. } => true,
+            PageTarget::SpreadPage { chunk, .. } => self
+                .last_pagination
+                .is_some_and(|page| page.chunk_index == chunk),
+            _ => false,
+        };
+        if use_visible_anchor {
             self.pending_target = PageTarget::Anchor {
                 anchor: self.current_anchor.clone(),
                 preserve_exact: true,
