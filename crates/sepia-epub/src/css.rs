@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cssparser::{
@@ -238,22 +239,44 @@ struct ComplexSelector {
     specificity: (u32, u32, u32),
 }
 
+/// A selector's position in the ordered list of stylesheets for this chapter.
+type SelectorId = (usize, usize);
+
+// Bound memory independently of the product of selectors and parent nodes.
+const MAX_SIBLING_SEARCHES: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct SiblingMatch {
+    before: NodeId,
+    found: Option<(NodeId, usize)>,
+}
+
+/// A shared stylesheet can be used by many chapters. Only cache matches within one DOM.
+pub(crate) struct Cascade<'a> {
+    sheets: &'a [&'a StyleSheet],
+    dom: &'a DomTree,
+    // Last search for each selector, general sibling combinator and parent.
+    siblings: RefCell<HashMap<(SelectorId, usize, NodeId), SiblingMatch>>,
+}
+
 impl ComplexSelector {
-    fn matches(&self, dom: &DomTree, node_id: NodeId) -> bool {
+    fn matches(&self, cascade: &Cascade<'_>, selector: SelectorId, node_id: NodeId) -> bool {
         let Some(last) = self.parts.len().checked_sub(1) else {
             return false;
         };
-        let Some((mut anchor, mut first)) = self.match_chain(dom, node_id, last) else {
+        let Some((mut anchor, mut first)) = self.match_chain(cascade, selector, node_id, last)
+        else {
             return false;
         };
 
         // A different ancestor can have different siblings. Check all sibling and child
         // constraints before accepting it. The next descendant gap can then only look higher.
+        let dom = cascade.dom;
         let max_ancestors = ResourceLimits::default().max_dom_depth + 1; // Include <html> above <body>.
         while first > 0 {
             let matched = std::iter::successors(dom.node(anchor).parent, |&id| dom.node(id).parent)
                 .take(max_ancestors)
-                .find_map(|id| self.match_chain(dom, id, first - 1));
+                .find_map(|id| self.match_chain(cascade, selector, id, first - 1));
             let Some(next) = matched else {
                 return false;
             };
@@ -263,17 +286,61 @@ impl ComplexSelector {
     }
 
     /// Match everything up to the next descendant gap without recursive backtracking.
-    fn match_chain(&self, dom: &DomTree, id: NodeId, index: usize) -> Option<(NodeId, usize)> {
-        let (mut anchor, mut first) = self.match_direct_chain(dom, id, index)?;
+    fn match_chain(
+        &self,
+        cascade: &Cascade<'_>,
+        selector: SelectorId,
+        id: NodeId,
+        index: usize,
+    ) -> Option<(NodeId, usize)> {
+        let (mut anchor, mut first) = self.match_direct_chain(cascade.dom, id, index)?;
         while first > 0 && self.combinators[first - 1] == Combinator::GeneralSibling {
             // Siblings share all ancestors. The nearest matching direct chain also
             // keeps every earlier candidate available for the remaining `~` combinators.
-            (anchor, first) = std::iter::successors(dom.prev_element_sibling(anchor), |&id| {
-                dom.prev_element_sibling(id)
-            })
-            .find_map(|id| self.match_direct_chain(dom, id, first - 1))?;
+            (anchor, first) = self.match_previous_sibling(cascade, selector, anchor, first - 1)?;
         }
         Some((anchor, first))
+    }
+
+    fn match_previous_sibling(
+        &self,
+        cascade: &Cascade<'_>,
+        selector: SelectorId,
+        anchor: NodeId,
+        index: usize,
+    ) -> Option<(NodeId, usize)> {
+        let dom = cascade.dom;
+        let key = (selector, index, dom.node(anchor).parent?);
+        let mut cache = cascade.siblings.borrow_mut();
+        let previous = cache.get(&key).copied();
+        // While walking in document order, only check siblings since the last search.
+        // For out-of-order queries, reuse a hit or miss only on reaching that exact node.
+        let mut before = anchor;
+        let found = loop {
+            if let Some(cached) = previous
+                && before == cached.before
+            {
+                break cached.found;
+            }
+            let Some(id) = dom.prev_element_sibling(before) else {
+                break None;
+            };
+            if let Some(hit) = self.match_direct_chain(dom, id, index) {
+                break Some(hit);
+            }
+            before = id;
+        };
+        if previous.is_none() && cache.len() >= MAX_SIBLING_SEARCHES {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            SiblingMatch {
+                before: anchor,
+                found,
+            },
+        );
+        found
     }
 
     /// Match the entire deterministic run joined by `>` and `+` before searching across ` ` or `~`.
@@ -319,7 +386,7 @@ struct IndexedSelector {
     order: usize,
 }
 
-pub(crate) type MatchedRule<'a> = ((u32, u32, u32), (usize, usize), &'a CssProps);
+type MatchedRule<'a> = ((u32, u32, u32), (usize, usize), &'a CssProps);
 
 #[derive(Debug, Default)]
 pub struct StyleSheet {
@@ -404,11 +471,10 @@ impl StyleSheet {
         self.next_order = rule_parser.next_order;
     }
 
-    /// Collects matching rules from this sheet into `(first, overflow)` with zero heap
-    /// allocation when 0 or 1 selectors match.
-    pub(crate) fn collect_matches<'a>(
+    /// Avoid allocating an overflow list when at most one selector matches.
+    fn collect_matches<'a>(
         &'a self,
-        dom: &DomTree,
+        cascade: &Cascade<'_>,
         node_id: NodeId,
         sheet_rank: usize,
         first: &mut Option<MatchedRule<'a>>,
@@ -417,7 +483,7 @@ impl StyleSheet {
         if self.selectors.is_empty() {
             return;
         }
-        let node = dom.node(node_id);
+        let node = cascade.dom.node(node_id);
         let Some(tag_name) = node.tag_name() else {
             return;
         };
@@ -425,7 +491,7 @@ impl StyleSheet {
         let mut check_bucket = |bucket: &[usize]| {
             for &idx in bucket {
                 let entry = &self.selectors[idx];
-                if entry.selector.matches(dom, node_id) {
+                if entry.selector.matches(cascade, (sheet_rank, idx), node_id) {
                     let hit = (
                         entry.selector.specificity,
                         (sheet_rank, entry.order),
@@ -474,39 +540,49 @@ impl StyleSheet {
 
     /// Computes matched CSS properties for `node_id` from all stylesheet rules plus inline `style`.
     pub fn compute_node_props(&self, dom: &DomTree, node_id: NodeId) -> CssProps {
-        compute_cascade(&[self], dom, node_id)
+        Cascade::new(&[self], dom).compute_node_props(node_id)
     }
 }
 
-/// Computes matched CSS properties across an ordered cascade of stylesheets plus inline `style`.
-pub(crate) fn compute_cascade(sheets: &[&StyleSheet], dom: &DomTree, node_id: NodeId) -> CssProps {
-    let mut first = None;
-    let mut overflow = Vec::new();
-    for (rank, sheet) in sheets.iter().enumerate() {
-        sheet.collect_matches(dom, node_id, rank, &mut first, &mut overflow);
-    }
-
-    let mut props = if !overflow.is_empty() {
-        overflow.sort_unstable_by_key(|(spec, order, _)| (*spec, *order));
-        let mut props = CssProps::default();
-        for (_, _, rule_props) in overflow {
-            props.apply_from(rule_props);
+impl<'a> Cascade<'a> {
+    pub(crate) fn new(sheets: &'a [&'a StyleSheet], dom: &'a DomTree) -> Self {
+        Self {
+            sheets,
+            dom,
+            siblings: RefCell::default(),
         }
-        props
-    } else if let Some((_, _, rule_props)) = first {
-        *rule_props
-    } else {
-        CssProps::default()
-    };
-
-    if let Some(inline) = dom.node(node_id).attr("style")
-        && !inline.trim().is_empty()
-    {
-        let inline_props = parse_inline_style(inline);
-        props.apply_from(&inline_props);
     }
 
-    props
+    /// Computes matched CSS properties across an ordered cascade of stylesheets plus inline `style`.
+    pub(crate) fn compute_node_props(&self, node_id: NodeId) -> CssProps {
+        let mut first = None;
+        let mut overflow = Vec::new();
+        for (rank, sheet) in self.sheets.iter().enumerate() {
+            sheet.collect_matches(self, node_id, rank, &mut first, &mut overflow);
+        }
+
+        let mut props = if !overflow.is_empty() {
+            overflow.sort_unstable_by_key(|(spec, order, _)| (*spec, *order));
+            let mut props = CssProps::default();
+            for (_, _, rule_props) in overflow {
+                props.apply_from(rule_props);
+            }
+            props
+        } else if let Some((_, _, rule_props)) = first {
+            *rule_props
+        } else {
+            CssProps::default()
+        };
+
+        if let Some(inline) = self.dom.node(node_id).attr("style")
+            && !inline.trim().is_empty()
+        {
+            let inline_props = parse_inline_style(inline);
+            props.apply_from(&inline_props);
+        }
+
+        props
+    }
 }
 
 pub fn parse_inline_style(style_attr: &str) -> CssProps {
@@ -1146,6 +1222,38 @@ fn consume_rest(input: &mut Parser<'_>) {
 mod tests {
     use super::*;
     use crate::dom::parse_html;
+
+    #[test]
+    fn sibling_matches_observe_new_candidates_and_stay_local_to_each_stylesheet() {
+        let dom = parse_html(
+            "<p>A</p><p>B</p><h1>Heading</h1><p>C</p><p>D</p><p>E</p>",
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let paragraphs: Vec<_> = dom
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.tag_name() == Some("p"))
+            .map(|(id, _)| id)
+            .collect();
+        let mut first = StyleSheet::default();
+        first
+            .parse_append("h1 ~ p { font-weight: bold } h1 ~ p ~ p { text-decoration: underline }");
+        let mut second = StyleSheet::default();
+        second.parse_append("h2 ~ p { display: none }");
+        let sheets = [&first, &second];
+        let cascade = Cascade::new(&sheets, &dom);
+
+        // Revisit a paragraph before the heading after caching a successful match.
+        for i in [0, 1, 2, 3, 4, 1, 4] {
+            let props = cascade.compute_node_props(paragraphs[i]);
+            assert_eq!(props.bold, (i >= 2).then_some(true));
+            assert_eq!(props.underline, (i >= 3).then_some(true));
+            assert_eq!(props.display_none, None);
+        }
+    }
 
     #[test]
     fn descendant_matching_retries_ancestors_with_unsatisfied_sibling_selectors() {

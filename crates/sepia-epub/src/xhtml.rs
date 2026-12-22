@@ -7,7 +7,7 @@ use sepia_core::{
 };
 
 use crate::archive::EpubArchive;
-use crate::css::{CssProps, StyleSheet, compute_cascade};
+use crate::css::{Cascade, CssProps, StyleSheet};
 use crate::css_cache::StylesheetCache;
 use crate::dom::{DomNode, DomTree, NodeData, NodeId, parse_html};
 use crate::limits::{ResourceLimits, resolve_relative_href};
@@ -173,21 +173,22 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
         })
         .collect();
 
+    let cascade = Cascade::new(&sheets, &dom);
     let root = body_id.unwrap_or(dom.document);
     let mut initial_ctx = InheritedContext::default();
     if let Some(body) = body_id {
         if let Some(parent) = dom.node(body).parent
             && dom.node(parent).tag_name().is_some()
         {
-            let css = compute_cascade(&sheets, &dom, parent);
+            let css = cascade.compute_node_props(parent);
             apply_inherited_node_style(&mut initial_ctx, dom.node(parent), &css);
         }
-        let css = compute_cascade(&sheets, &dom, body);
+        let css = cascade.compute_node_props(body);
         apply_inherited_node_style(&mut initial_ctx, dom.node(body), &css);
     }
     let mut converter = ChapterConverter {
         dom: &dom,
-        sheets: &sheets,
+        cascade: &cascade,
         spine_href,
         // A caller can tighten the nesting limit, but cannot grow the thread stack.
         max_depth: limits
@@ -265,7 +266,7 @@ struct InheritedContext {
 
 struct ChapterConverter<'a> {
     dom: &'a DomTree,
-    sheets: &'a [&'a StyleSheet],
+    cascade: &'a Cascade<'a>,
     spine_href: &'a str,
     max_depth: usize,
     blocks: Vec<TextBlock>,
@@ -302,7 +303,7 @@ impl<'a> ChapterConverter<'a> {
                     if tag == "li" {
                         ordered_counter += 1;
                     }
-                    let css = compute_cascade(self.sheets, self.dom, child_id);
+                    let css = self.cascade.compute_node_props(child_id);
                     if css.display_none == Some(true) {
                         continue;
                     }
@@ -734,7 +735,7 @@ impl<'a> ChapterConverter<'a> {
     ) {
         let mut builder = InlineBuilder {
             dom: self.dom,
-            sheets: self.sheets,
+            cascade: self.cascade,
             spine_href: self.spine_href,
             max_depth: self.max_depth,
             text: String::new(),
@@ -758,7 +759,7 @@ impl<'a> ChapterConverter<'a> {
     ) {
         let mut builder = InlineBuilder {
             dom: self.dom,
-            sheets: self.sheets,
+            cascade: self.cascade,
             spine_href: self.spine_href,
             max_depth: self.max_depth,
             text: String::new(),
@@ -926,7 +927,7 @@ struct ActiveLink {
 
 struct InlineBuilder<'a> {
     dom: &'a DomTree,
-    sheets: &'a [&'a StyleSheet],
+    cascade: &'a Cascade<'a>,
     spine_href: &'a str,
     max_depth: usize,
     text: String,
@@ -961,8 +962,8 @@ impl<'a> InlineBuilder<'a> {
                 if is_ignored_tag(tag) {
                     return;
                 }
-                let css = precomputed_css
-                    .unwrap_or_else(|| compute_cascade(self.sheets, self.dom, node_id));
+                let css =
+                    precomputed_css.unwrap_or_else(|| self.cascade.compute_node_props(node_id));
                 if css.display_none == Some(true) {
                     return;
                 }
