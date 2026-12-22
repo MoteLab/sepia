@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -74,11 +77,27 @@ impl DomNode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ElementSiblings {
+    // Node zero is the document, so element links always have nonzero IDs.
+    previous: Option<NonZeroUsize>,
+    next: Option<NonZeroUsize>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SameTypeSiblings {
+    has_previous: bool,
+    has_next: bool,
+}
+
 #[derive(Debug)]
 pub struct DomTree {
     pub nodes: Vec<DomNode>,
     pub document: NodeId,
     pub limit_exceeded: Option<(ResourceLimitKind, u64, u64)>,
+    // Index final child order only if the stylesheet uses the corresponding selectors.
+    element_siblings: OnceLock<Vec<ElementSiblings>>,
+    same_type_siblings: OnceLock<Vec<SameTypeSiblings>>,
 }
 
 impl DomTree {
@@ -87,59 +106,66 @@ impl DomTree {
     }
 
     pub fn prev_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
-        let parent = self.node(node_id).parent?;
-        let children = &self.node(parent).children;
-        let pos = children.iter().position(|&id| id == node_id)?;
-        children[..pos]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&id| self.node(id).tag_name().is_some())
+        self.element_siblings()[node_id]
+            .previous
+            .map(NonZeroUsize::get)
     }
 
     pub fn next_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
-        let parent = self.node(node_id).parent?;
-        let children = &self.node(parent).children;
-        let pos = children.iter().position(|&id| id == node_id)?;
-        children[pos + 1..]
-            .iter()
-            .copied()
-            .find(|&id| self.node(id).tag_name().is_some())
+        self.element_siblings()[node_id].next.map(NonZeroUsize::get)
     }
 
-    pub fn is_first_of_type(&self, node_id: NodeId) -> bool {
-        let Some(tag) = self.node(node_id).tag_name() else {
-            return false;
-        };
-        let Some(parent) = self.node(node_id).parent else {
-            return true;
-        };
-        let children = &self.node(parent).children;
-        let Some(pos) = children.iter().position(|&id| id == node_id) else {
-            return false;
-        };
-        !children[..pos].iter().any(|&id| {
-            self.node(id)
-                .tag_name()
-                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+    fn element_siblings(&self) -> &[ElementSiblings] {
+        self.element_siblings.get_or_init(|| {
+            let mut links = vec![ElementSiblings::default(); self.nodes.len()];
+            for parent in &self.nodes {
+                let mut previous = None;
+                for &id in &parent.children {
+                    links[id].previous = previous;
+                    if self.node(id).tag_name().is_some() {
+                        previous = NonZeroUsize::new(id);
+                    }
+                }
+                let mut next = None;
+                for &id in parent.children.iter().rev() {
+                    links[id].next = next;
+                    if self.node(id).tag_name().is_some() {
+                        next = NonZeroUsize::new(id);
+                    }
+                }
+            }
+            links
         })
     }
 
+    pub fn is_first_of_type(&self, node_id: NodeId) -> bool {
+        self.node(node_id).tag_name().is_some() && !self.same_type_siblings()[node_id].has_previous
+    }
+
     pub fn is_last_of_type(&self, node_id: NodeId) -> bool {
-        let Some(tag) = self.node(node_id).tag_name() else {
-            return false;
-        };
-        let Some(parent) = self.node(node_id).parent else {
-            return true;
-        };
-        let children = &self.node(parent).children;
-        let Some(pos) = children.iter().position(|&id| id == node_id) else {
-            return false;
-        };
-        !children[pos + 1..].iter().any(|&id| {
-            self.node(id)
-                .tag_name()
-                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+        self.node(node_id).tag_name().is_some() && !self.same_type_siblings()[node_id].has_next
+    }
+
+    fn same_type_siblings(&self) -> &[SameTypeSiblings] {
+        self.same_type_siblings.get_or_init(|| {
+            let mut links = vec![SameTypeSiblings::default(); self.nodes.len()];
+            let mut last_by_tag = HashMap::new();
+            for (parent_id, parent) in self.nodes.iter().enumerate() {
+                for &id in &parent.children {
+                    let NodeData::Element { name, .. } = &self.node(id).data else {
+                        continue;
+                    };
+                    let tag = name.local.to_ascii_lowercase();
+                    if let Some((previous_parent, previous)) =
+                        last_by_tag.insert(tag, (parent_id, id))
+                        && previous_parent == parent_id
+                    {
+                        links[previous].has_next = true;
+                        links[id].has_previous = true;
+                    }
+                }
+            }
+            links
         })
     }
 
@@ -396,6 +422,8 @@ impl TreeSink for ArenaSink {
             nodes: self.nodes.into_inner(),
             document: 0,
             limit_exceeded: self.limit_exceeded.get(),
+            element_siblings: OnceLock::new(),
+            same_type_siblings: OnceLock::new(),
         }
     }
 
@@ -944,6 +972,45 @@ fn expand_xhtml_self_closing(html: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_queries_follow_final_child_order_and_ignore_non_elements() {
+        // HTML5 moves the misplaced second paragraph before the table.
+        let tree = parse_html(
+            "<section><p id=first>One</p>text<!--gap--><hr>\
+             <table><p id=second>Two</p></table></section>\
+             <section><p id=single>Three</p></section>",
+            ResourceLimits::default(),
+            "sibling test",
+        )
+        .unwrap();
+        let by_id = |id| tree.nodes.iter().position(|n| n.id() == Some(id)).unwrap();
+        let first = by_id("first");
+        let second = by_id("second");
+        let single = by_id("single");
+        let section = tree.node(first).parent.unwrap();
+        let &[_, text, comment, hr, _, table] = tree.node(section).children.as_slice() else {
+            panic!("expected the second paragraph before the table");
+        };
+        assert_eq!(tree.prev_element_sibling(first), None);
+        assert_eq!(tree.next_element_sibling(first), Some(hr));
+        assert_eq!(tree.prev_element_sibling(hr), Some(first));
+        for id in [text, comment] {
+            assert_eq!(tree.prev_element_sibling(id), Some(first));
+            assert_eq!(tree.next_element_sibling(id), Some(hr));
+            assert!(!tree.is_first_of_type(id));
+            assert!(!tree.is_last_of_type(id));
+        }
+        assert_eq!(tree.prev_element_sibling(table), Some(second));
+        assert_eq!(tree.next_element_sibling(second), Some(table));
+        assert_eq!(tree.next_element_sibling(table), None);
+        assert!(tree.is_first_of_type(first));
+        assert!(!tree.is_last_of_type(first));
+        assert!(!tree.is_first_of_type(second));
+        assert!(tree.is_last_of_type(second));
+        assert!(tree.is_first_of_type(single));
+        assert!(tree.is_last_of_type(single));
+    }
 
     #[test]
     fn expands_xhtml_self_closing_without_panicking_on_multibyte_utf8() {
