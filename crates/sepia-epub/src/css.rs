@@ -243,35 +243,37 @@ impl ComplexSelector {
         let Some(last) = self.parts.len().checked_sub(1) else {
             return false;
         };
-        let Some((mut anchor, mut first)) = self.match_direct_chain(dom, node_id, last) else {
+        let Some((mut anchor, mut first)) = self.match_chain(dom, node_id, last) else {
             return false;
         };
 
-        // The nearest complete direct (`>` / `+`) chain leaves every higher ancestor
-        // or earlier sibling available for the remaining selector, avoiding exponential backtracking.
+        // A different ancestor can have different siblings. Check all sibling and child
+        // constraints before accepting it. The next descendant gap can then only look higher.
         let max_ancestors = ResourceLimits::default().max_dom_depth + 1; // Include <html> above <body>.
         while first > 0 {
-            let comb = self.combinators[first - 1];
-            let matched = match comb {
-                Combinator::Descendant => {
-                    std::iter::successors(dom.node(anchor).parent, |&id| dom.node(id).parent)
-                        .take(max_ancestors)
-                        .find_map(|id| self.match_direct_chain(dom, id, first - 1))
-                }
-                Combinator::GeneralSibling => {
-                    std::iter::successors(dom.prev_element_sibling(anchor), |&id| {
-                        dom.prev_element_sibling(id)
-                    })
-                    .find_map(|id| self.match_direct_chain(dom, id, first - 1))
-                }
-                Combinator::Child | Combinator::AdjacentSibling => None,
-            };
+            let matched = std::iter::successors(dom.node(anchor).parent, |&id| dom.node(id).parent)
+                .take(max_ancestors)
+                .find_map(|id| self.match_chain(dom, id, first - 1));
             let Some(next) = matched else {
                 return false;
             };
             (anchor, first) = next;
         }
         true
+    }
+
+    /// Match everything up to the next descendant gap without recursive backtracking.
+    fn match_chain(&self, dom: &DomTree, id: NodeId, index: usize) -> Option<(NodeId, usize)> {
+        let (mut anchor, mut first) = self.match_direct_chain(dom, id, index)?;
+        while first > 0 && self.combinators[first - 1] == Combinator::GeneralSibling {
+            // Siblings share all ancestors. The nearest matching direct chain also
+            // keeps every earlier candidate available for the remaining `~` combinators.
+            (anchor, first) = std::iter::successors(dom.prev_element_sibling(anchor), |&id| {
+                dom.prev_element_sibling(id)
+            })
+            .find_map(|id| self.match_direct_chain(dom, id, first - 1))?;
+        }
+        Some((anchor, first))
     }
 
     /// Match the entire deterministic run joined by `>` and `+` before searching across ` ` or `~`.
@@ -1144,6 +1146,33 @@ fn consume_rest(input: &mut Parser<'_>) {
 mod tests {
     use super::*;
     use crate::dom::parse_html;
+
+    #[test]
+    fn descendant_matching_retries_ancestors_with_unsatisfied_sibling_selectors() {
+        let dom = parse_html(
+            "<h1>Heading</h1><hr><section><section><div><p>Text</p></div></section></section>",
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let p = dom
+            .nodes
+            .iter()
+            .position(|n| n.tag_name() == Some("p"))
+            .unwrap();
+        let mut sheet = StyleSheet::default();
+        sheet.parse_append(
+            "h1 ~ section p { font-weight: bold }
+             body > h1 + hr ~ section > section p { font-style: italic }
+             h1 + section p { display: none }
+             h1 ~ section > div p { text-decoration: underline }",
+        );
+        let props = sheet.compute_node_props(&dom, p);
+        assert_eq!(props.bold, Some(true));
+        assert_eq!(props.italic, Some(true));
+        assert_eq!(props.display_none, None);
+        assert_eq!(props.underline, None);
+    }
 
     #[test]
     fn descendant_matching_retries_only_incomplete_child_chains() {
