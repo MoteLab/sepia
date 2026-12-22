@@ -7,13 +7,13 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use directories::ProjectDirs;
+use crate::paths::app_dirs;
 
 const MAX_BYTES: u64 = 64 * 1024;
 
 pub(super) fn install() {
-    if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
-        install_in(dirs.data_local_dir().join("logs"));
+    if let Some(dirs) = app_dirs() {
+        install_in(dirs.data_local_dir.join("logs"));
     }
 }
 

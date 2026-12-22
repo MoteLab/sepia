@@ -11,6 +11,7 @@ mod epub_bench;
 mod frame_bench;
 mod frame_log;
 mod panic_log;
+mod paths;
 mod presentation;
 mod regions;
 mod scheduler;

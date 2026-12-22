@@ -14,7 +14,6 @@ use std::time::Instant;
 
 use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use directories::ProjectDirs;
 use sepia_core::{
     BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
     TocItem, book_key_for_path,
@@ -965,17 +964,17 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
     } else {
         SepiaApp::empty(progress_store)
     };
-    if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
+    if let Some(dirs) = crate::paths::app_dirs() {
         if app.progress.is_none() {
-            app.library_dir = Some(dirs.data_local_dir().to_owned());
+            app.library_dir = Some(dirs.data_local_dir.clone());
             if cli.epub_path.is_none() {
                 app.shelf = Some(view::Shelf::default());
             }
         }
-        app.load_settings(dirs.config_dir().join("config.toml"));
+        app.load_settings(dirs.config_dir.join("config.toml"));
         if app
             .windows
-            .load(dirs.data_local_dir().join("window_state.toml"))
+            .load(dirs.data_local_dir.join("window_state.toml"))
             .is_err()
         {
             app.notice = Some("无法读取窗口尺寸，本次使用默认尺寸");
