@@ -9,7 +9,7 @@ use sepia_core::{
 use crate::archive::EpubArchive;
 use crate::css::{CssProps, StyleSheet, compute_cascade};
 use crate::css_cache::StylesheetCache;
-use crate::dom::{DomTree, NodeData, NodeId, parse_html};
+use crate::dom::{DomNode, DomTree, NodeData, NodeId, parse_html};
 use crate::limits::{ResourceLimits, resolve_relative_href};
 
 /// Converts an XHTML/HTML chapter byte slice into a normalized `ChapterDoc` IR.
@@ -174,6 +174,15 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
         .collect();
 
     let root = body_id.unwrap_or(dom.document);
+    let mut initial_ctx = InheritedContext::default();
+    if let Some(body) = body_id {
+        if let Some(parent) = dom.node(body).parent
+            && dom.node(parent).tag_name().is_some()
+        {
+            apply_inherited_node_style(&mut initial_ctx, &sheets, &dom, parent);
+        }
+        apply_inherited_node_style(&mut initial_ctx, &sheets, &dom, body);
+    }
     let mut converter = ChapterConverter {
         dom: &dom,
         sheets: &sheets,
@@ -185,7 +194,7 @@ pub(crate) fn parse_xhtml_chapter_with_css_cache(
         blocks: Vec::new(),
         pending_anchors: Vec::new(),
     };
-    converter.walk_container(root, InheritedContext::default());
+    converter.walk_container(root, initial_ctx);
 
     let title = if !doc_title.is_empty() {
         doc_title
@@ -243,6 +252,7 @@ pub fn extract_cover_image_from_xhtml(
 struct InheritedContext {
     depth: usize,
     in_blockquote: bool,
+    rtl: bool,
     list_depth: u8,
     ordered_list: bool,
     inline_style: InlineStyle,
@@ -356,7 +366,13 @@ impl<'a> ChapterConverter<'a> {
             self.flatten_block(node_id, ctx);
             return;
         }
-        if let Some(a) = css.text_align {
+        if let Some(rtl) = html_dir_rtl(self.dom.node(node_id)) {
+            ctx.rtl = rtl;
+        }
+        if let Some(a) = css
+            .text_align
+            .or_else(|| html_align_attr(self.dom.node(node_id)))
+        {
             ctx.text_align = Some(a);
         }
         if let Some(ind) = css.text_indent {
@@ -440,7 +456,7 @@ impl<'a> ChapterConverter<'a> {
                 self.handle_figure(node_id, css, ctx);
             }
             "table" => {
-                self.handle_table(node_id, css);
+                self.handle_table(node_id, css, ctx);
             }
             "p" => {
                 if self.contains_only_single_media(node_id)
@@ -542,7 +558,7 @@ impl<'a> ChapterConverter<'a> {
         }
     }
 
-    fn handle_table(&mut self, table_id: NodeId, css: CssProps) {
+    fn handle_table(&mut self, table_id: NodeId, css: CssProps, ctx: InheritedContext) {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut stack = vec![(table_id, 0usize)];
         while let Some((id, d)) = stack.pop() {
@@ -577,7 +593,10 @@ impl<'a> ChapterConverter<'a> {
             .collect::<Vec<_>>()
             .join("\n");
         let style = BlockStyle {
-            align: css.text_align.unwrap_or(TextAlign::Start),
+            align: css
+                .text_align
+                .or(ctx.text_align)
+                .unwrap_or(TextAlign::Start),
             first_line_indent: false,
             margin_top: css.margin_top.unwrap_or(BlockSpacing::Normal),
             margin_bottom: css.margin_bottom.unwrap_or(BlockSpacing::Normal),
@@ -781,22 +800,23 @@ impl<'a> ChapterConverter<'a> {
             return;
         }
 
+        let align = css
+            .text_align
+            .or(ctx.text_align)
+            .unwrap_or(TextAlign::Start);
         let is_para = matches!(kind, BlockKind::Paragraph);
-        let starts_with_ideographic_indent = builder.text.starts_with('\u{3000}');
-        let first_line_indent = if !is_para {
+        let starts_with_indent = starts_with_literal_indent(&builder.text);
+        let first_line_indent = if !is_para || align_suppresses_indent(align, ctx.rtl) {
             false
         } else if let Some(ind) = css.text_indent.or(ctx.text_indent) {
-            // Avoid double-indenting if the book already put literal fullwidth spaces.
-            ind && !starts_with_ideographic_indent
+            // Avoid double-indenting if the book already put literal indent spaces.
+            ind && !starts_with_indent
         } else {
-            has_cjk(&builder.text) && !starts_with_ideographic_indent
+            has_cjk(&builder.text) && !starts_with_indent
         };
 
         let style = BlockStyle {
-            align: css
-                .text_align
-                .or(ctx.text_align)
-                .unwrap_or(TextAlign::Start),
+            align,
             first_line_indent,
             margin_top: css.margin_top.unwrap_or(BlockSpacing::Normal),
             margin_bottom: css.margin_bottom.unwrap_or(BlockSpacing::Normal),
@@ -822,9 +842,17 @@ impl<'a> ChapterConverter<'a> {
         if text.is_empty() {
             return;
         }
+        let align = ctx.text_align.unwrap_or(TextAlign::Start);
+        let starts_with_indent = starts_with_literal_indent(text);
+        let first_line_indent = !align_suppresses_indent(align, ctx.rtl)
+            && if let Some(ind) = ctx.text_indent {
+                ind && !starts_with_indent
+            } else {
+                has_cjk(text) && !starts_with_indent
+            };
         let style = BlockStyle {
-            align: ctx.text_align.unwrap_or(TextAlign::Start),
-            first_line_indent: has_cjk(text) && !text.starts_with('\u{3000}'),
+            align,
+            first_line_indent,
             relative_scale: ctx.relative_scale.unwrap_or(1.0),
             ..Default::default()
         };
@@ -1091,6 +1119,65 @@ impl<'a> InlineBuilder<'a> {
             *off = (*off).min(max_len);
         }
     }
+}
+
+fn apply_inherited_node_style(
+    ctx: &mut InheritedContext,
+    sheets: &[&StyleSheet],
+    dom: &DomTree,
+    node_id: NodeId,
+) {
+    let node = dom.node(node_id);
+    if let Some(rtl) = html_dir_rtl(node) {
+        ctx.rtl = rtl;
+    }
+    let css = compute_cascade(sheets, dom, node_id);
+    if let Some(a) = css.text_align.or_else(|| html_align_attr(node)) {
+        ctx.text_align = Some(a);
+    }
+    if let Some(ind) = css.text_indent {
+        ctx.text_indent = Some(ind);
+    }
+    apply_text_emphasis(&mut ctx.inline_style, &css);
+    if let Some(scale) = css.relative_scale {
+        ctx.relative_scale = Some((ctx.relative_scale.unwrap_or(1.0) * scale).min(f32::MAX));
+    }
+}
+
+fn html_dir_rtl(node: &DomNode) -> Option<bool> {
+    match node.attr("dir")?.trim().to_ascii_lowercase().as_str() {
+        "rtl" => Some(true),
+        "ltr" => Some(false),
+        _ => None,
+    }
+}
+
+fn html_align_attr(node: &DomNode) -> Option<TextAlign> {
+    let raw = node.attr("align")?.trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "left" => Some(TextAlign::Left),
+        "start" => Some(TextAlign::Start),
+        "center" | "middle" => Some(TextAlign::Center),
+        "right" => Some(TextAlign::Right),
+        "end" => Some(TextAlign::End),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
+    }
+}
+
+fn align_suppresses_indent(align: TextAlign, rtl: bool) -> bool {
+    match align {
+        TextAlign::Center | TextAlign::End => true,
+        TextAlign::Right => !rtl,
+        TextAlign::Left => rtl,
+        TextAlign::Start | TextAlign::Justify => false,
+    }
+}
+
+fn starts_with_literal_indent(text: &str) -> bool {
+    text.starts_with(['\u{3000}', '\u{2003}', '\u{2002}'])
+        || text.starts_with("\u{00A0}\u{00A0}")
+        || text.starts_with("\u{00A0} \u{00A0}")
 }
 
 fn apply_text_emphasis(style: &mut InlineStyle, css: &CssProps) {

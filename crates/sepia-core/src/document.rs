@@ -98,7 +98,9 @@ pub struct SearchSegment {
 pub enum TextAlign {
     #[default]
     Start,
+    Left,
     Center,
+    Right,
     End,
     Justify,
 }

@@ -404,9 +404,14 @@ impl Shaper<'_> {
         let mut layout = builder.build(marker);
         layout.break_all_lines(None);
 
-        let shift_left = -(font_size * 1.1 * scale).round();
         let mut runs = Vec::new();
         if let Some(line) = layout.lines().next() {
+            let shift_left = if marker == "•" {
+                -(font_size * 1.1 * scale).round()
+            } else {
+                let gap = font_size * 0.4 * scale;
+                -(line.metrics().advance + gap).round()
+            };
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item
                     && let Some(run) =

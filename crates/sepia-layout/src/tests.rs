@@ -1033,3 +1033,119 @@ fn interrupted_reflow_resumes_without_losing_paragraphs() {
     assert_eq!(resumed.total_lines, 3);
     assert_eq!(engine.text_passes.shaped, 3);
 }
+
+#[test]
+fn multi_digit_ordered_list_markers_keep_gap_and_stay_inside_margin() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 640,
+        viewport_height_px: 800,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let doc = ChapterDoc::new(
+        "list.xhtml",
+        "List",
+        vec![
+            TextBlock::plain(
+                0,
+                BlockKind::ListItem {
+                    ordered: true,
+                    index: 19,
+                    depth: 0,
+                },
+                "De las discretas razones que Sancho pasaba con su amo".into(),
+                BlockStyle::default(),
+            ),
+            TextBlock::plain(
+                1,
+                BlockKind::ListItem {
+                    ordered: true,
+                    index: 120,
+                    depth: 0,
+                },
+                "Three digit ordered entry text".into(),
+                BlockStyle::default(),
+            ),
+        ],
+    );
+    let layout = engine.layout_chapter(&doc, &params);
+    for block_idx in [0u32, 1u32] {
+        let line = layout.pages[0]
+            .lines
+            .iter()
+            .find(|l| l.block_index == block_idx)
+            .unwrap();
+        let marker_run = line
+            .runs
+            .iter()
+            .find(|r| r.color_kind == crate::RunColorKind::Muted)
+            .expect("marker run");
+        let text_run = line
+            .runs
+            .iter()
+            .find(|r| r.color_kind == crate::RunColorKind::Normal)
+            .expect("text run");
+        let marker_left = marker_run.glyphs.first().unwrap().x;
+        let marker_right = marker_run.glyphs.last().unwrap().x + marker_run.font_size_px * 0.35;
+        let text_left = text_run.glyphs.first().unwrap().x;
+        assert!(
+            line.x_offset_px + marker_left >= 0.0,
+            "block {block_idx}: marker should stay inside content left edge (offset={}, marker_left={marker_left})",
+            line.x_offset_px
+        );
+        assert!(
+            marker_right < text_left,
+            "block {block_idx}: marker_right ({marker_right}) should not collide with text_left ({text_left})"
+        );
+    }
+}
+
+#[test]
+fn rtl_text_align_right_stays_on_right_edge() {
+    let mut engine = LayoutEngine::new(discover_font_dir().as_deref());
+    let params = LayoutParams {
+        viewport_width_px: 640,
+        viewport_height_px: 800,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let doc = ChapterDoc::new(
+        "rtl.xhtml",
+        "RTL",
+        vec![
+            TextBlock::plain(
+                0,
+                BlockKind::Paragraph,
+                "פרק ראשון".into(),
+                BlockStyle {
+                    align: sepia_core::TextAlign::Right,
+                    ..Default::default()
+                },
+            ),
+            TextBlock::plain(
+                1,
+                BlockKind::Paragraph,
+                "פרק ראשון".into(),
+                BlockStyle {
+                    align: sepia_core::TextAlign::Left,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    let layout = engine.layout_chapter(&doc, &params);
+    let right_line = &layout.pages[0].lines[0];
+    let left_line = &layout.pages[0].lines[1];
+    let right_x = right_line.runs[0].glyphs[0].x;
+    let left_x = left_line.runs[0].glyphs[0].x;
+    assert!(
+        right_x > params.content_width_px() * 0.5,
+        "RTL text-align: right must align to the right half (right_x={right_x}, width={})",
+        params.content_width_px()
+    );
+    assert!(
+        left_x < params.content_width_px() * 0.2,
+        "RTL text-align: left must align to the left edge (left_x={left_x})"
+    );
+}
