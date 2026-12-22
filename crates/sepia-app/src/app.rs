@@ -14,7 +14,6 @@ use std::time::Instant;
 
 use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use directories::ProjectDirs;
 use sepia_core::{
     BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
     TocItem, book_key_for_path,
@@ -161,6 +160,7 @@ pub(crate) struct SepiaApp {
     after_paint: Option<Plan>,
     cover: CoverLoader,
     shelf: Option<view::Shelf>,
+    shelf_cache: view::ShelfCache,
     marks: Option<view::Marks>,
     note: Option<view::Note>,
     search: Option<crate::search::Search>,
@@ -222,6 +222,7 @@ impl SepiaApp {
             after_paint: None,
             cover: CoverLoader::default(),
             shelf: None,
+            shelf_cache: view::ShelfCache::default(),
             marks: None,
             note: None,
             search: None,
@@ -374,7 +375,9 @@ impl SepiaApp {
                 let book_key = book_key_for_path(path);
                 let title = epub.metadata().title.clone();
                 let entry = BookEntry::from_source(id, title, Some(book_key), Arc::new(epub));
-                self.shelf = None;
+                if let Some(shelf) = self.shelf.take() {
+                    self.shelf_cache = shelf.into_cache();
+                }
                 self.books = vec![entry];
                 self.active_book_idx = 0;
                 self.is_sample_mode = false;
@@ -503,6 +506,7 @@ impl SepiaApp {
             mode: self.settings.mode.effective(w, self.scale_factor),
             scroll: self.session.scroll,
             scroll_anchor_delta: self.session.scroll_anchor_delta(),
+            spread_left_odd: self.session.spread_left_odd,
             target: self.session.pending_target.clone(),
             prefetch_dir: self.session.pending_prefetch_dir,
         })));
@@ -965,17 +969,17 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
     } else {
         SepiaApp::empty(progress_store)
     };
-    if let Some(dirs) = ProjectDirs::from("io", "sepia", "Sepia") {
+    if let Some(dirs) = crate::paths::app_dirs() {
         if app.progress.is_none() {
-            app.library_dir = Some(dirs.data_local_dir().to_owned());
+            app.library_dir = Some(dirs.data_local_dir.clone());
             if cli.epub_path.is_none() {
                 app.shelf = Some(view::Shelf::default());
             }
         }
-        app.load_settings(dirs.config_dir().join("config.toml"));
+        app.load_settings(dirs.config_dir.join("config.toml"));
         if app
             .windows
-            .load(dirs.data_local_dir().join("window_state.toml"))
+            .load(dirs.data_local_dir.join("window_state.toml"))
             .is_err()
         {
             app.notice = Some("无法读取窗口尺寸，本次使用默认尺寸");

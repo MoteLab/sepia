@@ -87,9 +87,22 @@ impl Shaper<'_> {
                     (content_w - inset - (8.0 * scale).round()).max(100.0),
                 )
             }
-            BlockKind::ListItem { depth, .. } => {
+            BlockKind::ListItem {
+                ordered,
+                index,
+                depth,
+            } => {
+                let base_em = if ordered {
+                    match index {
+                        0..=99 => 1.85,
+                        100..=999 => 2.45,
+                        _ => 3.05,
+                    }
+                } else {
+                    1.45
+                };
                 let inset =
-                    (params.typography.font_size * 1.45 * (depth as f32 + 1.0) * scale).round();
+                    (params.typography.font_size * (base_em + 1.45 * depth as f32) * scale).round();
                 let clamped = inset.min(content_w * 0.45);
                 (clamped, (content_w - clamped).max(100.0))
             }
@@ -199,6 +212,8 @@ impl Shaper<'_> {
 
             let alignment = match block.style.align {
                 TextAlign::Center => Alignment::Center,
+                TextAlign::Left => Alignment::Left,
+                TextAlign::Right => Alignment::Right,
                 TextAlign::End => Alignment::End,
                 TextAlign::Justify if !justify_cjk && !is_code => Alignment::Justify,
                 TextAlign::Start | TextAlign::Justify => Alignment::Start,

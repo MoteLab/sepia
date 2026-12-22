@@ -22,58 +22,79 @@ impl Regions {
         selection: Option<&Selection>,
     ) -> Self {
         let mut regions = Self::default();
-        let margin = layout.margin_x_px;
-        let mut project = |index: usize, dy: f32, clip: std::ops::Range<f32>| {
-            for line in &layout.pages[index].lines {
-                let top = (line.top_px + dy).max(clip.start);
-                let bottom = (line.top_px + dy + line.line_height_px).min(clip.end);
-                if top >= bottom {
+        if let Some((map, pos)) = scrolling {
+            map.visible_pages(pos, |index, dy, clip| {
+                regions.append_page(doc, layout, index, 0.0, dy, clip, selection);
+            });
+        } else {
+            regions.append_page(
+                doc,
+                layout,
+                page,
+                0.0,
+                0.0,
+                0.0..layout.viewport_height_px as f32,
+                selection,
+            );
+        }
+        regions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_page(
+        &mut self,
+        doc: &ChapterDoc,
+        layout: &ChapterLayout,
+        index: usize,
+        dx: f32,
+        dy: f32,
+        clip: std::ops::Range<f32>,
+        selection: Option<&Selection>,
+    ) {
+        let margin = layout.margin_x_px + dx;
+        for line in &layout.pages[index].lines {
+            let top = (line.top_px + dy).max(clip.start);
+            let bottom = (line.top_px + dy + line.line_height_px).min(clip.end);
+            if top >= bottom {
+                continue;
+            }
+            let rect = |start, end| bounds(line, start, end, margin, top, bottom);
+            if let Some(hit) = selection
+                && hit.block == line.block_index
+                && let Some(r) = rect(hit.bytes.start, hit.bytes.end)
+            {
+                self.highlights.push(r);
+            }
+            let first = doc
+                .blocks
+                .partition_point(|b| b.block_index < line.block_index);
+            for b in doc.blocks[first..]
+                .iter()
+                .take_while(|b| b.block_index == line.block_index)
+            {
+                if b.base_byte_offset >= line.byte_end {
+                    break;
+                }
+                if b.base_byte_offset + b.text.len() as u32 <= line.byte_start {
                     continue;
                 }
-                let rect = |start, end| bounds(line, start, end, margin, top, bottom);
-                if let Some(hit) = selection
-                    && hit.block == line.block_index
-                    && let Some(r) = rect(hit.bytes.start, hit.bytes.end)
-                {
-                    regions.highlights.push(r);
-                }
-                let first = doc
-                    .blocks
-                    .partition_point(|b| b.block_index < line.block_index);
-                for b in doc.blocks[first..]
-                    .iter()
-                    .take_while(|b| b.block_index == line.block_index)
-                {
-                    if b.base_byte_offset >= line.byte_end {
-                        break;
-                    }
-                    if b.base_byte_offset + b.text.len() as u32 <= line.byte_start {
-                        continue;
-                    }
-                    for span in &b.spans {
-                        if let InlineSpan::Link {
-                            target,
-                            is_footnote_ref: true,
-                            byte_range,
-                            ..
-                        } = span
-                            && let Some(r) = rect(
-                                b.base_byte_offset + byte_range.start,
-                                b.base_byte_offset + byte_range.end,
-                            )
-                        {
-                            regions.notes.push((r, target.clone()));
-                        }
+                for span in &b.spans {
+                    if let InlineSpan::Link {
+                        target,
+                        is_footnote_ref: true,
+                        byte_range,
+                        ..
+                    } = span
+                        && let Some(r) = rect(
+                            b.base_byte_offset + byte_range.start,
+                            b.base_byte_offset + byte_range.end,
+                        )
+                    {
+                        self.notes.push((r, target.clone()));
                     }
                 }
             }
-        };
-        if let Some((map, pos)) = scrolling {
-            map.visible_pages(pos, project);
-        } else {
-            project(page, 0., 0.0..layout.viewport_height_px as f32);
         }
-        regions
     }
 }
 

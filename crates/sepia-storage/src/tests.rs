@@ -169,6 +169,15 @@ fn renamed_book_keeps_progress_but_same_edges_do_not_share_state_or_weights() {
     assert!(db.weights(id, 2).unwrap().is_none());
     assert_eq!(db.weights(id, 3).unwrap().unwrap(), vec![1, 2, 3]);
     db.db
+        .execute(
+            "UPDATE chapter_weights SET text_normalization_version=1",
+            [],
+        )
+        .unwrap();
+    assert!(db.weights(id, 3).unwrap().is_none());
+    db.save_weights(id, &[1, 4, 3]).unwrap();
+    assert_eq!(db.weights(id, 3).unwrap().unwrap(), vec![1, 4, 3]);
+    db.db
         .execute("UPDATE chapter_weights SET document_model_version=999", [])
         .unwrap();
     assert!(db.weights(id, 3).unwrap().is_none());

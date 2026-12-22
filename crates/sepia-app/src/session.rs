@@ -9,6 +9,20 @@ use crate::frame_log::Trace;
 use crate::presentation::{ReadingMode, ScrollPosition};
 use crate::worker::RenderResult;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSlot {
+    pub spine_index: usize,
+    pub chunk_index: usize,
+    pub page_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpreadState {
+    pub left_page: usize,
+    pub left_page_count: usize,
+    pub next_spread: Option<PageSlot>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PageTarget {
     Scroll {
@@ -19,6 +33,14 @@ pub enum PageTarget {
         chunk: usize,
         page: usize,
     },
+    SpreadPage {
+        chunk: usize,
+        col_page: usize,
+    },
+    SpreadTail(usize),
+    SpreadLast,
+    SpreadPrevChunk(usize),
+    SpreadPrev,
     ChunkEnd(usize),
     LastPage,
     /// Preserves an existing anchor across reflow (`preserve_exact == true`),
@@ -68,6 +90,8 @@ pub struct ReadingSession {
     pub page_count: usize,
     pub current_anchor: ReadingAnchor,
     pub scroll: Option<ScrollPosition>,
+    pub spread: Option<SpreadState>,
+    pub spread_left_odd: bool,
     pub pending_target: PageTarget,
     pub pending_prefetch_dir: i8,
     pub latest_request: Arc<AtomicU64>,
@@ -87,6 +111,8 @@ impl ReadingSession {
             page_index: 0,
             page_count: 0,
             scroll: None,
+            spread: None,
+            spread_left_odd: false,
             current_anchor: ReadingAnchor::start_of(""),
             pending_target: PageTarget::START,
             pending_prefetch_dir: 1,
@@ -129,6 +155,8 @@ impl ReadingSession {
     fn reset_pagination(&mut self) {
         self.last_pagination = None;
         self.scroll = None;
+        self.spread = None;
+        self.spread_left_odd = false;
         self.chunk_index = 0;
         self.chunk_count = 1;
         self.page_index = 0;
@@ -195,10 +223,17 @@ impl ReadingSession {
     }
 
     pub fn accepts(&self, res: &RenderResult, book_id: BookId, book: &dyn BookSource) -> bool {
+        let spine_ok = res.spine_index == self.spine_index
+            || (res.spread.is_some()
+                && matches!(
+                    self.pending_target,
+                    PageTarget::SpreadPrev | PageTarget::SpreadPrevChunk(_)
+                )
+                && res.spine_index + 1 == self.spine_index);
         if self.dirty
             || res.request_id != self.latest_request.load(Ordering::Relaxed)
             || res.book_id != book_id
-            || res.spine_index != self.spine_index
+            || !spine_ok
             || res.layout_generation != self.gens.layout
             || res.paint_generation != self.gens.paint
         {
@@ -207,37 +242,64 @@ impl ReadingSession {
         if res.error.is_some() {
             return true;
         }
-        let Some(spine) = book.spine().get(self.spine_index) else {
+        let Some(spine) = book.spine().get(res.spine_index) else {
             return false;
         };
-        let target_matches = match &self.pending_target {
-            PageTarget::Anchor {
-                anchor,
-                preserve_exact,
-            } => !*preserve_exact || res.anchor == *anchor,
-            PageTarget::Scroll { chunk, offset } => {
+        // A mode switch can land a pending spread turn in single-page or scroll
+        // mode. Match the same page or end-of-chunk fallback as worker::locate.
+        let target_matches = match (&self.pending_target, res.spread) {
+            (
+                PageTarget::Anchor {
+                    anchor,
+                    preserve_exact,
+                },
+                _,
+            ) => !*preserve_exact || res.anchor == *anchor,
+            (PageTarget::Scroll { chunk, offset }, _) => {
                 res.chunk_index == *chunk && res.scroll.is_some_and(|pos| pos.offset == *offset)
             }
-            PageTarget::LastPage => {
+            (PageTarget::LastPage, _) | (PageTarget::SpreadLast | PageTarget::SpreadPrev, None) => {
                 res.chunk_index + 1 == res.chunk_count && res.page_index + 1 == res.page_count
             }
-            PageTarget::ChunkEnd(chunk) => {
+            (PageTarget::ChunkEnd(chunk), _)
+            | (PageTarget::SpreadTail(chunk) | PageTarget::SpreadPrevChunk(chunk), None) => {
                 res.chunk_index == *chunk && res.page_index + 1 == res.page_count
             }
-            PageTarget::Index { chunk, page } => {
+            (PageTarget::Index { chunk, page }, _)
+            | (
+                PageTarget::SpreadPage {
+                    chunk,
+                    col_page: page,
+                },
+                None,
+            ) => {
                 res.chunk_index == *chunk
                     && res.page_index == (*page).min(res.page_count.saturating_sub(1))
             }
+            (PageTarget::SpreadPage { chunk, col_page }, Some(s)) => {
+                res.chunk_index == *chunk
+                    && s.left_page == (*col_page).min(s.left_page_count.saturating_sub(1))
+            }
+            (PageTarget::SpreadTail(chunk), Some(s)) => {
+                res.chunk_index == *chunk && s.left_page + 1 == s.left_page_count
+            }
+            (PageTarget::SpreadLast, Some(s)) => {
+                res.chunk_index + 1 == res.chunk_count && s.left_page + 1 == s.left_page_count
+            }
+            (PageTarget::SpreadPrevChunk(_) | PageTarget::SpreadPrev, Some(_)) => true,
         };
         res.anchor.spine_href == spine.href && target_matches
     }
 
     pub fn adopt(&mut self, res: &RenderResult, mode: ReadingMode) {
+        self.spine_index = res.spine_index;
         self.chunk_index = res.chunk_index;
         self.chunk_count = res.chunk_count;
         self.page_index = res.page_index;
         self.page_count = res.page_count;
         self.scroll = res.scroll;
+        self.spread = res.spread;
+        self.spread_left_odd = res.spread.is_some_and(|s| s.left_page % 2 == 1);
         self.last_pagination = Some(self.pagination(mode));
         self.current_anchor = res.anchor.clone();
         // A theme repaint should retain the exact resolved anchor, even mid-page.
@@ -254,6 +316,8 @@ impl ReadingSession {
 
     pub fn set_destination(&mut self, spine_index: usize, target: PageTarget) {
         self.scroll = None;
+        self.spread = None;
+        self.spread_left_odd = false;
         if self.spine_index != spine_index {
             self.last_pagination = None;
             self.spine_index = spine_index;
@@ -262,7 +326,12 @@ impl ReadingSession {
         self.page_index = 0;
         self.page_count = 0;
         self.pending_prefetch_dir = match target {
-            PageTarget::LastPage | PageTarget::ChunkEnd(_) => -1,
+            PageTarget::LastPage
+            | PageTarget::ChunkEnd(_)
+            | PageTarget::SpreadTail(_)
+            | PageTarget::SpreadLast
+            | PageTarget::SpreadPrevChunk(_)
+            | PageTarget::SpreadPrev => -1,
             _ => 1,
         };
         self.pending_target = target;
@@ -281,10 +350,19 @@ impl ReadingSession {
     }
 
     pub fn reset_scroll(&mut self) {
-        // Pixel offsets are only valid for the old layout. Keep an explicit
-        // chapter jump intact when it races a mode switch.
         self.scroll = None;
-        if matches!(self.pending_target, PageTarget::Scroll { .. }) {
+        self.spread = None;
+        self.spread_left_odd = false;
+        // Only discard offsets within the visible chunk. At a boundary the
+        // current anchor still belongs to the chunk or chapter we just left.
+        let use_visible_anchor = match self.pending_target {
+            PageTarget::Scroll { .. } => true,
+            PageTarget::SpreadPage { chunk, .. } => self
+                .last_pagination
+                .is_some_and(|page| page.chunk_index == chunk),
+            _ => false,
+        };
+        if use_visible_anchor {
             self.pending_target = PageTarget::Anchor {
                 anchor: self.current_anchor.clone(),
                 preserve_exact: true,
@@ -318,6 +396,9 @@ impl ReadingSession {
         if let Some(pos) = self.scroll {
             return self.scroll_by(delta.signum() as i64 * i64::from(pos.step));
         }
+        if let Some(spread) = self.spread {
+            return self.turn_spread(spread, delta);
+        }
         if delta > 0 && self.page_index + 1 < self.page_count {
             self.set_page(self.page_index + 1, 1);
         } else if delta < 0 && self.page_index > 0 {
@@ -326,6 +407,103 @@ impl ReadingSession {
             return self.adjacent_chunk(delta > 0);
         }
         true
+    }
+
+    fn turn_spread(&mut self, spread: SpreadState, delta: isize) -> bool {
+        if delta > 0 {
+            let Some(next) = spread.next_spread else {
+                return false;
+            };
+            if next.spine_index == self.spine_index && next.chunk_index == self.chunk_index {
+                let left_page = next.page_index;
+                let parity = left_page % 2;
+                self.page_index = (left_page + parity) / 2;
+                self.pending_target = PageTarget::SpreadPage {
+                    chunk: self.chunk_index,
+                    col_page: left_page,
+                };
+                self.pending_prefetch_dir = 1;
+                self.spread_left_odd = parity == 1;
+                if left_page + 2 < spread.left_page_count {
+                    self.page_count = (spread.left_page_count + parity).div_ceil(2);
+                    self.spread = Some(SpreadState {
+                        left_page,
+                        left_page_count: spread.left_page_count,
+                        next_spread: Some(PageSlot {
+                            spine_index: self.spine_index,
+                            chunk_index: self.chunk_index,
+                            page_index: left_page + 2,
+                        }),
+                    });
+                } else {
+                    // The next turn may cross into the following chunk or chapter.
+                    // Wait for the worker to compute its right-hand slot before replaying turns.
+                    self.page_count = 0;
+                    self.spread = None;
+                }
+            } else {
+                self.set_destination(
+                    next.spine_index,
+                    PageTarget::SpreadPage {
+                        chunk: next.chunk_index,
+                        col_page: next.page_index,
+                    },
+                );
+            }
+            true
+        } else if spread.left_page >= 2 {
+            let left_page = spread.left_page - 2;
+            let parity = left_page % 2;
+            self.page_index = (left_page + parity) / 2;
+            self.page_count = (spread.left_page_count + parity).div_ceil(2);
+            self.pending_target = PageTarget::SpreadPage {
+                chunk: self.chunk_index,
+                col_page: left_page,
+            };
+            self.pending_prefetch_dir = -1;
+            self.spread_left_odd = parity == 1;
+            self.spread = Some(SpreadState {
+                left_page,
+                left_page_count: spread.left_page_count,
+                next_spread: Some(PageSlot {
+                    spine_index: self.spine_index,
+                    chunk_index: self.chunk_index,
+                    page_index: spread.left_page,
+                }),
+            });
+            true
+        } else if spread.left_page == 1 {
+            if self.chunk_index > 0 {
+                self.set_destination(
+                    self.spine_index,
+                    PageTarget::SpreadTail(self.chunk_index - 1),
+                );
+            } else if self.spine_index > 0 {
+                self.set_destination(self.spine_index - 1, PageTarget::SpreadLast);
+            } else {
+                self.page_index = 0;
+                self.page_count = 0;
+                self.spread = None;
+                self.spread_left_odd = false;
+                self.pending_target = PageTarget::SpreadPage {
+                    chunk: 0,
+                    col_page: 0,
+                };
+                self.pending_prefetch_dir = -1;
+            }
+            true
+        } else if self.chunk_index > 0 {
+            self.set_destination(
+                self.spine_index,
+                PageTarget::SpreadPrevChunk(self.chunk_index - 1),
+            );
+            true
+        } else if self.spine_index > 0 {
+            self.set_destination(self.spine_index - 1, PageTarget::SpreadPrev);
+            true
+        } else {
+            false
+        }
     }
 
     fn adjacent_chunk(&mut self, forward: bool) -> bool {
@@ -356,10 +534,20 @@ impl ReadingSession {
     pub fn set_page(&mut self, target: usize, prefetch_dir: i8) {
         self.scroll = None;
         self.page_index = target;
-        self.pending_target = PageTarget::Index {
-            chunk: self.chunk_index,
-            page: target,
-        };
+        if self.spread.is_some() {
+            self.page_count = 0;
+            self.spread = None;
+            self.spread_left_odd = false;
+            self.pending_target = PageTarget::SpreadPage {
+                chunk: self.chunk_index,
+                col_page: target.saturating_mul(2),
+            };
+        } else {
+            self.pending_target = PageTarget::Index {
+                chunk: self.chunk_index,
+                page: target,
+            };
+        }
         self.pending_prefetch_dir = prefetch_dir;
     }
 }

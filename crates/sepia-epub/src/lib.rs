@@ -978,4 +978,139 @@ mod tests {
         assert_eq!(doc.find_element_id("giant"), Some((1, 0)));
         assert_eq!(doc.find_element_id("tail"), Some((2, 0)));
     }
+
+    #[test]
+    fn body_css_align_hints_and_indent_rules_match_epub_conventions() {
+        let html = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><head><style>
+            body { text-align: justify; text-indent: 2em; }
+            h1 + p { text-indent: 0; }
+            .center { text-align: center; }
+            nav[epub|type~="toc"] ol { text-align: left; }
+        </style></head><body>
+            <h1>Chapter</h1>
+            <p>First paragraph after heading should not indent.</p>
+            <p>Second paragraph inherits body justify and indent.</p>
+            <p class="center">居中段落不应缩进</p>
+            <p>&emsp;&emsp;自带全角缩进的段落</p>
+            <p>&nbsp;&nbsp;自带不断行空格缩进</p>
+            <div align="right"><p>Legacy right align</p></div>
+            <nav epub:type="toc" class="center"><ol><li><a href="ch1.xhtml">Entry</a></li></ol></nav>
+        </body></html>"#
+            .as_bytes();
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "", html, &archive, limits).unwrap();
+
+        assert_eq!(doc.blocks.len(), 8);
+        // 1: p after h1 -> justify from body, text-indent: 0 from h1 + p
+        assert_eq!(doc.blocks[1].style.align, TextAlign::Justify);
+        assert!(!doc.blocks[1].style.first_line_indent);
+        // 2: second p -> inherits body justify and text-indent: 2em
+        assert_eq!(doc.blocks[2].style.align, TextAlign::Justify);
+        assert!(doc.blocks[2].style.first_line_indent);
+        // 3: centered CJK -> center align, no first-line indent
+        assert_eq!(doc.blocks[3].style.align, TextAlign::Center);
+        assert!(!doc.blocks[3].style.first_line_indent);
+        // 4 & 5: literal &emsp; and &nbsp;&nbsp; -> no double indent
+        assert!(!doc.blocks[4].style.first_line_indent);
+        assert!(!doc.blocks[5].style.first_line_indent);
+        // 6: legacy HTML align="right" -> Right align, no first-line indent
+        assert_eq!(doc.blocks[6].style.align, TextAlign::Right);
+        assert!(!doc.blocks[6].style.first_line_indent);
+        // 7: nav[epub|type~="toc"] ol overrides .center -> Left align on ListItem
+        assert!(matches!(
+            doc.blocks[7].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                index: 1,
+                depth: 0
+            }
+        ));
+        assert_eq!(doc.blocks[7].style.align, TextAlign::Left);
+    }
+
+    #[test]
+    fn unset_inherits_alignment_and_indent_after_the_cascade() {
+        let html = br#"<style>
+            html { text-align: justify; text-indent: 2em }
+            body, p { text-align: right; text-indent: 0 }
+            .reset { text-align: unset; text-indent: unset }
+            #explicit { text-align: left; text-indent: 0 }
+        </style><body class="reset" align="center">
+            <p class="reset" align="right">Class wins</p>
+            <p style="text-align: left; text-align: unset; text-indent: 0; text-indent: unset">Inline wins</p>
+            <p class="reset" id="explicit">ID wins</p>
+            <p class="reset" style="text-align: initial; text-indent: initial">Initial</p>
+            <div style="text-align: center"><p class="reset">Centered</p></div>
+        </body>"#;
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "", html, &archive, limits).unwrap();
+        let styles: Vec<_> = doc
+            .blocks
+            .iter()
+            .map(|b| (b.style.align, b.style.first_line_indent))
+            .collect();
+        assert_eq!(
+            styles,
+            [
+                (TextAlign::Justify, true),
+                (TextAlign::Justify, true),
+                (TextAlign::Left, false),
+                (TextAlign::Start, false),
+                (TextAlign::Center, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn xhtml_self_closing_non_void_tags_do_not_leak_styles_or_pre() {
+        let html = br#"<?xml version='1.0' encoding='utf-8'?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head>
+          <title/>
+          <script src="unused.js"/>
+          <style>body { text-align: justify; } h1 { text-align: center; }</style>
+        </head><body>
+          <div style="text-align:center"/>
+          <pre/>
+          <h1><a id="ch1"/>Title</h1>
+          <ol class="toc">
+            <li><i/>First item</li>
+            <li>Second item</li>
+          </ol>
+          <p><span class="empty"/>Body paragraph</p>
+          <svg viewBox="0 0 10 10"><defs/><circle cx="5" cy="5" r="4"/></svg>
+        </body></html>"#;
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(build_zip(&[]), limits).unwrap();
+        let doc = parse_xhtml_chapter("ch.xhtml", "Fallback", html, &archive, limits).unwrap();
+
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Heading(1)));
+        assert_eq!(doc.blocks[0].text, "Title");
+        assert_eq!(doc.blocks[0].style.align, TextAlign::Center);
+        assert_eq!(doc.find_element_id("ch1"), Some((0, 0)));
+
+        // `<div style="text-align:center"/>` and `<pre/>` must NOT leak into the list or paragraphs.
+        assert!(matches!(
+            doc.blocks[1].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                index: 1,
+                depth: 0
+            }
+        ));
+        assert_eq!(doc.blocks[1].style.align, TextAlign::Justify);
+        assert!(
+            doc.blocks[1].spans.is_empty(),
+            "`<i/>` must not italicize following text"
+        );
+        assert_eq!(doc.blocks[2].style.align, TextAlign::Justify);
+        assert!(matches!(doc.blocks[3].kind, BlockKind::Paragraph));
+        assert_eq!(doc.blocks[3].text, "Body paragraph");
+        assert_eq!(doc.blocks[3].style.align, TextAlign::Justify);
+        assert!(matches!(
+            &doc.blocks[4].kind,
+            BlockKind::Image(img) if img.is_svg && img.inline_svg.as_deref().is_some_and(|s| s.contains("<circle"))
+        ));
+    }
 }

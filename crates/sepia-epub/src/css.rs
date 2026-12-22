@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cssparser::{
@@ -21,6 +22,9 @@ pub struct CssProps {
     pub strikethrough: Option<bool>,
     pub text_align: Option<TextAlign>,
     pub text_indent: Option<bool>,
+    /// Explicit inheritance overrides earlier declarations, unlike an omitted property.
+    pub inherit_text_align: bool,
+    pub inherit_text_indent: bool,
     pub margin_top: Option<BlockSpacing>,
     pub margin_bottom: Option<BlockSpacing>,
     pub display_none: Option<bool>,
@@ -44,11 +48,13 @@ impl CssProps {
         if other.strikethrough.is_some() {
             self.strikethrough = other.strikethrough;
         }
-        if other.text_align.is_some() {
+        if other.text_align.is_some() || other.inherit_text_align {
             self.text_align = other.text_align;
+            self.inherit_text_align = other.inherit_text_align;
         }
-        if other.text_indent.is_some() {
+        if other.text_indent.is_some() || other.inherit_text_indent {
             self.text_indent = other.text_indent;
+            self.inherit_text_indent = other.inherit_text_indent;
         }
         if other.margin_top.is_some() {
             self.margin_top = other.margin_top;
@@ -71,17 +77,116 @@ impl CssProps {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrMatch {
+    Exists,
+    Exact,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Debug, Clone)]
+struct AttrSelector {
+    name: String,
+    local_only: bool,
+    matcher: AttrMatch,
+    value: String,
+    case_insensitive: bool,
+}
+
+impl AttrSelector {
+    fn matches(&self, node: &crate::dom::DomNode) -> bool {
+        let actual = if self.local_only {
+            node.attr_local(&self.name)
+        } else {
+            node.attr(&self.name)
+        };
+        let Some(actual) = actual else {
+            return false;
+        };
+        if self.matcher == AttrMatch::Exists {
+            return true;
+        }
+        let matches_str = |haystack: &str, needle: &str| match self.matcher {
+            AttrMatch::Exists => true,
+            AttrMatch::Exact => haystack == needle,
+            AttrMatch::Includes => {
+                !needle.is_empty() && haystack.split_whitespace().any(|w| w == needle)
+            }
+            AttrMatch::DashMatch => {
+                haystack == needle
+                    || haystack
+                        .strip_prefix(needle)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            }
+            AttrMatch::Prefix => !needle.is_empty() && haystack.starts_with(needle),
+            AttrMatch::Suffix => !needle.is_empty() && haystack.ends_with(needle),
+            AttrMatch::Substring => !needle.is_empty() && haystack.contains(needle),
+        };
+        if self.case_insensitive {
+            let a = actual.to_ascii_lowercase();
+            let v = self.value.to_ascii_lowercase();
+            matches_str(&a, &v)
+        } else {
+            matches_str(actual, &self.value)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PseudoClass {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    Link,
+}
+
+impl PseudoClass {
+    fn matches(self, dom: &DomTree, node_id: NodeId) -> bool {
+        match self {
+            Self::FirstChild => dom.prev_element_sibling(node_id).is_none(),
+            Self::LastChild => dom.next_element_sibling(node_id).is_none(),
+            Self::OnlyChild => {
+                dom.prev_element_sibling(node_id).is_none()
+                    && dom.next_element_sibling(node_id).is_none()
+            }
+            Self::FirstOfType => dom.is_first_of_type(node_id),
+            Self::LastOfType => dom.is_last_of_type(node_id),
+            Self::OnlyOfType => dom.is_first_of_type(node_id) && dom.is_last_of_type(node_id),
+            Self::Link => {
+                let node = dom.node(node_id);
+                node.tag_name()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("a") || t.eq_ignore_ascii_case("area"))
+                    && node.attr("href").is_some()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct CompoundSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    attrs: Vec<AttrSelector>,
+    pseudos: Vec<PseudoClass>,
     universal: bool,
 }
 
 impl CompoundSelector {
     fn is_empty(&self) -> bool {
-        self.tag.is_none() && self.id.is_none() && self.classes.is_empty() && !self.universal
+        self.tag.is_none()
+            && self.id.is_none()
+            && self.classes.is_empty()
+            && self.attrs.is_empty()
+            && self.pseudos.is_empty()
+            && !self.universal
     }
 
     fn matches(&self, dom: &DomTree, node_id: NodeId) -> bool {
@@ -104,6 +209,16 @@ impl CompoundSelector {
                 return false;
             }
         }
+        for attr in &self.attrs {
+            if !attr.matches(node) {
+                return false;
+            }
+        }
+        for &pseudo in &self.pseudos {
+            if !pseudo.matches(dom, node_id) {
+                return false;
+            }
+        }
         true
     }
 }
@@ -112,6 +227,8 @@ impl CompoundSelector {
 enum Combinator {
     Descendant,
     Child,
+    AdjacentSibling,
+    GeneralSibling,
 }
 
 #[derive(Debug, Clone)]
@@ -122,44 +239,134 @@ struct ComplexSelector {
     specificity: (u32, u32, u32),
 }
 
+/// A selector's position in the ordered list of stylesheets for this chapter.
+type SelectorId = (usize, usize);
+
+// Bound memory independently of the product of selectors and parent nodes.
+const MAX_SIBLING_SEARCHES: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct SiblingMatch {
+    before: NodeId,
+    found: Option<(NodeId, usize)>,
+}
+
+/// A shared stylesheet can be used by many chapters. Only cache matches within one DOM.
+pub(crate) struct Cascade<'a> {
+    sheets: &'a [&'a StyleSheet],
+    dom: &'a DomTree,
+    // Last search for each selector, general sibling combinator and parent.
+    siblings: RefCell<HashMap<(SelectorId, usize, NodeId), SiblingMatch>>,
+}
+
 impl ComplexSelector {
-    fn matches(&self, dom: &DomTree, node_id: NodeId) -> bool {
+    fn matches(&self, cascade: &Cascade<'_>, selector: SelectorId, node_id: NodeId) -> bool {
         let Some(last) = self.parts.len().checked_sub(1) else {
             return false;
         };
-        let Some((mut top, mut first)) = self.match_child_chain(dom, node_id, last) else {
+        let Some((mut anchor, mut first)) = self.match_chain(cascade, selector, node_id, last)
+        else {
             return false;
         };
 
-        // The nearest complete child chain leaves every higher ancestor available
-        // for the remaining selector, so each (node, part) is checked at most once.
+        // A different ancestor can have different siblings. Check all sibling and child
+        // constraints before accepting it. The next descendant gap can then only look higher.
+        let dom = cascade.dom;
         let max_ancestors = ResourceLimits::default().max_dom_depth + 1; // Include <html> above <body>.
         while first > 0 {
-            let mut ancestors =
-                std::iter::successors(dom.node(top).parent, |&id| dom.node(id).parent)
-                    .take(max_ancestors);
-            let Some(matched) = ancestors.find_map(|id| self.match_child_chain(dom, id, first - 1))
-            else {
+            let matched = std::iter::successors(dom.node(anchor).parent, |&id| dom.node(id).parent)
+                .take(max_ancestors)
+                .find_map(|id| self.match_chain(cascade, selector, id, first - 1));
+            let Some(next) = matched else {
                 return false;
             };
-            (top, first) = matched;
+            (anchor, first) = next;
         }
         true
     }
 
-    /// Match the entire run joined by `>` before searching across a descendant gap.
-    fn match_child_chain(
+    /// Match everything up to the next descendant gap without recursive backtracking.
+    fn match_chain(
+        &self,
+        cascade: &Cascade<'_>,
+        selector: SelectorId,
+        id: NodeId,
+        index: usize,
+    ) -> Option<(NodeId, usize)> {
+        let (mut anchor, mut first) = self.match_direct_chain(cascade.dom, id, index)?;
+        while first > 0 && self.combinators[first - 1] == Combinator::GeneralSibling {
+            // Siblings share all ancestors. The nearest matching direct chain also
+            // keeps every earlier candidate available for the remaining `~` combinators.
+            (anchor, first) = self.match_previous_sibling(cascade, selector, anchor, first - 1)?;
+        }
+        Some((anchor, first))
+    }
+
+    fn match_previous_sibling(
+        &self,
+        cascade: &Cascade<'_>,
+        selector: SelectorId,
+        anchor: NodeId,
+        index: usize,
+    ) -> Option<(NodeId, usize)> {
+        let dom = cascade.dom;
+        let key = (selector, index, dom.node(anchor).parent?);
+        let mut cache = cascade.siblings.borrow_mut();
+        let previous = cache.get(&key).copied();
+        // While walking in document order, only check siblings since the last search.
+        // For out-of-order queries, reuse a hit or miss only on reaching that exact node.
+        let mut before = anchor;
+        let found = loop {
+            if let Some(cached) = previous
+                && before == cached.before
+            {
+                break cached.found;
+            }
+            let Some(id) = dom.prev_element_sibling(before) else {
+                break None;
+            };
+            if let Some(hit) = self.match_direct_chain(dom, id, index) {
+                break Some(hit);
+            }
+            before = id;
+        };
+        if previous.is_none() && cache.len() >= MAX_SIBLING_SEARCHES {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            SiblingMatch {
+                before: anchor,
+                found,
+            },
+        );
+        found
+    }
+
+    /// Match the entire deterministic run joined by `>` and `+` before searching across ` ` or `~`.
+    fn match_direct_chain(
         &self,
         dom: &DomTree,
         mut id: NodeId,
         mut index: usize,
     ) -> Option<(NodeId, usize)> {
         while self.parts[index].matches(dom, id) {
-            if index == 0 || self.combinators[index - 1] == Combinator::Descendant {
-                return Some((id, index));
+            if index == 0 {
+                return Some((id, 0));
             }
-            id = dom.node(id).parent?;
-            index -= 1;
+            match self.combinators[index - 1] {
+                Combinator::Child => {
+                    id = dom.node(id).parent?;
+                    index -= 1;
+                }
+                Combinator::AdjacentSibling => {
+                    id = dom.prev_element_sibling(id)?;
+                    index -= 1;
+                }
+                Combinator::Descendant | Combinator::GeneralSibling => {
+                    return Some((id, index));
+                }
+            }
         }
         None
     }
@@ -179,7 +386,7 @@ struct IndexedSelector {
     order: usize,
 }
 
-pub(crate) type MatchedRule<'a> = ((u32, u32, u32), (usize, usize), &'a CssProps);
+type MatchedRule<'a> = ((u32, u32, u32), (usize, usize), &'a CssProps);
 
 #[derive(Debug, Default)]
 pub struct StyleSheet {
@@ -206,7 +413,14 @@ impl StyleSheet {
                 bytes += part.tag.as_ref().map_or(0, String::capacity)
                     + part.id.as_ref().map_or(0, String::capacity)
                     + part.classes.capacity() * size_of::<String>()
-                    + part.classes.iter().map(String::capacity).sum::<usize>();
+                    + part.classes.iter().map(String::capacity).sum::<usize>()
+                    + part.attrs.capacity() * size_of::<AttrSelector>()
+                    + part
+                        .attrs
+                        .iter()
+                        .map(|a| a.name.capacity() + a.value.capacity())
+                        .sum::<usize>()
+                    + part.pseudos.capacity() * size_of::<PseudoClass>();
             }
         }
         for index in [&self.by_id, &self.by_class, &self.by_tag] {
@@ -257,11 +471,10 @@ impl StyleSheet {
         self.next_order = rule_parser.next_order;
     }
 
-    /// Collects matching rules from this sheet into `(first, overflow)` with zero heap
-    /// allocation when 0 or 1 selectors match.
-    pub(crate) fn collect_matches<'a>(
+    /// Avoid allocating an overflow list when at most one selector matches.
+    fn collect_matches<'a>(
         &'a self,
-        dom: &DomTree,
+        cascade: &Cascade<'_>,
         node_id: NodeId,
         sheet_rank: usize,
         first: &mut Option<MatchedRule<'a>>,
@@ -270,7 +483,7 @@ impl StyleSheet {
         if self.selectors.is_empty() {
             return;
         }
-        let node = dom.node(node_id);
+        let node = cascade.dom.node(node_id);
         let Some(tag_name) = node.tag_name() else {
             return;
         };
@@ -278,7 +491,7 @@ impl StyleSheet {
         let mut check_bucket = |bucket: &[usize]| {
             for &idx in bucket {
                 let entry = &self.selectors[idx];
-                if entry.selector.matches(dom, node_id) {
+                if entry.selector.matches(cascade, (sheet_rank, idx), node_id) {
                     let hit = (
                         entry.selector.specificity,
                         (sheet_rank, entry.order),
@@ -327,39 +540,49 @@ impl StyleSheet {
 
     /// Computes matched CSS properties for `node_id` from all stylesheet rules plus inline `style`.
     pub fn compute_node_props(&self, dom: &DomTree, node_id: NodeId) -> CssProps {
-        compute_cascade(&[self], dom, node_id)
+        Cascade::new(&[self], dom).compute_node_props(node_id)
     }
 }
 
-/// Computes matched CSS properties across an ordered cascade of stylesheets plus inline `style`.
-pub(crate) fn compute_cascade(sheets: &[&StyleSheet], dom: &DomTree, node_id: NodeId) -> CssProps {
-    let mut first = None;
-    let mut overflow = Vec::new();
-    for (rank, sheet) in sheets.iter().enumerate() {
-        sheet.collect_matches(dom, node_id, rank, &mut first, &mut overflow);
-    }
-
-    let mut props = if !overflow.is_empty() {
-        overflow.sort_unstable_by_key(|(spec, order, _)| (*spec, *order));
-        let mut props = CssProps::default();
-        for (_, _, rule_props) in overflow {
-            props.apply_from(rule_props);
+impl<'a> Cascade<'a> {
+    pub(crate) fn new(sheets: &'a [&'a StyleSheet], dom: &'a DomTree) -> Self {
+        Self {
+            sheets,
+            dom,
+            siblings: RefCell::default(),
         }
-        props
-    } else if let Some((_, _, rule_props)) = first {
-        *rule_props
-    } else {
-        CssProps::default()
-    };
-
-    if let Some(inline) = dom.node(node_id).attr("style")
-        && !inline.trim().is_empty()
-    {
-        let inline_props = parse_inline_style(inline);
-        props.apply_from(&inline_props);
     }
 
-    props
+    /// Computes matched CSS properties across an ordered cascade of stylesheets plus inline `style`.
+    pub(crate) fn compute_node_props(&self, node_id: NodeId) -> CssProps {
+        let mut first = None;
+        let mut overflow = Vec::new();
+        for (rank, sheet) in self.sheets.iter().enumerate() {
+            sheet.collect_matches(self, node_id, rank, &mut first, &mut overflow);
+        }
+
+        let mut props = if !overflow.is_empty() {
+            overflow.sort_unstable_by_key(|(spec, order, _)| (*spec, *order));
+            let mut props = CssProps::default();
+            for (_, _, rule_props) in overflow {
+                props.apply_from(rule_props);
+            }
+            props
+        } else if let Some((_, _, rule_props)) = first {
+            *rule_props
+        } else {
+            CssProps::default()
+        };
+
+        if let Some(inline) = self.dom.node(node_id).attr("style")
+            && !inline.trim().is_empty()
+        {
+            let inline_props = parse_inline_style(inline);
+            props.apply_from(&inline_props);
+        }
+
+        props
+    }
 }
 
 pub fn parse_inline_style(style_attr: &str) -> CssProps {
@@ -416,18 +639,24 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
     let mut parts: Vec<CompoundSelector> = Vec::new();
     let mut combinators: Vec<Combinator> = Vec::new();
     let mut cur = CompoundSelector::default();
-    let mut pending_ws = false;
-    let mut pending_child = false;
+    let mut pending_comb: Option<Combinator> = None;
     let mut invalid = false;
 
     let flush_selector = |list: &mut Vec<ComplexSelector>,
                           parts: &mut Vec<CompoundSelector>,
                           combinators: &mut Vec<Combinator>,
                           cur: &mut CompoundSelector,
+                          pending_comb: &mut Option<Combinator>,
                           invalid: &mut bool| {
         if !cur.is_empty() {
             parts.push(std::mem::take(cur));
+        } else if matches!(
+            *pending_comb,
+            Some(Combinator::Child | Combinator::AdjacentSibling | Combinator::GeneralSibling)
+        ) {
+            *invalid = true;
         }
+        *pending_comb = None;
         if !*invalid && !parts.is_empty() && combinators.len() + 1 == parts.len() {
             let mut ids = 0u32;
             let mut classes = 0u32;
@@ -436,7 +665,7 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
                 if p.id.is_some() {
                     ids += 1;
                 }
-                classes += p.classes.len() as u32;
+                classes += (p.classes.len() + p.attrs.len() + p.pseudos.len()) as u32;
                 if p.tag.is_some() {
                     tags += 1;
                 }
@@ -457,8 +686,8 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
         match tok {
             Token::Comment(_) => {}
             Token::WhiteSpace(_) => {
-                if !cur.is_empty() {
-                    pending_ws = true;
+                if !cur.is_empty() && pending_comb.is_none() {
+                    pending_comb = Some(Combinator::Descendant);
                 }
             }
             Token::Comma => {
@@ -467,65 +696,127 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
                     &mut parts,
                     &mut combinators,
                     &mut cur,
+                    &mut pending_comb,
                     &mut invalid,
                 );
-                pending_ws = false;
-                pending_child = false;
             }
-            Token::Delim('>') => {
+            Token::Delim(c @ ('>' | '+' | '~')) if !invalid => {
                 if !cur.is_empty() {
                     parts.push(std::mem::take(&mut cur));
                 }
-                pending_child = true;
-                pending_ws = false;
-            }
-            Token::Delim('+') | Token::Delim('~') | Token::Colon => {
-                // Skip unsupported sibling/pseudo selectors cleanly without poisoning sibling comma rules.
-                invalid = true;
+                if parts.is_empty()
+                    || matches!(
+                        pending_comb,
+                        Some(
+                            Combinator::Child
+                                | Combinator::AdjacentSibling
+                                | Combinator::GeneralSibling
+                        )
+                    )
+                {
+                    invalid = true;
+                } else {
+                    pending_comb = Some(match c {
+                        '>' => Combinator::Child,
+                        '+' => Combinator::AdjacentSibling,
+                        _ => Combinator::GeneralSibling,
+                    });
+                }
             }
             Token::Delim('*') if !invalid => {
-                commit_pending_combinator(
+                if !commit_pending_combinator(
                     &mut parts,
                     &mut combinators,
                     &mut cur,
-                    &mut pending_ws,
-                    &mut pending_child,
-                );
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
                 cur.universal = true;
             }
             Token::Ident(name) if !invalid => {
-                commit_pending_combinator(
+                if !commit_pending_combinator(
                     &mut parts,
                     &mut combinators,
                     &mut cur,
-                    &mut pending_ws,
-                    &mut pending_child,
-                );
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
                 cur.tag = Some(name.to_ascii_lowercase());
             }
             Token::IDHash(id) | Token::Hash(id) if !invalid => {
-                commit_pending_combinator(
+                if !commit_pending_combinator(
                     &mut parts,
                     &mut combinators,
                     &mut cur,
-                    &mut pending_ws,
-                    &mut pending_child,
-                );
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
                 cur.id = Some(id.to_string());
             }
             Token::Delim('.') if !invalid => {
-                commit_pending_combinator(
+                if !commit_pending_combinator(
                     &mut parts,
                     &mut combinators,
                     &mut cur,
-                    &mut pending_ws,
-                    &mut pending_child,
-                );
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
                 if let Ok(Token::Ident(cls)) =
                     input.next_including_whitespace_and_comments().cloned()
                 {
                     cur.classes.push(cls.to_string());
                 } else {
+                    invalid = true;
+                }
+            }
+            Token::SquareBracketBlock if !invalid => {
+                if !commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
+                match input.parse_nested_block(parse_attr_selector) {
+                    Ok(attr) => cur.attrs.push(attr),
+                    Err(_) => invalid = true,
+                }
+            }
+            Token::Colon if !invalid => {
+                if !commit_pending_combinator(
+                    &mut parts,
+                    &mut combinators,
+                    &mut cur,
+                    &mut pending_comb,
+                ) {
+                    invalid = true;
+                    continue;
+                }
+                if let Ok(Token::Ident(name)) =
+                    input.next_including_whitespace_and_comments().cloned()
+                {
+                    match name.to_ascii_lowercase().as_str() {
+                        "first-child" => cur.pseudos.push(PseudoClass::FirstChild),
+                        "last-child" => cur.pseudos.push(PseudoClass::LastChild),
+                        "only-child" => cur.pseudos.push(PseudoClass::OnlyChild),
+                        "first-of-type" => cur.pseudos.push(PseudoClass::FirstOfType),
+                        "last-of-type" => cur.pseudos.push(PseudoClass::LastOfType),
+                        "only-of-type" => cur.pseudos.push(PseudoClass::OnlyOfType),
+                        "link" | "visited" | "any-link" => cur.pseudos.push(PseudoClass::Link),
+                        _ => invalid = true,
+                    }
+                } else {
+                    // Reject `::pseudo-element`, functional pseudo-classes, and malformed `:` cleanly.
                     invalid = true;
                 }
             }
@@ -540,36 +831,96 @@ fn parse_selector_list(input: &mut Parser<'_>) -> Vec<ComplexSelector> {
         &mut parts,
         &mut combinators,
         &mut cur,
+        &mut pending_comb,
         &mut invalid,
     );
     list
+}
+
+fn parse_attr_selector(input: &mut Parser<'_>) -> Result<AttrSelector, ParseError<()>> {
+    let mut local_only = false;
+    let name = match input.next().cloned() {
+        Ok(Token::Delim('*')) => {
+            input.expect_delim('|')?;
+            local_only = true;
+            input.expect_ident()?.to_ascii_lowercase()
+        }
+        Ok(Token::Delim('|')) => input.expect_ident()?.to_ascii_lowercase(),
+        Ok(Token::Ident(first)) => {
+            if input.try_parse(|i| i.expect_delim('|')).is_ok() {
+                local_only = true;
+                input.expect_ident()?.to_ascii_lowercase()
+            } else {
+                first.to_ascii_lowercase()
+            }
+        }
+        _ => return Err(ParseError::custom(())),
+    };
+
+    if input.is_exhausted() {
+        return Ok(AttrSelector {
+            name,
+            local_only,
+            matcher: AttrMatch::Exists,
+            value: String::new(),
+            case_insensitive: false,
+        });
+    }
+
+    let matcher = match input.next().cloned() {
+        Ok(Token::Delim('=')) => AttrMatch::Exact,
+        Ok(Token::IncludeMatch) => AttrMatch::Includes,
+        Ok(Token::DashMatch) => AttrMatch::DashMatch,
+        Ok(Token::PrefixMatch) => AttrMatch::Prefix,
+        Ok(Token::SuffixMatch) => AttrMatch::Suffix,
+        Ok(Token::SubstringMatch) => AttrMatch::Substring,
+        _ => return Err(ParseError::custom(())),
+    };
+
+    let value = match input.next().cloned() {
+        Ok(Token::QuotedString(s)) | Ok(Token::Ident(s)) => s.to_string(),
+        _ => return Err(ParseError::custom(())),
+    };
+
+    let mut case_insensitive = false;
+    if !input.is_exhausted() {
+        match input.next().cloned() {
+            Ok(Token::Ident(flag)) if flag.eq_ignore_ascii_case("i") => {
+                case_insensitive = true;
+            }
+            Ok(Token::Ident(flag)) if flag.eq_ignore_ascii_case("s") => {}
+            _ => return Err(ParseError::custom(())),
+        }
+    }
+    if !input.is_exhausted() {
+        return Err(ParseError::custom(()));
+    }
+
+    Ok(AttrSelector {
+        name,
+        local_only,
+        matcher,
+        value,
+        case_insensitive,
+    })
 }
 
 fn commit_pending_combinator(
     parts: &mut Vec<CompoundSelector>,
     combinators: &mut Vec<Combinator>,
     cur: &mut CompoundSelector,
-    pending_ws: &mut bool,
-    pending_child: &mut bool,
-) {
-    if *pending_child {
+    pending_comb: &mut Option<Combinator>,
+) -> bool {
+    if let Some(comb) = pending_comb.take() {
         if !cur.is_empty() {
             parts.push(std::mem::take(cur));
         }
-        if !parts.is_empty() {
-            combinators.push(Combinator::Child);
+        if parts.is_empty() {
+            return false;
         }
-        *pending_child = false;
-        *pending_ws = false;
-    } else if *pending_ws {
-        if !cur.is_empty() {
-            parts.push(std::mem::take(cur));
-        }
-        if !parts.is_empty() {
-            combinators.push(Combinator::Descendant);
-        }
-        *pending_ws = false;
+        combinators.push(comb);
     }
+    true
 }
 
 struct DeclItemParser;
@@ -662,9 +1013,15 @@ impl<'i> DeclarationParser<'i> for DeclItemParser {
                 if let Ok(Token::Ident(s)) = input.next().cloned() {
                     out.text_align = match s.to_ascii_lowercase().as_str() {
                         "center" => Some(TextAlign::Center),
-                        "right" | "end" => Some(TextAlign::End),
+                        "right" => Some(TextAlign::Right),
+                        "end" => Some(TextAlign::End),
                         "justify" => Some(TextAlign::Justify),
-                        "left" | "start" => Some(TextAlign::Start),
+                        "left" => Some(TextAlign::Left),
+                        "start" | "initial" => Some(TextAlign::Start),
+                        "unset" | "inherit" => {
+                            out.inherit_text_align = true;
+                            None
+                        }
                         _ => None,
                     };
                 }
@@ -672,6 +1029,12 @@ impl<'i> DeclarationParser<'i> for DeclItemParser {
             "text-indent" => {
                 if let Some(em) = parse_length_em(input) {
                     out.text_indent = Some(em > 0.25);
+                } else if let Ok(Token::Ident(s)) = input.next().cloned() {
+                    match s.to_ascii_lowercase().as_str() {
+                        "initial" => out.text_indent = Some(false),
+                        "unset" | "inherit" => out.inherit_text_indent = true,
+                        _ => {}
+                    }
                 }
             }
             "margin-top" => {
@@ -861,6 +1224,65 @@ mod tests {
     use crate::dom::parse_html;
 
     #[test]
+    fn sibling_matches_observe_new_candidates_and_stay_local_to_each_stylesheet() {
+        let dom = parse_html(
+            "<p>A</p><p>B</p><h1>Heading</h1><p>C</p><p>D</p><p>E</p>",
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let paragraphs: Vec<_> = dom
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.tag_name() == Some("p"))
+            .map(|(id, _)| id)
+            .collect();
+        let mut first = StyleSheet::default();
+        first
+            .parse_append("h1 ~ p { font-weight: bold } h1 ~ p ~ p { text-decoration: underline }");
+        let mut second = StyleSheet::default();
+        second.parse_append("h2 ~ p { display: none }");
+        let sheets = [&first, &second];
+        let cascade = Cascade::new(&sheets, &dom);
+
+        // Revisit a paragraph before the heading after caching a successful match.
+        for i in [0, 1, 2, 3, 4, 1, 4] {
+            let props = cascade.compute_node_props(paragraphs[i]);
+            assert_eq!(props.bold, (i >= 2).then_some(true));
+            assert_eq!(props.underline, (i >= 3).then_some(true));
+            assert_eq!(props.display_none, None);
+        }
+    }
+
+    #[test]
+    fn descendant_matching_retries_ancestors_with_unsatisfied_sibling_selectors() {
+        let dom = parse_html(
+            "<h1>Heading</h1><hr><section><section><div><p>Text</p></div></section></section>",
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let p = dom
+            .nodes
+            .iter()
+            .position(|n| n.tag_name() == Some("p"))
+            .unwrap();
+        let mut sheet = StyleSheet::default();
+        sheet.parse_append(
+            "h1 ~ section p { font-weight: bold }
+             body > h1 + hr ~ section > section p { font-style: italic }
+             h1 + section p { display: none }
+             h1 ~ section > div p { text-decoration: underline }",
+        );
+        let props = sheet.compute_node_props(&dom, p);
+        assert_eq!(props.bold, Some(true));
+        assert_eq!(props.italic, Some(true));
+        assert_eq!(props.display_none, None);
+        assert_eq!(props.underline, None);
+    }
+
+    #[test]
     fn descendant_matching_retries_only_incomplete_child_chains() {
         let dom = parse_html(
             "<section><div><div><div><p>Text</p></div></div></div></section>",
@@ -883,5 +1305,63 @@ mod tests {
         assert_eq!(props.bold, Some(true));
         assert_eq!(props.italic, None);
         assert_eq!(props.display_none, None);
+    }
+
+    #[test]
+    fn matches_attribute_sibling_and_structural_pseudo_selectors() {
+        let dom = parse_html(
+            r#"<nav epub:type="toc frontmatter"><ol type="1"><li><a href="c1.xhtml">Ch 1</a></li></ol></nav>
+               <section><h1>Title</h1><p id="p1">First</p><p id="p2">Second</p><p id="p3">Third</p></section>"#,
+            ResourceLimits::default(),
+            "selector test",
+        )
+        .unwrap();
+        let node_by =
+            |pred: &dyn Fn(&crate::dom::DomNode) -> bool| dom.nodes.iter().position(pred).unwrap();
+        let ol = node_by(&|n| n.tag_name() == Some("ol"));
+        let p1 = node_by(&|n| n.id() == Some("p1"));
+        let p2 = node_by(&|n| n.id() == Some("p2"));
+        let p3 = node_by(&|n| n.id() == Some("p3"));
+        let link = node_by(&|n| n.tag_name() == Some("a"));
+
+        let mut sheet = StyleSheet::default();
+        sheet.parse_append(
+            r#"
+            nav[epub|type~="toc"] ol[type="1"] { text-align: left; }
+            p { text-indent: 2em; }
+            h1 + p { text-indent: 0; }
+            p:first-of-type { font-weight: bold; }
+            h1 ~ p:last-child { text-align: initial; text-indent: initial; }
+            a:link { font-style: italic; }
+            p::first-letter { font-size: 2em; }
+            > p { display: none; }
+            "#,
+        );
+
+        assert_eq!(
+            sheet.compute_node_props(&dom, ol).text_align,
+            Some(TextAlign::Left)
+        );
+        let p1_props = sheet.compute_node_props(&dom, p1);
+        assert_eq!(p1_props.text_indent, Some(false));
+        assert_eq!(p1_props.bold, Some(true));
+        assert_eq!(
+            p1_props.relative_scale, None,
+            "p::first-letter must not apply to whole <p>"
+        );
+        assert_eq!(
+            p1_props.display_none, None,
+            "leading combinator must be rejected"
+        );
+
+        let p2_props = sheet.compute_node_props(&dom, p2);
+        assert_eq!(p2_props.text_indent, Some(true));
+        assert_eq!(p2_props.bold, None);
+
+        let p3_props = sheet.compute_node_props(&dom, p3);
+        assert_eq!(p3_props.text_align, Some(TextAlign::Start));
+        assert_eq!(p3_props.text_indent, Some(false));
+
+        assert_eq!(sheet.compute_node_props(&dom, link).italic, Some(true));
     }
 }

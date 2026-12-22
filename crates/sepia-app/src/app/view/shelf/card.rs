@@ -2,6 +2,8 @@ use cpui::{Bitmap, Color, IconName, Key, Shortcut, Sizing, Ui, accesskit::Role};
 use sepia_storage::ShelfBook;
 
 pub(super) const CARD_PAD: f32 = 8.0;
+const TITLE_LINE_HEIGHT: f32 = 20.0;
+const TITLE_LINES: u32 = 2;
 
 pub(super) enum BookAction {
     Open,
@@ -26,7 +28,8 @@ impl Layout {
         } else {
             (136.0, 184.0)
         };
-        let details = 60.0 * ui.theme().text_scale;
+        // Reserve room for a two-line title, author/progress row, and progress bar.
+        let details = (TITLE_LINE_HEIGHT * TITLE_LINES as f32 + 22.0) * ui.theme().text_scale + 6.0;
         let (width, height) = if compact {
             (278.0, details.max(cover_height))
         } else {
@@ -103,13 +106,20 @@ impl Layout {
 
 fn book_info(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) {
     let theme = ui.theme();
+    let title_height = TITLE_LINE_HEIGHT * TITLE_LINES as f32 * theme.text_scale;
     ui.column().w_fill().gap(3).children(|ui| {
-        ui.text(&book.title)
+        ui.column()
             .w_fill()
-            .font_medium()
-            .text_size(14)
-            .line_height(20)
-            .line_clamp(2);
+            .h(title_height)
+            .overflow_hidden()
+            .children(|ui| {
+                ui.text(&book.title)
+                    .w_fill()
+                    .font_medium()
+                    .text_size(14)
+                    .line_height(TITLE_LINE_HEIGHT)
+                    .line_clamp(TITLE_LINES);
+            });
         ui.row().w_fill().gap(6).children(|ui| {
             ui.text(author).w_fill().text_sm().muted().truncate();
             if let Some(fraction) = book.progress {
@@ -134,6 +144,8 @@ fn book_info(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) {
                     .bg(theme.accent)
                     .children(|_| {});
             });
+        } else {
+            ui.row().w_fill().h(3).children(|_| {});
         }
     });
 }

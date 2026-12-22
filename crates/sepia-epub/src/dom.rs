@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -74,16 +77,96 @@ impl DomNode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ElementSiblings {
+    // Node zero is the document, so element links always have nonzero IDs.
+    previous: Option<NonZeroUsize>,
+    next: Option<NonZeroUsize>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SameTypeSiblings {
+    has_previous: bool,
+    has_next: bool,
+}
+
 #[derive(Debug)]
 pub struct DomTree {
     pub nodes: Vec<DomNode>,
     pub document: NodeId,
     pub limit_exceeded: Option<(ResourceLimitKind, u64, u64)>,
+    // Index final child order only if the stylesheet uses the corresponding selectors.
+    element_siblings: OnceLock<Vec<ElementSiblings>>,
+    same_type_siblings: OnceLock<Vec<SameTypeSiblings>>,
 }
 
 impl DomTree {
     pub fn node(&self, id: NodeId) -> &DomNode {
         &self.nodes[id]
+    }
+
+    pub fn prev_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
+        self.element_siblings()[node_id]
+            .previous
+            .map(NonZeroUsize::get)
+    }
+
+    pub fn next_element_sibling(&self, node_id: NodeId) -> Option<NodeId> {
+        self.element_siblings()[node_id].next.map(NonZeroUsize::get)
+    }
+
+    fn element_siblings(&self) -> &[ElementSiblings] {
+        self.element_siblings.get_or_init(|| {
+            let mut links = vec![ElementSiblings::default(); self.nodes.len()];
+            for parent in &self.nodes {
+                let mut previous = None;
+                for &id in &parent.children {
+                    links[id].previous = previous;
+                    if self.node(id).tag_name().is_some() {
+                        previous = NonZeroUsize::new(id);
+                    }
+                }
+                let mut next = None;
+                for &id in parent.children.iter().rev() {
+                    links[id].next = next;
+                    if self.node(id).tag_name().is_some() {
+                        next = NonZeroUsize::new(id);
+                    }
+                }
+            }
+            links
+        })
+    }
+
+    pub fn is_first_of_type(&self, node_id: NodeId) -> bool {
+        self.node(node_id).tag_name().is_some() && !self.same_type_siblings()[node_id].has_previous
+    }
+
+    pub fn is_last_of_type(&self, node_id: NodeId) -> bool {
+        self.node(node_id).tag_name().is_some() && !self.same_type_siblings()[node_id].has_next
+    }
+
+    fn same_type_siblings(&self) -> &[SameTypeSiblings] {
+        self.same_type_siblings.get_or_init(|| {
+            let mut links = vec![SameTypeSiblings::default(); self.nodes.len()];
+            let mut last_by_tag = HashMap::new();
+            for (parent_id, parent) in self.nodes.iter().enumerate() {
+                for &id in &parent.children {
+                    let NodeData::Element { name, .. } = &self.node(id).data else {
+                        continue;
+                    };
+                    let tag = name.local.to_ascii_lowercase();
+                    if let Some((previous_parent, previous)) =
+                        last_by_tag.insert(tag, (parent_id, id))
+                        && previous_parent == parent_id
+                    {
+                        links[previous].has_next = true;
+                        links[id].has_previous = true;
+                    }
+                }
+            }
+            links
+        })
     }
 
     /// Collects normalized visible text under `root` respecting `max_depth`.
@@ -339,6 +422,8 @@ impl TreeSink for ArenaSink {
             nodes: self.nodes.into_inner(),
             document: 0,
             limit_exceeded: self.limit_exceeded.get(),
+            element_siblings: OnceLock::new(),
+            same_type_siblings: OnceLock::new(),
         }
     }
 
@@ -595,6 +680,8 @@ pub fn parse_html(
     limits: ResourceLimits,
     context: &str,
 ) -> Result<DomTree, BookError> {
+    let normalized = expand_xhtml_self_closing(input);
+    let input = normalized.as_ref();
     let limit_exceeded = Rc::new(Cell::new(None));
     let sink = ArenaSink::new(limits, Rc::clone(&limit_exceeded));
     let mut parser = parse_document(sink, ParseOpts::default());
@@ -625,4 +712,315 @@ pub fn parse_html(
         });
     }
     Ok(tree)
+}
+
+fn is_html_void_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("area")
+        || tag.eq_ignore_ascii_case("base")
+        || tag.eq_ignore_ascii_case("basefont")
+        || tag.eq_ignore_ascii_case("bgsound")
+        || tag.eq_ignore_ascii_case("br")
+        || tag.eq_ignore_ascii_case("col")
+        || tag.eq_ignore_ascii_case("embed")
+        || tag.eq_ignore_ascii_case("frame")
+        || tag.eq_ignore_ascii_case("hr")
+        || tag.eq_ignore_ascii_case("img")
+        || tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("keygen")
+        || tag.eq_ignore_ascii_case("link")
+        || tag.eq_ignore_ascii_case("meta")
+        || tag.eq_ignore_ascii_case("param")
+        || tag.eq_ignore_ascii_case("source")
+        || tag.eq_ignore_ascii_case("track")
+        || tag.eq_ignore_ascii_case("wbr")
+}
+
+/// Expands XML self-closing syntax (`<div .../>`, `<pre/>`, `<a/>`, `<span/>`, `<script/>`)
+/// on non-void HTML elements into explicit `<tag ...></tag>` pairs before HTML5 parsing.
+///
+/// EPUB chapters are authored as XHTML, where `<div style="text-align:center"/>` or `<pre/>`
+/// is an empty self-closing element. HTML5 ignores the trailing `/` on non-void elements and
+/// would leave them open across the rest of the chapter. Foreign `<svg>`/`<math>` subtrees,
+/// comments, CDATA sections, and `<script>`/`<style>` raw bodies are preserved verbatim.
+fn expand_xhtml_self_closing(html: &str) -> Cow<'_, str> {
+    if !html.contains("/>") {
+        return Cow::Borrowed(html);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AttrState {
+        Space,
+        Name,
+        AfterName,
+        BeforeVal,
+        UnquotedVal,
+        Quoted(u8),
+    }
+
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    let mut out: Option<String> = None;
+    let mut foreign_depth = 0usize;
+    let mut raw_end_tag: Option<&'static str> = None;
+
+    while i < len {
+        if let Some(end_tag) = raw_end_tag {
+            let Some(rel) = html[i..].find('<') else {
+                break;
+            };
+            i += rel;
+            let after_lt = i + 1;
+            if after_lt < len && bytes[after_lt] == b'/' {
+                let name_start = after_lt + 1;
+                let name_end = name_start + end_tag.len();
+                if name_end <= len
+                    && bytes[name_start..name_end].eq_ignore_ascii_case(end_tag.as_bytes())
+                    && (name_end == len
+                        || matches!(bytes[name_end], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    if let Some(gt_rel) = html[name_end..].find('>') {
+                        i = name_end + gt_rel + 1;
+                        raw_end_tag = None;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        let Some(rel) = html[i..].find('<') else {
+            break;
+        };
+        i += rel;
+
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            if let Some(end_rel) = html[i + 4..].find("-->") {
+                i = i + 4 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<![CDATA[") {
+            if let Some(end_rel) = html[i + 9..].find("]]>") {
+                i = i + 9 + end_rel + 3;
+                continue;
+            }
+            break;
+        }
+        if i + 1 < len && matches!(bytes[i + 1], b'!' | b'?') {
+            if let Some(gt_rel) = html[i + 2..].find('>') {
+                i = i + 2 + gt_rel + 1;
+                continue;
+            }
+            break;
+        }
+
+        if i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2].is_ascii_alphabetic() {
+            let name_start = i + 2;
+            let mut j = name_start + 1;
+            while j < len
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':' | b'_'))
+            {
+                j += 1;
+            }
+            let tag = &html[name_start..j];
+            if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            }
+            if let Some(gt_rel) = html[j..].find('>') {
+                i = j + gt_rel + 1;
+                continue;
+            }
+            break;
+        }
+
+        if i + 1 >= len || !bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+
+        let name_start = i + 1;
+        let mut j = name_start + 1;
+        while j < len
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':' | b'_'))
+        {
+            j += 1;
+        }
+        let name_end = j;
+        let tag = &html[name_start..name_end];
+
+        let mut state = AttrState::Space;
+        let mut self_close_slash: Option<usize> = None;
+        let mut gt_pos: Option<usize> = None;
+        while j < len {
+            let b = bytes[j];
+            match state {
+                AttrState::Quoted(q) => {
+                    if b == q {
+                        state = AttrState::Space;
+                    }
+                }
+                _ => {
+                    if b == b'>' {
+                        gt_pos = Some(j);
+                        break;
+                    }
+                    if b == b'/' && j + 1 < len && bytes[j + 1] == b'>' {
+                        if state != AttrState::UnquotedVal {
+                            self_close_slash = Some(j);
+                        }
+                        gt_pos = Some(j + 1);
+                        break;
+                    }
+                    state = match state {
+                        AttrState::Space => {
+                            if b.is_ascii_whitespace() || b == b'/' {
+                                AttrState::Space
+                            } else if b == b'"' || b == b'\'' {
+                                AttrState::Quoted(b)
+                            } else if b == b'=' {
+                                AttrState::BeforeVal
+                            } else {
+                                AttrState::Name
+                            }
+                        }
+                        AttrState::Name => {
+                            if b.is_ascii_whitespace() {
+                                AttrState::AfterName
+                            } else if b == b'=' {
+                                AttrState::BeforeVal
+                            } else if b == b'"' || b == b'\'' {
+                                AttrState::Quoted(b)
+                            } else {
+                                AttrState::Name
+                            }
+                        }
+                        AttrState::AfterName => {
+                            if b.is_ascii_whitespace() {
+                                AttrState::AfterName
+                            } else if b == b'=' {
+                                AttrState::BeforeVal
+                            } else if b == b'"' || b == b'\'' {
+                                AttrState::Quoted(b)
+                            } else {
+                                AttrState::Name
+                            }
+                        }
+                        AttrState::BeforeVal => {
+                            if b.is_ascii_whitespace() {
+                                AttrState::BeforeVal
+                            } else if b == b'"' || b == b'\'' {
+                                AttrState::Quoted(b)
+                            } else {
+                                AttrState::UnquotedVal
+                            }
+                        }
+                        AttrState::UnquotedVal => {
+                            if b.is_ascii_whitespace() {
+                                AttrState::Space
+                            } else {
+                                AttrState::UnquotedVal
+                            }
+                        }
+                        AttrState::Quoted(_) => unreachable!(),
+                    };
+                }
+            }
+            j += 1;
+        }
+
+        let Some(gt) = gt_pos else {
+            break;
+        };
+
+        let is_foreign = tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math");
+        if let Some(slash) = self_close_slash {
+            if foreign_depth == 0 && !is_foreign && !is_html_void_tag(tag) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len + 64));
+                buf.push_str(&html[last_copied..slash]);
+                buf.push_str("></");
+                buf.push_str(tag);
+                buf.push('>');
+                last_copied = gt + 1;
+            }
+        } else if is_foreign {
+            foreign_depth += 1;
+        } else if foreign_depth == 0 {
+            if tag.eq_ignore_ascii_case("script") {
+                raw_end_tag = Some("script");
+            } else if tag.eq_ignore_ascii_case("style") {
+                raw_end_tag = Some("style");
+            }
+        }
+
+        i = gt + 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&html[last_copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(html),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_queries_follow_final_child_order_and_ignore_non_elements() {
+        // HTML5 moves the misplaced second paragraph before the table.
+        let tree = parse_html(
+            "<section><p id=first>One</p>text<!--gap--><hr>\
+             <table><p id=second>Two</p></table></section>\
+             <section><p id=single>Three</p></section>",
+            ResourceLimits::default(),
+            "sibling test",
+        )
+        .unwrap();
+        let by_id = |id| tree.nodes.iter().position(|n| n.id() == Some(id)).unwrap();
+        let first = by_id("first");
+        let second = by_id("second");
+        let single = by_id("single");
+        let section = tree.node(first).parent.unwrap();
+        let &[_, text, comment, hr, _, table] = tree.node(section).children.as_slice() else {
+            panic!("expected the second paragraph before the table");
+        };
+        assert_eq!(tree.prev_element_sibling(first), None);
+        assert_eq!(tree.next_element_sibling(first), Some(hr));
+        assert_eq!(tree.prev_element_sibling(hr), Some(first));
+        for id in [text, comment] {
+            assert_eq!(tree.prev_element_sibling(id), Some(first));
+            assert_eq!(tree.next_element_sibling(id), Some(hr));
+            assert!(!tree.is_first_of_type(id));
+            assert!(!tree.is_last_of_type(id));
+        }
+        assert_eq!(tree.prev_element_sibling(table), Some(second));
+        assert_eq!(tree.next_element_sibling(second), Some(table));
+        assert_eq!(tree.next_element_sibling(table), None);
+        assert!(tree.is_first_of_type(first));
+        assert!(!tree.is_last_of_type(first));
+        assert!(!tree.is_first_of_type(second));
+        assert!(tree.is_last_of_type(second));
+        assert!(tree.is_first_of_type(single));
+        assert!(tree.is_last_of_type(single));
+    }
+
+    #[test]
+    fn expands_xhtml_self_closing_without_panicking_on_multibyte_utf8() {
+        let src = r#"<div style="text-align:center"/><pre/><p>a < »中文« <i/>text</p><a href=https://example.com/>ok</a><svg><defs/><path d="M0 0"/></svg><script>var s = "<div/>";</script>"#;
+        let expanded = expand_xhtml_self_closing(src);
+        assert!(expanded.contains(r#"<div style="text-align:center"></div>"#));
+        assert!(expanded.contains("<pre></pre>"));
+        assert!(expanded.contains("<i></i>text"));
+        assert!(expanded.contains("<a href=https://example.com/>ok</a>"));
+        assert!(expanded.contains(r#"<svg><defs/><path d="M0 0"/></svg>"#));
+        assert!(expanded.contains(r#"<script>var s = "<div/>";</script>"#));
+    }
 }

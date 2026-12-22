@@ -10,12 +10,13 @@ use sepia_layout::{
     ChapterLayout, DEFAULT_LAYOUT_CACHE_BYTES, LayoutEngine, LayoutParams, ReflowCache,
     discover_font_dir,
 };
-use sepia_render::{ImageDecoder, PageRenderer, RenderCacheStats};
+use sepia_render::{DEFAULT_PAGE_CACHE_BYTES, ImageDecoder, PageRenderer, RenderCacheStats};
 
 use crate::app::toc::ChapterToc;
 use crate::frame_log::Trace;
-use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, pair_pages};
-use crate::session::PageTarget;
+use crate::presentation::{ReadingMode, ScrollMap, ScrollPosition, compose_spread};
+use crate::regions::Regions;
+use crate::session::{PageSlot, PageTarget, SpreadState};
 
 pub enum WorkerCommand {
     Render(Box<RenderRequest>),
@@ -38,12 +39,13 @@ pub struct RenderRequest {
     pub mode: ReadingMode,
     pub scroll: Option<ScrollPosition>,
     pub scroll_anchor_delta: i64,
+    pub spread_left_odd: bool,
     pub target: PageTarget,
     pub prefetch_dir: i8,
 }
 
 pub struct RenderResult {
-    pub regions: crate::regions::Regions,
+    pub regions: Regions,
     pub request_id: u64,
     pub trace: Trace,
     pub book_id: BookId,
@@ -57,6 +59,7 @@ pub struct RenderResult {
     pub page_index: usize,
     pub page_count: usize,
     pub scroll: Option<ScrollPosition>,
+    pub spread: Option<SpreadState>,
     pub anchor: ReadingAnchor,
     pub layout_elapsed_us: u64,
     pub render_elapsed_us: u64,
@@ -74,10 +77,9 @@ struct CachedLayout {
     book_id: BookId,
     spine_index: usize,
     viewport: LayoutParams,
-    spread: bool,
     scroll_map: Option<ScrollMap>,
     chunk_index: usize,
-    // Local page numbers repeat in each chunk, even within a single UI generation.
+    // Unique per laid-out chunk so page cache keys never collide across chapters or chunks.
     cache_generation: u64,
     bytes: usize,
     last_used: u64,
@@ -88,6 +90,7 @@ struct LayoutCache {
     max_bytes: usize,
     cur_bytes: usize,
     tick: u64,
+    next_generation: u64,
     entries: Vec<CachedLayout>,
 }
 
@@ -97,6 +100,7 @@ impl LayoutCache {
             max_bytes,
             cur_bytes: 0,
             tick: 0,
+            next_generation: 1,
             entries: Vec::new(),
         }
     }
@@ -116,9 +120,10 @@ impl LayoutCache {
         });
     }
 
-    fn clear_inactive_scroll_frames(&mut self, active: usize) {
+    fn clear_inactive_scroll_frames(&mut self, active: usize, secondary: Option<usize>) {
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if i != active
+                && Some(i) != secondary
                 && let Some(map) = &mut entry.scroll_map
             {
                 map.clear_frame();
@@ -132,31 +137,49 @@ impl LayoutCache {
         spine_index: usize,
         chunk_index: usize,
         viewport: &LayoutParams,
-        spread: bool,
     ) -> Option<usize> {
         let pos = self.entries.iter().position(|cl| {
             cl.book_id == book_id
                 && cl.spine_index == spine_index
                 && cl.chunk_index == chunk_index
                 && cl.viewport == *viewport
-                && cl.spread == spread
         })?;
         self.tick += 1;
         self.entries[pos].last_used = self.tick;
         Some(pos)
     }
 
-    fn insert(&mut self, mut entry: CachedLayout) -> usize {
+    fn insert(
+        &mut self,
+        book_id: BookId,
+        spine_index: usize,
+        chunk_index: usize,
+        viewport: LayoutParams,
+        layout: ChapterLayout,
+    ) -> usize {
         self.tick += 1;
-        entry.last_used = self.tick;
-        self.cur_bytes = self.cur_bytes.saturating_add(entry.bytes);
-        self.entries.push(entry);
+        let cache_generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let bytes = layout.approx_bytes();
+        self.cur_bytes = self.cur_bytes.saturating_add(bytes);
+        self.entries.push(CachedLayout {
+            book_id,
+            spine_index,
+            viewport,
+            scroll_map: None,
+            chunk_index,
+            cache_generation,
+            bytes,
+            last_used: self.tick,
+            layout,
+        });
         self.entries.len() - 1
     }
 
     fn evict_to_fit(
         &mut self,
         active: &mut usize,
+        mut secondary: Option<&mut usize>,
         shared: &crate::scheduler::Shared,
         reflow: &mut ReflowCache,
     ) {
@@ -172,12 +195,14 @@ impl LayoutCache {
         // Under layout budget pressure: evict prefetched neighbor docs first,
         // then non-active chapter layouts, then reflow shaping state.
         shared.evict_prefetch();
-        while total(self, reflow) > self.max_bytes && self.entries.len() > 1 {
+        let min_keep = if secondary.is_some() { 2 } else { 1 };
+        while total(self, reflow) > self.max_bytes && self.entries.len() > min_keep {
+            let sec = secondary.as_deref().copied();
             let Some(pos) = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != *active)
+                .filter(|(i, _)| *i != *active && Some(*i) != sec)
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(i, _)| i)
             else {
@@ -185,8 +210,14 @@ impl LayoutCache {
             };
             let removed = self.entries.swap_remove(pos);
             self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
-            if *active == self.entries.len() {
+            let moved_from = self.entries.len();
+            if *active == moved_from {
                 *active = pos;
+            }
+            if let Some(sec_idx) = secondary.as_deref_mut()
+                && *sec_idx == moved_from
+            {
+                *sec_idx = pos;
             }
         }
         if total(self, reflow) > self.max_bytes {
@@ -226,6 +257,120 @@ pub fn decode_cover_thumbnail(
         decoder.decode_raster(&res.bytes, size, size).ok()?
     };
     Some((decoded.width, decoded.height, decoded.rgba))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_layout(
+    layouts: &mut LayoutCache,
+    reflow: &mut ReflowCache,
+    layout_engine: &mut Option<LayoutEngine>,
+    dim_cache: &mut HashMap<(BookId, String), Option<(u32, u32)>>,
+    decoder: &ImageDecoder,
+    book_id: BookId,
+    book: &dyn BookSource,
+    spine_index: usize,
+    chunk_index: usize,
+    doc: &Arc<ChapterDoc>,
+    col_params: &LayoutParams,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(usize, bool, u64)> {
+    if let Some(idx) = layouts.find(book_id, spine_index, chunk_index, col_params) {
+        return Some((idx, true, 0));
+    }
+    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
+        probe_image_dims(dim_cache, book_id, book, decoder, img)
+    };
+    let engine = layout_engine.get_or_insert_with(|| {
+        let font_dir = discover_font_dir();
+        LayoutEngine::new_lazy(font_dir.as_deref())
+    });
+    let ch =
+        reflow.try_layout_chunk(engine, doc, chunk_index, col_params, &mut sizer, cancelled)?;
+    let elapsed = ch.layout_elapsed_us;
+    let idx = layouts.insert(book_id, spine_index, chunk_index, col_params.clone(), ch);
+    Some((idx, false, elapsed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_selection_clusters(
+    selection: Option<&crate::search::Selection>,
+    spine_index: usize,
+    doc: &ChapterDoc,
+    layouts: &mut LayoutCache,
+    layout_idx: usize,
+    layout_engine: &mut Option<LayoutEngine>,
+    dim_cache: &mut HashMap<(BookId, String), Option<(u32, u32)>>,
+    decoder: &ImageDecoder,
+    book_id: BookId,
+    book: &dyn BookSource,
+    col_params: &LayoutParams,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<()> {
+    let Some(sel) = selection.filter(|s| s.spine == spine_index) else {
+        return Some(());
+    };
+    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
+        probe_image_dims(dim_cache, book_id, book, decoder, img)
+    };
+    let engine = layout_engine.get_or_insert_with(|| {
+        let font_dir = discover_font_dir();
+        LayoutEngine::new_lazy(font_dir.as_deref())
+    });
+    let old_bytes = layouts.entries[layout_idx].layout.approx_bytes();
+    engine.try_populate_block_clusters(
+        doc,
+        &mut layouts.entries[layout_idx].layout,
+        col_params,
+        sel.block,
+        &mut sizer,
+        cancelled,
+    )?;
+    let delta = layouts.entries[layout_idx]
+        .layout
+        .approx_bytes()
+        .saturating_sub(old_bytes);
+    layouts.entries[layout_idx].bytes = layouts.entries[layout_idx].bytes.saturating_add(delta);
+    layouts.cur_bytes = layouts.cur_bytes.saturating_add(delta);
+    Some(())
+}
+
+fn advance_slot(
+    spine_index: usize,
+    chunk_index: usize,
+    page_index: usize,
+    page_count: usize,
+    chunk_count: usize,
+    spine_len: usize,
+) -> Option<PageSlot> {
+    if page_index + 1 < page_count {
+        Some(PageSlot {
+            spine_index,
+            chunk_index,
+            page_index: page_index + 1,
+        })
+    } else if chunk_index + 1 < chunk_count {
+        Some(PageSlot {
+            spine_index,
+            chunk_index: chunk_index + 1,
+            page_index: 0,
+        })
+    } else if spine_index + 1 < spine_len {
+        Some(PageSlot {
+            spine_index: spine_index + 1,
+            chunk_index: 0,
+            page_index: 0,
+        })
+    } else {
+        None
+    }
+}
+
+fn align_spread_left(col_page: usize, odd_parity: bool) -> usize {
+    if odd_parity && col_page > 0 {
+        ((col_page - 1) & !1) + 1
+    } else {
+        col_page & !1
+    }
 }
 
 pub fn spawn_render_worker(
@@ -301,6 +446,7 @@ pub fn spawn_render_worker(
                             page_index: 0,
                             page_count: 1,
                             scroll: None,
+                            spread: None,
                             anchor: ReadingAnchor::start_of(""),
                             layout_elapsed_us: 0,
                             render_elapsed_us: 0,
@@ -342,103 +488,514 @@ pub fn spawn_render_worker(
                         }
                         doc.chunk_for_position(anchor.block_index, anchor.byte_offset)
                     }
-                    PageTarget::LastPage => chunk_count - 1,
+                    PageTarget::LastPage | PageTarget::SpreadLast | PageTarget::SpreadPrev => {
+                        chunk_count - 1
+                    }
                     PageTarget::Scroll { chunk, .. }
                     | PageTarget::Index { chunk, .. }
+                    | PageTarget::SpreadPage { chunk, .. }
+                    | PageTarget::SpreadTail(chunk)
+                    | PageTarget::SpreadPrevChunk(chunk)
                     | PageTarget::ChunkEnd(chunk) => (*chunk).min(chunk_count - 1),
                 };
 
                 let decoder = renderer.set_book(req.book_id, req.book.as_ref());
                 renderer.set_subpixel_mode(req.subpixel_mode);
-                let spread = req.mode == ReadingMode::Spread;
-                let (mut active_idx, layout_reused, layout_elapsed_us) = if let Some(idx) = layouts
-                    .find(
-                        req.book_id,
-                        req.spine_index,
-                        chunk_index,
-                        &req.params,
-                        spread,
-                    ) {
-                    (idx, true, 0)
-                } else {
-                    let book_ref = req.book.as_ref();
-                    let book_id = req.book_id;
-                    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
-                        probe_image_dims(&mut dim_cache, book_id, book_ref, &decoder, img)
+                let col_params = req.mode.column_params(&req.params);
+
+                if req.mode == ReadingMode::Spread {
+                    let Some((mut left_idx, mut layout_reused, mut layout_elapsed_us)) =
+                        ensure_layout(
+                            &mut layouts,
+                            &mut reflow,
+                            &mut layout_engine,
+                            &mut dim_cache,
+                            &decoder,
+                            req.book_id,
+                            req.book.as_ref(),
+                            req.spine_index,
+                            chunk_index,
+                            &doc,
+                            &col_params,
+                            &cancelled,
+                        )
+                    else {
+                        continue;
                     };
 
-                    let engine = layout_engine.get_or_insert_with(|| {
-                        let font_dir = discover_font_dir();
-                        LayoutEngine::new_lazy(font_dir.as_deref())
-                    });
-                    let Some(mut ch) = reflow.try_layout_chunk(
-                        engine,
-                        &doc,
-                        chunk_index,
-                        &req.mode.column_params(&req.params),
-                        &mut sizer,
+                    let mut left_spine = req.spine_index;
+                    let mut left_chunk = chunk_index;
+                    let mut left_doc = doc;
+                    let mut left_col_count = layouts.entries[left_idx].layout.page_count();
+
+                    let (left_col_page, anchor) = match &req.target {
+                        PageTarget::Anchor { anchor, .. } => {
+                            let col_page = layouts.entries[left_idx].layout.page_for_anchor(anchor);
+                            (
+                                align_spread_left(col_page, req.spread_left_odd),
+                                anchor.clone(),
+                            )
+                        }
+                        PageTarget::Index { page, .. } => {
+                            let col = (*page)
+                                .saturating_mul(2)
+                                .min(left_col_count.saturating_sub(1) & !1);
+                            let a = layouts.entries[left_idx].layout.pages[col]
+                                .first_anchor_in_doc(&left_doc);
+                            (col, a)
+                        }
+                        PageTarget::SpreadPage { col_page, .. } => {
+                            let col = (*col_page).min(left_col_count.saturating_sub(1));
+                            let a = layouts.entries[left_idx].layout.pages[col]
+                                .first_anchor_in_doc(&left_doc);
+                            (col, a)
+                        }
+                        PageTarget::LastPage | PageTarget::ChunkEnd(_) => {
+                            let col = left_col_count.saturating_sub(1) & !1;
+                            let a = layouts.entries[left_idx].layout.pages[col]
+                                .first_anchor_in_doc(&left_doc);
+                            (col, a)
+                        }
+                        PageTarget::SpreadTail(_) | PageTarget::SpreadLast => {
+                            let col = left_col_count.saturating_sub(1);
+                            let a = layouts.entries[left_idx].layout.pages[col]
+                                .first_anchor_in_doc(&left_doc);
+                            (col, a)
+                        }
+                        PageTarget::SpreadPrev | PageTarget::SpreadPrevChunk(_) => {
+                            if left_col_count >= 2 {
+                                let col = left_col_count - 2;
+                                let a = layouts.entries[left_idx].layout.pages[col]
+                                    .first_anchor_in_doc(&left_doc);
+                                (col, a)
+                            } else {
+                                // A single-page chapter/chunk goes on the right half if an earlier
+                                // page exists to pair on the left.
+                                let earlier = if left_chunk > 0 {
+                                    Some((left_spine, left_chunk - 1, left_doc.clone()))
+                                } else if left_spine > 0 {
+                                    shared
+                                        .load_secondary(
+                                            req.book_id,
+                                            req.book.as_ref(),
+                                            left_spine - 1,
+                                        )
+                                        .ok()
+                                        .map(|prev_doc| {
+                                            let prev_chunk =
+                                                prev_doc.virtual_chunks.len().saturating_sub(1);
+                                            (left_spine - 1, prev_chunk, prev_doc)
+                                        })
+                                } else {
+                                    None
+                                };
+                                if let Some((prev_spine, prev_chunk, prev_doc)) = earlier {
+                                    if let Some(toc) = req.toc_by_spine.get(prev_spine) {
+                                        toc.resolve_sections(&prev_doc);
+                                    }
+                                    let Some((prev_idx, prev_reused, prev_elapsed)) = ensure_layout(
+                                        &mut layouts,
+                                        &mut reflow,
+                                        &mut layout_engine,
+                                        &mut dim_cache,
+                                        &decoder,
+                                        req.book_id,
+                                        req.book.as_ref(),
+                                        prev_spine,
+                                        prev_chunk,
+                                        &prev_doc,
+                                        &col_params,
+                                        &cancelled,
+                                    ) else {
+                                        continue;
+                                    };
+                                    layout_reused &= prev_reused;
+                                    layout_elapsed_us =
+                                        layout_elapsed_us.saturating_add(prev_elapsed);
+                                    left_spine = prev_spine;
+                                    left_chunk = prev_chunk;
+                                    left_doc = prev_doc;
+                                    left_idx = prev_idx;
+                                    left_col_count = layouts.entries[left_idx].layout.page_count();
+                                    let col = left_col_count.saturating_sub(1);
+                                    let a = layouts.entries[left_idx].layout.pages[col]
+                                        .first_anchor_in_doc(&left_doc);
+                                    (col, a)
+                                } else {
+                                    let a = layouts.entries[left_idx].layout.pages[0]
+                                        .first_anchor_in_doc(&left_doc);
+                                    (0, a)
+                                }
+                            }
+                        }
+                        PageTarget::Scroll { .. } => {
+                            let a = layouts.entries[left_idx].layout.pages[0]
+                                .first_anchor_in_doc(&left_doc);
+                            (0, a)
+                        }
+                    };
+
+                    let left_chunk_count = left_doc.virtual_chunks.len().max(1);
+                    let spine_len = req.book.spine().len();
+                    let right_slot = advance_slot(
+                        left_spine,
+                        left_chunk,
+                        left_col_page,
+                        left_col_count,
+                        left_chunk_count,
+                        spine_len,
+                    );
+
+                    let (mut right_info, next_spread) = if let Some(rs) = right_slot {
+                        if rs.spine_index == left_spine && rs.chunk_index == left_chunk {
+                            let next = advance_slot(
+                                rs.spine_index,
+                                rs.chunk_index,
+                                rs.page_index,
+                                left_col_count,
+                                left_chunk_count,
+                                spine_len,
+                            );
+                            (Some((rs, left_doc.clone(), left_idx)), next)
+                        } else {
+                            let rdoc = if rs.spine_index == left_spine {
+                                Some(left_doc.clone())
+                            } else {
+                                shared
+                                    .load_secondary(req.book_id, req.book.as_ref(), rs.spine_index)
+                                    .ok()
+                            };
+                            if let Some(rdoc) = rdoc {
+                                if let Some(toc) = req.toc_by_spine.get(rs.spine_index) {
+                                    toc.resolve_sections(&rdoc);
+                                }
+                                let Some((ridx, r_reused, r_elapsed)) = ensure_layout(
+                                    &mut layouts,
+                                    &mut reflow,
+                                    &mut layout_engine,
+                                    &mut dim_cache,
+                                    &decoder,
+                                    req.book_id,
+                                    req.book.as_ref(),
+                                    rs.spine_index,
+                                    rs.chunk_index,
+                                    &rdoc,
+                                    &col_params,
+                                    &cancelled,
+                                ) else {
+                                    continue;
+                                };
+                                layout_reused &= r_reused;
+                                layout_elapsed_us = layout_elapsed_us.saturating_add(r_elapsed);
+                                let r_pages = layouts.entries[ridx].layout.page_count();
+                                let r_chunks = rdoc.virtual_chunks.len().max(1);
+                                let next = advance_slot(
+                                    rs.spine_index,
+                                    rs.chunk_index,
+                                    rs.page_index,
+                                    r_pages,
+                                    r_chunks,
+                                    spine_len,
+                                );
+                                (Some((rs, rdoc, ridx)), next)
+                            } else {
+                                // Keep the current left page readable even if the next chapter is broken.
+                                (None, Some(rs))
+                            }
+                        }
+                    } else {
+                        (None, None)
+                    };
+
+                    let mut distinct_right = right_info
+                        .as_ref()
+                        .and_then(|(_, _, ridx)| (*ridx != left_idx).then_some(*ridx));
+                    layouts.evict_to_fit(
+                        &mut left_idx,
+                        distinct_right.as_mut(),
+                        &shared,
+                        &mut reflow,
+                    );
+                    if let (Some((_, _, ridx)), Some(updated)) = (&mut right_info, distinct_right) {
+                        *ridx = updated;
+                    } else if let Some((_, _, ridx)) = &mut right_info {
+                        *ridx = left_idx;
+                    }
+                    layouts.clear_inactive_scroll_frames(left_idx, distinct_right);
+
+                    if cancelled() {
+                        continue;
+                    }
+
+                    if ensure_selection_clusters(
+                        req.selection.as_ref(),
+                        left_spine,
+                        &left_doc,
+                        &mut layouts,
+                        left_idx,
+                        &mut layout_engine,
+                        &mut dim_cache,
+                        &decoder,
+                        req.book_id,
+                        req.book.as_ref(),
+                        &col_params,
+                        &cancelled,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    if let Some((rs, rdoc, ridx)) = &right_info
+                        && *ridx != left_idx
+                        && ensure_selection_clusters(
+                            req.selection.as_ref(),
+                            rs.spine_index,
+                            rdoc,
+                            &mut layouts,
+                            *ridx,
+                            &mut layout_engine,
+                            &mut dim_cache,
+                            &decoder,
+                            req.book_id,
+                            req.book.as_ref(),
+                            &col_params,
+                            &cancelled,
+                        )
+                        .is_none()
+                    {
+                        continue;
+                    }
+
+                    let left_gen = layouts.entries[left_idx].cache_generation;
+                    let right_gen = right_info
+                        .as_ref()
+                        .map(|(_, _, ridx)| layouts.entries[*ridx].cache_generation);
+                    if let Some(rgen) = right_gen.filter(|&g| g != left_gen) {
+                        renderer.retain_generations(&[left_gen, rgen], req.paint_generation);
+                    } else {
+                        renderer.retain_generation(left_gen, req.paint_generation);
+                    }
+
+                    let mut regions = Regions::default();
+                    let left_layout = &layouts.entries[left_idx].layout;
+                    let page_h = left_layout.viewport_height_px as f32;
+                    let margin_y_px = left_layout.margin_y_px;
+                    regions.append_page(
+                        &left_doc,
+                        left_layout,
+                        left_col_page,
+                        0.0,
+                        0.0,
+                        0.0..page_h,
+                        req.selection.as_ref().filter(|s| s.spine == left_spine),
+                    );
+                    if let Some((rs, rdoc, ridx)) = &right_info {
+                        let dx = req
+                            .params
+                            .viewport_width_px
+                            .saturating_sub(col_params.viewport_width_px)
+                            as f32;
+                        let right_layout = &layouts.entries[*ridx].layout;
+                        regions.append_page(
+                            rdoc,
+                            right_layout,
+                            rs.page_index,
+                            dx,
+                            0.0,
+                            0.0..page_h,
+                            req.selection.as_ref().filter(|s| s.spine == rs.spine_index),
+                        );
+                    }
+
+                    let book_ref = req.book.as_ref();
+                    let mut res_loader =
+                        |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
+                    let Some(left_rendered) = renderer.try_render_page(
+                        &layouts.entries[left_idx].layout,
+                        left_col_page,
+                        req.palette,
+                        (left_gen, req.paint_generation),
+                        Some(&mut res_loader),
                         &cancelled,
                     ) else {
                         continue;
                     };
-                    if spread {
-                        pair_pages(&mut ch, req.params.viewport_width_px);
+                    let right_rendered = if let Some((rs, _, ridx)) = &right_info {
+                        let rgen = layouts.entries[*ridx].cache_generation;
+                        let mut r_loader =
+                            |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
+                        let Some(page) = renderer.try_render_page(
+                            &layouts.entries[*ridx].layout,
+                            rs.page_index,
+                            req.palette,
+                            (rgen, req.paint_generation),
+                            Some(&mut r_loader),
+                            &cancelled,
+                        ) else {
+                            continue;
+                        };
+                        Some(page)
+                    } else {
+                        None
+                    };
+                    if cancelled() {
+                        continue;
                     }
-                    let elapsed = ch.layout_elapsed_us;
-                    let bytes = ch.approx_bytes();
-                    let idx = layouts.insert(CachedLayout {
+
+                    let rendered = compose_spread(
+                        &left_rendered,
+                        right_rendered.as_ref(),
+                        req.params.viewport_width_px,
+                        margin_y_px,
+                        req.palette,
+                    );
+                    let parity = left_col_page % 2;
+                    let spread_page_index = (left_col_page + parity) / 2;
+                    let spread_page_count = (left_col_count + parity).div_ceil(2);
+                    let spread_state = SpreadState {
+                        left_page: left_col_page,
+                        left_page_count: left_col_count,
+                        next_spread,
+                    };
+
+                    if let Some(trace) = &mut req.trace {
+                        trace.worker_finished();
+                    }
+                    let _ = res_tx.send(RenderResult {
+                        request_id: req.request_id,
+                        trace: req.trace,
                         book_id: req.book_id,
-                        spine_index: req.spine_index,
-                        viewport: req.params.clone(),
-                        spread,
-                        scroll_map: None,
-                        chunk_index,
-                        cache_generation: req.request_id,
-                        bytes,
-                        last_used: 0,
-                        layout: ch,
+                        spine_index: left_spine,
+                        chapter_title: left_doc.title.clone(),
+                        layout_generation: req.layout_generation,
+                        paint_generation: req.paint_generation,
+                        chunk_index: left_chunk,
+                        chunk_count: left_chunk_count,
+                        page_index: spread_page_index,
+                        page_count: spread_page_count,
+                        scroll: None,
+                        spread: Some(spread_state),
+                        anchor,
+                        layout_elapsed_us,
+                        render_elapsed_us: rendered.render_elapsed_us,
+                        layout_reused,
+                        from_cache: rendered.from_cache,
+                        stats: renderer.stats(),
+                        layout_cache_bytes: layouts.total_bytes(&shared, &reflow),
+                        width: rendered.width,
+                        height: rendered.height,
+                        rgba: rendered.rgba,
+                        regions,
+                        error: None,
                     });
-                    (idx, false, elapsed)
+                    waker.wake();
+
+                    // P2 prefetch for the next spread's columns without evicting either visible half.
+                    let skip_prefetch = || cancelled() || shared.interaction_pending();
+                    let col_bytes = left_rendered.rgba.len();
+                    if req.prefetch_dir != 0
+                        && col_bytes.saturating_mul(3) <= DEFAULT_PAGE_CACHE_BYTES
+                        && !skip_prefetch()
+                    {
+                        let targets: Vec<(usize, u64, usize)> = if req.prefetch_dir > 0 {
+                            if let Some(ns) = next_spread {
+                                let target_idx = if ns.spine_index == left_spine
+                                    && ns.chunk_index == left_chunk
+                                {
+                                    Some((left_idx, left_gen))
+                                } else if let Some((rs, _, ridx)) = &right_info
+                                    && ns.spine_index == rs.spine_index
+                                    && ns.chunk_index == rs.chunk_index
+                                {
+                                    Some((*ridx, layouts.entries[*ridx].cache_generation))
+                                } else {
+                                    None
+                                };
+                                if let Some((idx, layout_gen)) = target_idx {
+                                    let count = layouts.entries[idx].layout.page_count();
+                                    let mut list = vec![(idx, layout_gen, ns.page_index)];
+                                    if ns.page_index + 1 < count
+                                        && col_bytes.saturating_mul(4) <= DEFAULT_PAGE_CACHE_BYTES
+                                    {
+                                        list.push((idx, layout_gen, ns.page_index + 1));
+                                    }
+                                    list
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        } else if left_col_page >= 2 {
+                            let mut list = vec![(left_idx, left_gen, left_col_page - 1)];
+                            if col_bytes.saturating_mul(4) <= DEFAULT_PAGE_CACHE_BYTES {
+                                list.push((left_idx, left_gen, left_col_page - 2));
+                            }
+                            list
+                        } else {
+                            Vec::new()
+                        };
+                        for (idx, layout_gen, page) in targets {
+                            if skip_prefetch() {
+                                break;
+                            }
+                            let chapter = &layouts.entries[idx].layout;
+                            let mut prefetch_loader =
+                                |key: &str| book_ref.load_resource(key).ok().map(|r| r.bytes);
+                            let _ = renderer.try_prefetch_page(
+                                chapter,
+                                page,
+                                req.palette,
+                                (layout_gen, req.paint_generation),
+                                Some(&mut prefetch_loader),
+                                &skip_prefetch,
+                            );
+                        }
+                    }
+                    shared.finished_prefetch(req.request_id);
+                    continue;
+                }
+
+                let Some((mut active_idx, layout_reused, layout_elapsed_us)) = ensure_layout(
+                    &mut layouts,
+                    &mut reflow,
+                    &mut layout_engine,
+                    &mut dim_cache,
+                    &decoder,
+                    req.book_id,
+                    req.book.as_ref(),
+                    req.spine_index,
+                    chunk_index,
+                    &doc,
+                    &col_params,
+                    &cancelled,
+                ) else {
+                    continue;
                 };
-                layouts.evict_to_fit(&mut active_idx, &shared, &mut reflow);
-                layouts.clear_inactive_scroll_frames(active_idx);
+                layouts.evict_to_fit(&mut active_idx, None, &shared, &mut reflow);
+                layouts.clear_inactive_scroll_frames(active_idx, None);
 
                 if cancelled() {
                     continue;
                 }
 
-                if let Some(sel) = req
-                    .selection
-                    .as_ref()
-                    .filter(|s| s.spine == req.spine_index)
+                if ensure_selection_clusters(
+                    req.selection.as_ref(),
+                    req.spine_index,
+                    &doc,
+                    &mut layouts,
+                    active_idx,
+                    &mut layout_engine,
+                    &mut dim_cache,
+                    &decoder,
+                    req.book_id,
+                    req.book.as_ref(),
+                    &col_params,
+                    &cancelled,
+                )
+                .is_none()
                 {
-                    let book_ref = req.book.as_ref();
-                    let book_id = req.book_id;
-                    let mut sizer = |img: &sepia_core::ImageBlockData| -> Option<(u32, u32)> {
-                        probe_image_dims(&mut dim_cache, book_id, book_ref, &decoder, img)
-                    };
-                    let engine = layout_engine.get_or_insert_with(|| {
-                        let font_dir = discover_font_dir();
-                        LayoutEngine::new_lazy(font_dir.as_deref())
-                    });
-                    let old_bytes = layouts.entries[active_idx].layout.approx_bytes();
-                    let Some(()) = engine.try_populate_block_clusters(
-                        &doc,
-                        &mut layouts.entries[active_idx].layout,
-                        &req.mode.column_params(&req.params),
-                        sel.block,
-                        &mut sizer,
-                        &cancelled,
-                    ) else {
-                        continue;
-                    };
-                    let delta = layouts.entries[active_idx]
-                        .layout
-                        .approx_bytes()
-                        .saturating_sub(old_bytes);
-                    layouts.entries[active_idx].bytes =
-                        layouts.entries[active_idx].bytes.saturating_add(delta);
-                    layouts.cur_bytes = layouts.cur_bytes.saturating_add(delta);
+                    continue;
                 }
 
                 let cached = &mut layouts.entries[active_idx];
@@ -466,7 +1023,7 @@ pub fn spawn_render_worker(
                 let map = cached.scroll_map.as_mut();
                 let (page_index, anchor, scroll) = locate(&req, chapter, &doc, map.as_deref());
 
-                let regions = crate::regions::Regions::visible(
+                let regions = Regions::visible(
                     &doc,
                     chapter,
                     page_index,
@@ -522,6 +1079,7 @@ pub fn spawn_render_worker(
                     page_index,
                     page_count,
                     scroll,
+                    spread: None,
                     anchor,
                     layout_elapsed_us,
                     render_elapsed_us: rendered.render_elapsed_us,
@@ -625,7 +1183,12 @@ fn locate(
             let (index, anchor, pos) = map.scroll_to(chapter, doc, *offset);
             (index, anchor, Some(pos))
         }
-        PageTarget::LastPage | PageTarget::ChunkEnd(_) => {
+        PageTarget::LastPage
+        | PageTarget::ChunkEnd(_)
+        | PageTarget::SpreadTail(_)
+        | PageTarget::SpreadLast
+        | PageTarget::SpreadPrevChunk(_)
+        | PageTarget::SpreadPrev => {
             if let Some(map) = map {
                 let (_, anchor, pos) = map.scroll_to(chapter, doc, u32::MAX);
                 (last, anchor, Some(pos))
@@ -633,7 +1196,7 @@ fn locate(
                 (last, chapter.pages[last].first_anchor_in_doc(doc), None)
             }
         }
-        PageTarget::Index { page, .. } => {
+        PageTarget::Index { page, .. } | PageTarget::SpreadPage { col_page: page, .. } => {
             let index = (*page).min(last);
             let anchor = chapter.pages[index].first_anchor_in_doc(doc);
             let scroll = map.map(|m| m.at_anchor(&chapter.pages[index], &anchor));

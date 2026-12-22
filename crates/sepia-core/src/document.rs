@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const DOCUMENT_MODEL_VERSION: u32 = 1;
-pub const TEXT_NORMALIZATION_VERSION: u32 = 1;
+/// Version 2 accounts for changes to chapter text from self-closing XHTML elements.
+pub const TEXT_NORMALIZATION_VERSION: u32 = 2;
 
 /// Maximum byte length of a single layout chunk before splitting an ultra-long paragraph
 /// at a safe sentence/grapheme boundary (preserving original `block_index` & `base_byte_offset`).
@@ -98,7 +99,9 @@ pub struct SearchSegment {
 pub enum TextAlign {
     #[default]
     Start,
+    Left,
     Center,
+    Right,
     End,
     Justify,
 }

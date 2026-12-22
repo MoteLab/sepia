@@ -5,7 +5,7 @@ mod note;
 pub(super) use note::Note;
 mod shelf;
 pub(super) use marks::Marks;
-pub(super) use shelf::Shelf;
+pub(super) use shelf::{Shelf, ShelfCache};
 mod settings;
 mod theme_tile;
 

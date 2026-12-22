@@ -1520,6 +1520,51 @@ fn switching_books_flushes_only_adopted_anchors_and_close_offers_retry() {
 }
 
 #[test]
+fn reflow_preserves_pending_cross_chapter_spread_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_library_book(&path);
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((801, 430), 1.0);
+    app.set_mode(ReadingMode::Spread);
+    render(&mut app);
+
+    // The intro shares a spread with the first page of the next chapter.
+    app.turn_page(1);
+    let before_reflow = request(&mut app);
+    app.adjust_font_size(2.0);
+    app.adjust_line_height(1.9);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert_eq!(app.session.spread.unwrap().left_page, 1);
+
+    // Return to the intro, then narrow the viewport during the next turn.
+    app.turn_page(-1);
+    app.adjust_font_size(-2.0);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 0);
+    assert_eq!(app.session.spread.unwrap().left_page, 0);
+    app.turn_page(1);
+    app.set_viewport((400, 430), 1.0);
+    render(&mut app);
+    assert_eq!((app.session.spine_index, app.session.page_index), (1, 1));
+    assert!(app.session.page_count > 1);
+
+    // Turning back from an even-left spread targets the previous chapter's end.
+    app.set_viewport((801, 430), 1.0);
+    app.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut app);
+    app.turn_page(-1);
+    app.set_mode(ReadingMode::Scroll);
+    render(&mut app);
+    app.apply_result(before_reflow);
+    assert_eq!(app.stale_drops, 1);
+    assert_eq!(app.session.spine_index, 0);
+    assert!(app.session.scroll.is_some());
+}
+
+#[test]
 fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let (mut app, _wakes) = reader((400, 430));
     let left = request(&mut app);
@@ -3155,4 +3200,306 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     assert_eq!(back_origin.scroll.unwrap().offset, offset_before);
     assert!(back_origin.rgba == gray_rgba);
     assert!(back_origin.rgba != rgb_rgba);
+}
+
+fn write_titled_library_book(path: &Path, title: &str, author: &str, color: [u8; 4]) {
+    let cover = images::make_png(360, 512, color).unwrap();
+    let opf = format!(
+        r#"<package version="3.0" xmlns="http://www.idpf.org/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator></metadata>
+        <manifest>
+            <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="a"/></spine>
+    </package>"#
+    );
+    let body = format!("<html><body><p>{title}</p></body></html>");
+    epub::write_archive(
+        std::fs::File::create(path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+            ("OEBPS/a.xhtml", body.as_bytes()),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn shelf_cards_reserve_title_height_and_preserve_covers_on_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let short_path = dir.path().join("short.epub");
+    let long_path = dir.path().join("long.epub");
+    write_titled_library_book(&short_path, "西遊記", "吴承恩", [24, 64, 88, 255]);
+    write_titled_library_book(
+        &long_path,
+        "白月光影后总对我图谋不轨的长标题测试",
+        "测试作者",
+        [88, 48, 32, 255],
+    );
+
+    let mut app = open_with_library(&short_path);
+    app.settings.motion = false;
+    let import = app.library.as_ref().unwrap().import(vec![long_path]);
+    assert!(app.library.as_ref().unwrap().flush());
+    let _ = import.recv_timeout(TIMEOUT).unwrap();
+
+    app.show_shelf();
+    assert!(app.library.as_ref().unwrap().flush());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(960., 700., 1.).unwrap();
+    // Frame 1 populates books and queues cover loads; flush + Frame 2 adopts cached covers.
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    ctx.frame(&mut surface, &mut app);
+
+    let shelf = app.shelf.as_ref().unwrap();
+    assert_eq!(shelf.cached_cover_count(), 2);
+    assert_eq!(shelf.pending_cover_count(), 0);
+
+    // Single-line and two-line titles must keep card heights and author baselines aligned.
+    let short_card = bounds(&ctx, "西遊記").unwrap();
+    let long_card = bounds(&ctx, "白月光影后总对我图谋不轨的长标题测试").unwrap();
+    assert!((short_card.y0 - long_card.y0).abs() < 0.5);
+    assert!((short_card.y1 - long_card.y1).abs() < 0.5);
+    let author_y = |name: &str| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.value() == Some(name))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap()
+            .y0
+    };
+    assert!((author_y("吴承恩") - author_y("测试作者")).abs() < 0.5);
+
+    // Opening a book and returning to the shelf must reuse cached covers without re-fetching.
+    click_control(&mut ctx, "西遊記");
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.shelf.is_none());
+
+    app.show_shelf();
+    ctx.frame(&mut surface, &mut app);
+    let shelf = app.shelf.as_ref().unwrap();
+    assert_eq!(shelf.cached_cover_count(), 2);
+    assert_eq!(shelf.pending_cover_count(), 0);
+    // Cover images are already displayed on the very first frame back on the shelf.
+    let cover_images = ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some("封面"))
+        .count();
+    assert_eq!(cover_images, 2);
+}
+
+#[test]
+fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spread-chapters.epub");
+    let opf = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>双页跨章</dc:title></metadata>
+        <manifest>
+            <item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine>
+            <itemref idref="c0"/><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/>
+        </spine></package>"#;
+    let repeat_paras = |prefix: &str, count: usize| {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "<p>{prefix}第{i}段，窗外的雨点顺着檐角轻轻滑落，纸页翻动时带着柔和的墨香。</p>"
+                )
+            })
+            .collect::<String>()
+    };
+    let c0 = format!(
+        "<html><body><h1>第一章</h1>{}</body></html>",
+        repeat_paras("甲", 12)
+    );
+    let c1 = format!(
+        r##"<html xmlns:epub="http://www.idpf.org/ops"><body><h1>第二章</h1><p>开篇带注释<a epub:type="noteref" href="#n1">[1]</a>的段落。</p>{}<aside id="n1" epub:type="footnote"><p>右页脚注内容。</p></aside></body></html>"##,
+        repeat_paras("乙", 11)
+    );
+    let c2 = "<html><body><h1>第三章</h1><p>第三章只有短短一页。</p></body></html>";
+    let c3 = "<html><body><h1>第四章</h1><p>第四章也只有短短一页。</p></body></html>";
+    epub::write_archive(
+        std::fs::File::create(&path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/c0.xhtml", c0.as_bytes()),
+            ("OEBPS/c1.xhtml", c1.as_bytes()),
+            ("OEBPS/c2.xhtml", c2.as_bytes()),
+            ("OEBPS/c3.xhtml", c3.as_bytes()),
+        ],
+    )
+    .unwrap();
+
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    let _wakes = attach_worker(&mut app);
+    app.set_viewport((400, 430), 1.0);
+
+    // Collect every single-column page across all 4 chapters for exact bitmap comparison.
+    let mut single_pages: Vec<Vec<Arc<[u8]>>> = Vec::new();
+    for spine in 0..4 {
+        app.jump_to_chapter(spine, None, PageTarget::START);
+        let first = request(&mut app);
+        let count = first.page_count;
+        let mut pages = vec![first.rgba.clone()];
+        app.apply_result(first);
+        for _ in 1..count {
+            app.turn_page(1);
+            let page = request(&mut app);
+            pages.push(page.rgba.clone());
+            app.apply_result(page);
+        }
+        single_pages.push(pages);
+    }
+    assert_eq!(single_pages[0].len() % 2, 1, "c0 should have odd pages");
+    assert!(single_pages[0].len() >= 3);
+    assert_eq!(single_pages[1].len() % 2, 1, "c1 should have odd pages");
+    assert!(single_pages[1].len() >= 3);
+    assert_eq!(single_pages[2].len(), 1);
+    assert_eq!(single_pages[3].len(), 1);
+
+    let assert_halves = |spread: &RenderResult, left: &[u8], right: Option<&[u8]>, bg: [u8; 4]| {
+        assert_eq!(spread.width, 801);
+        for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+            let range = y * 1600..(y + 1) * 1600;
+            assert_eq!(&row[..1600], &left[range.clone()], "left row {y}");
+            if let Some(right) = right {
+                assert_eq!(&row[1604..], &right[range], "right row {y}");
+            } else {
+                for &px in row[1604..].as_chunks::<4>().0 {
+                    assert_eq!(px, bg, "blank right row {y}");
+                }
+            }
+        }
+    };
+    let bg = app.settings.theme.palette().bg;
+
+    // Start from chapter 0 in Spread mode and flip through the entire book.
+    app.jump_to_chapter(0, None, PageTarget::START);
+    app.set_viewport((801, 430), 1.0);
+    app.set_mode(ReadingMode::Spread);
+    let mut visited = Vec::new();
+    let res = request(&mut app);
+    visited.push((res.spine_index, res.spread.unwrap().left_page));
+    assert_halves(&res, &single_pages[0][0], Some(&single_pages[0][1]), bg);
+    app.apply_result(res);
+
+    // Advance to the end of c0 (odd last page pairs with c1 page 0).
+    let c0_last = single_pages[0].len() - 1;
+    while app.session.spread.unwrap().left_page < c0_last {
+        app.turn_page(1);
+        let res = request(&mut app);
+        if res.spread.unwrap().left_page == c0_last {
+            assert_halves(
+                &res,
+                &single_pages[0][c0_last],
+                Some(&single_pages[1][0]),
+                bg,
+            );
+        }
+        visited.push((res.spine_index, res.spread.unwrap().left_page));
+        app.apply_result(res);
+    }
+    // Verify the cross-chapter spread [c0.last | c1.0] has c1's footnote on the right half.
+    assert_eq!(app.session.spine_index, 0);
+    assert_eq!(app.session.spread.unwrap().left_page, c0_last);
+    assert!(
+        app.regions.notes.iter().any(|(r, _)| r.x > 401.0),
+        "right-half footnote from next chapter should be interactive"
+    );
+    // Turning forward from [c0.last | c1.0] must start at c1 page 1 (no duplicate c1 page 0).
+    app.turn_page(1);
+    let c1_odd = request(&mut app);
+    assert_eq!(c1_odd.spine_index, 1);
+    assert_eq!(c1_odd.spread.unwrap().left_page, 1);
+    assert_halves(&c1_odd, &single_pages[1][1], Some(&single_pages[1][2]), bg);
+    visited.push((c1_odd.spine_index, c1_odd.spread.unwrap().left_page));
+    app.apply_result(c1_odd);
+
+    // A theme repaint on an odd-left spread must keep the same odd-left pairing.
+    let orig_theme = app.settings.theme;
+    app.set_theme(ThemeKind::Night);
+    let themed = request(&mut app);
+    assert_eq!(themed.spine_index, 1);
+    assert_eq!(themed.spread.unwrap().left_page, 1);
+    app.apply_result(themed);
+    app.set_theme(orig_theme);
+    render(&mut app);
+
+    // Continue to the end of the book: consecutive 1-page chapters c2 and c3 pair together.
+    loop {
+        if app.session.spread.unwrap().next_spread.is_none() {
+            break;
+        }
+        app.turn_page(1);
+        let res = request(&mut app);
+        visited.push((res.spine_index, res.spread.unwrap().left_page));
+        if res.spine_index == 2 {
+            assert_halves(&res, &single_pages[2][0], Some(&single_pages[3][0]), bg);
+        }
+        app.apply_result(res);
+    }
+    assert_eq!(*visited.last().unwrap(), (2, 0));
+    assert!(!app.session.turn(1), "end of book should not advance");
+
+    // Turning backward must retrace the exact same spread sequence back to (0, 0).
+    let mut back = vec![*visited.last().unwrap()];
+    while app.session.spine_index > 0 || app.session.spread.unwrap().left_page > 0 {
+        app.turn_page(-1);
+        let res = request(&mut app);
+        back.push((res.spine_index, res.spread.unwrap().left_page));
+        app.apply_result(res);
+    }
+    back.reverse();
+    assert_eq!(back, visited);
+
+    // Also verify a 3-chapter 1-page-each book pairs [0|1] -> [2|blank] -> [0|1].
+    let three_path = dir.path().join("three-singles.epub");
+    let opf3 = r#"<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>三短章</dc:title></metadata>
+        <manifest>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c" href="c.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/></spine></package>"#;
+    epub::write_archive(
+        std::fs::File::create(&three_path).unwrap(),
+        &[
+            ("META-INF/container.xml", epub::CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf3.as_bytes()),
+            ("OEBPS/a.xhtml", b"<html><body><p>A</p></body></html>"),
+            ("OEBPS/b.xhtml", b"<html><body><p>B</p></body></html>"),
+            ("OEBPS/c.xhtml", b"<html><body><p>C</p></body></html>"),
+        ],
+    )
+    .unwrap();
+    let mut app3 = SepiaApp::from_epub_path(&three_path, None).unwrap();
+    let _wakes3 = attach_worker(&mut app3);
+    app3.set_viewport((801, 430), 1.0);
+    app3.set_mode(ReadingMode::Spread);
+    render(&mut app3);
+    assert_eq!(app3.session.spine_index, 0);
+    assert_eq!(app3.session.spread.unwrap().left_page, 0);
+    app3.turn_page(1);
+    let last_spread = request(&mut app3);
+    assert_eq!(last_spread.spine_index, 2);
+    assert_eq!(last_spread.spread.unwrap().left_page, 0);
+    assert!(last_spread.spread.unwrap().next_spread.is_none());
+    app3.apply_result(last_spread);
+    app3.turn_page(-1);
+    let back_spread = request(&mut app3);
+    assert_eq!(back_spread.spine_index, 0);
+    assert_eq!(back_spread.spread.unwrap().left_page, 0);
 }
