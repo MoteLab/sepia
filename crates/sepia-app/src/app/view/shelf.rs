@@ -389,9 +389,10 @@ impl Shelf {
     fn grid(&mut self, ui: &mut Ui<'_>, client: &Client, width: f32) -> Option<(PathBuf, bool)> {
         // Reserve the scrollbar gutter even when the last row fits.
         let available = width - 12.0;
-        let layout = card::Layout::for_window(ui);
-        let cols = ((available / (layout.width + 8.0)).floor() as usize).max(1);
-        let gap = (available / cols as f32 - layout.width).max(0.0);
+        let layout = card::Layout::for_window(ui, available);
+        let cols = (((available + 8.0) / (layout.width + 8.0)).floor() as usize).max(1);
+        let gap = ((available - layout.width * cols as f32) / cols.saturating_sub(1).max(1) as f32)
+            .max(0.0);
         self.visible_since = self.cover_tick;
         let mut visible = HashSet::new();
         let mut open = None;

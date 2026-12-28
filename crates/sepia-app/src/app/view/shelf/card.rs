@@ -1,4 +1,4 @@
-use cpui::{Bitmap, Color, IconName, Key, Shortcut, Sizing, Ui, accesskit::Role};
+use cpui::{Bitmap, Color, IconName, Key, Path, Rect, Shortcut, Sizing, Ui, accesskit::Role};
 use sepia_storage::ShelfBook;
 
 pub(super) const CARD_PAD: f32 = 8.0;
@@ -20,13 +20,19 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn for_window(ui: &Ui<'_>) -> Self {
+    pub fn for_window(ui: &Ui<'_>, available: f32) -> Self {
         // At high zoom a short viewport would show a cover without its title.
         let compact = ui.window_size().1 < 392.0;
         let (cover_width, cover_height) = if compact {
             (76.0, 104.0)
         } else {
-            (136.0, 184.0)
+            // Keep three columns at the minimum desktop width and leave at
+            // least eight logical pixels between adjacent keyboard targets.
+            let columns = ((available + 8.) / 158.).floor().clamp(1., 3.);
+            let cover = ((available + 8.) / columns - 8. - 2. * CARD_PAD)
+                .floor()
+                .clamp(76., 146.);
+            (cover, (cover * 196. / 146.).round())
         };
         // Reserve room for a two-line title, author/progress row, and progress bar.
         let details = (TITLE_LINE_HEIGHT * TITLE_LINES as f32 + 22.0) * ui.theme().text_scale + 6.0;
@@ -60,7 +66,7 @@ impl Layout {
         card.w(self.width)
             .p(CARD_PAD)
             .gap(if self.compact { 12 } else { 8 })
-            .rounded(9)
+            .rounded(11)
             .hover(|s| s.bg(theme.secondary))
             .children(|ui| {
                 self.book_cover(ui, book, cover);
@@ -84,8 +90,8 @@ impl Layout {
             .children(|ui| {
                 ui.column()
                     .size(width, height)
-                    .rounded(5)
-                    .shadow(5, 2, theme.shadow)
+                    .rounded(6)
+                    .shadow(8, 3, theme.shadow)
                     .overflow_hidden()
                     .children(|ui| {
                         if let Some(image) = cover {
@@ -116,7 +122,7 @@ fn book_info(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) {
                 ui.text(&book.title)
                     .w_fill()
                     .font_medium()
-                    .text_size(14)
+                    .text_size(15)
                     .line_height(TITLE_LINE_HEIGHT)
                     .line_clamp(TITLE_LINES);
             });
@@ -136,7 +142,7 @@ fn book_info(ui: &mut Ui<'_>, book: &ShelfBook, author: &str) {
             }
         });
         if let Some(fraction) = book.progress {
-            ui.row().w_fill().h(3).rounded(2).bg_muted().children(|ui| {
+            ui.row().w_fill().h(2).rounded(1).bg_muted().children(|ui| {
                 ui.row()
                     .w(Sizing::Percent(fraction))
                     .h_fill()
@@ -202,38 +208,65 @@ fn book_menu(ui: &mut Ui<'_>) -> Option<BookAction> {
 }
 
 fn cloth_cover(ui: &mut Ui<'_>, book: &ShelfBook, compact: bool) {
-    let colors = [0x52645b, 0x825444, 0x485d75, 0x775a67, 0x716549];
-    let index = book.title.bytes().fold(0usize, |n, c| n + c as usize) % colors.len();
-    let paper = Color::hex(0xfff5df);
+    // A stable cloth color and foil pattern keep books without artwork
+    // distinguishable. No title-dependent texture or thumbnail is cached.
+    const COLORS: [u32; 7] = [
+        0x35594f, 0x8d503d, 0x38536e, 0x734259, 0x776042, 0x444463, 0x30666c,
+    ];
+    let seed = book
+        .title
+        .bytes()
+        .fold(0_u32, |n, b| n.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let cloth = Color::hex(COLORS[seed as usize % COLORS.len()]);
+    let foil = Color::hex(0xffe6b4);
+    let size = if compact { 12 } else { 17 };
     ui.column()
         .fill()
-        .bg(Color::hex(colors[index]))
-        .px(if compact { 9 } else { 13 })
-        .py(if compact { 10 } else { 18 })
-        .gap(8)
+        .bg(cloth)
         .overflow_hidden()
         .children(|ui| {
+            ui.column().absolute().inset(0).children(|ui| {
+                ui.canvas(Sizing::FILL, Sizing::FILL)
+                    .pointer_events_none()
+                    .paint(|p| {
+                        let (w, h) = p.size();
+                        let s = w / 144.;
+                        let top = h * 0.65;
+                        let center = match (seed / 7) % 3 {
+                            0 => w * 0.24,
+                            1 => w * 0.78,
+                            _ => w * 0.52,
+                        };
+                        for i in 0..9 {
+                            let y = top + i as f32 * 5. * s;
+                            let mut line = Path::new();
+                            line.move_to(0., y + 22. * s).cubic_to(
+                                w * 0.33,
+                                y + 18. * s,
+                                center,
+                                y - 24. * s,
+                                w,
+                                y,
+                            );
+                            p.stroke_path(&line, cpui::StrokeStyle::new(0.85), foil.alpha(0.43));
+                        }
+                        p.circle((center, top - 19. * s), 7.5 * s, 1.25, foil.alpha(0.85));
+                        p.rect(Rect::new(0., 0., 6. * s, h), Color::hex(0).alpha(0.13));
+                        p.rect(Rect::new(7. * s, 0., 1., h), foil.alpha(0.28));
+                        p.rect(Rect::new(17. * s, 16. * s, 23. * s, 1.5), foil.alpha(0.85));
+                    });
+            });
             ui.column()
-                .absolute()
-                .left(5)
-                .top(0)
-                .bottom(0)
-                .w(1)
-                .bg(paper.alpha(0.32))
-                .children(|_| {});
-            ui.column()
-                .w(22)
-                .h(2)
-                .bg(paper.alpha(0.72))
-                .children(|_| {});
-            ui.text(&book.title)
-                .text_size(if compact { 12 } else { 16 })
-                .text_color(paper)
-                .font_semibold()
-                .line_clamp(4);
-            if !compact {
-                ui.spacer();
-                ui.text("EPUB").text_sm().text_color(paper.alpha(0.8));
-            }
+                .fill()
+                .pl(if compact { 10 } else { 17 })
+                .pr(9)
+                .pt(if compact { 15 } else { 26 })
+                .children(|ui| {
+                    ui.text(&book.title)
+                        .text_size(size)
+                        .text_color(Color::hex(0xfff6df))
+                        .font_semibold()
+                        .line_clamp(3);
+                });
         });
 }

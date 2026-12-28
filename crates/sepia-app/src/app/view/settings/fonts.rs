@@ -62,6 +62,14 @@ pub(super) fn picker(ui: &mut Ui<'_>, fonts: &mut TypographyConfig) -> bool {
             title.push_str(&format!(" +{}", fallback.len()));
         }
         let trigger = choice_trigger(ui, Setting::FontFamily, &title);
+        if !fallback.is_empty() {
+            let ordered = fallback
+                .iter()
+                .map(|name| label(name))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            ui.tooltip_with(&trigger, ordered);
+        }
         ui.dropdown_menu(&trigger).align(Align::End).children(|ui| {
             let names = ui.local("font-families", || {
                 let mut names = sepia_layout::available_font_families();
@@ -98,9 +106,20 @@ pub(super) fn picker(ui: &mut Ui<'_>, fonts: &mut TypographyConfig) -> bool {
                 .disabled(primary.is_empty())
                 .children(|ui| {
                     font_list(ui, |ui| {
-                        for name in names.iter().filter(|name| *name != primary) {
+                        for name in fallback.iter().chain(
+                            names
+                                .iter()
+                                .filter(|name| *name != primary && !fallback.contains(name)),
+                        ) {
+                            let text = if let Some(order) =
+                                fallback.iter().position(|entry| entry == name)
+                            {
+                                format!("{}. {}", order + 1, label(name))
+                            } else {
+                                label(name).into()
+                            };
                             if ui
-                                .menu_item(label(name))
+                                .menu_item(text)
                                 .aria_label(format_args!("后备字体 {}", label(name)))
                                 .checked(fallback.contains(name))
                                 .clicked()
