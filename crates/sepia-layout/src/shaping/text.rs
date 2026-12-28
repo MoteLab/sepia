@@ -1,14 +1,16 @@
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use parley::{
-    Alignment, AlignmentOptions, FontFamily, FontWeight, IndentOptions, InlineBox, Layout,
-    LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty, VerticalAlign,
+    Alignment, AlignmentOptions, FontWeight, IndentOptions, InlineBox, Layout, LineHeight,
+    OverflowWrap, PositionedLayoutItem, StyleProperty, VerticalAlign,
 };
 use sepia_core::{
     BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, InlineSpan, TextAlign, has_cjk,
 };
 
 use super::{Shaper, cjk, fit_image_box, inline::InlineText, positioned_run};
+use crate::model::LineGlyphs;
+use crate::reflow::{DeferredLine, Shaped};
 use crate::{FillKind, FlowItem, LineDeco, PositionedImage, RawLine, RunColorKind};
 
 impl Shaper<'_> {
@@ -18,6 +20,7 @@ impl Shaper<'_> {
         i: usize,
         image_sizer: &mut F,
         cached: Option<&mut crate::reflow::Slot>,
+        scratch: &mut Layout<RunColorKind>,
     ) where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
@@ -114,11 +117,11 @@ impl Shaper<'_> {
         };
 
         let default_family = if is_code {
-            self.mono_stack.as_str()
+            self.mono_stack.as_slice()
         } else if block_cjk {
-            self.cjk_stack.as_str()
+            self.cjk_stack.as_slice()
         } else {
-            self.latin_stack.as_str()
+            self.latin_stack.as_slice()
         };
 
         let default_brush = if is_blockquote {
@@ -130,18 +133,8 @@ impl Shaper<'_> {
         let text = inline.text.as_ref();
         // Inline image dimensions depend on both viewport axes. Refit these
         // paragraphs even when the surrounding text can reuse its lines.
-        let mut temporary = None;
-        let slot = cached
-            .filter(|_| inline.images.is_empty())
-            .unwrap_or(&mut temporary);
         let justify_cjk = block.style.align == TextAlign::Justify && block_cjk && !is_code;
-        if slot
-            .as_ref()
-            .is_some_and(|cached| cached.leading != leading)
-        {
-            *slot = None;
-        }
-        let shaped = slot.get_or_insert_with(|| {
+        let mut shape = |layout: &mut Layout<RunColorKind>| {
             #[cfg(test)]
             {
                 self.engine.text_passes.shaped += 1;
@@ -150,9 +143,7 @@ impl Shaper<'_> {
                 self.engine
                     .layout_cx
                     .ranged_builder(&mut self.engine.font_cx, text, scale, true);
-            builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-                Cow::Borrowed(default_family),
-            )));
+            builder.push_default(default_family);
             builder.push_default(StyleProperty::FontSize(font_size));
             builder.push_default(StyleProperty::FontWeight(weight));
             builder.push_default(StyleProperty::LineHeight(line_height));
@@ -205,7 +196,7 @@ impl Shaper<'_> {
                 cjk::apply_boundaries(&mut builder, text, font_size, paragraph_end);
             }
 
-            let mut layout: Layout<RunColorKind> = builder.build(text);
+            builder.build_into(layout, text);
             if indent_px > 0.0 {
                 layout.set_text_indent(indent_px, IndentOptions::default());
             }
@@ -219,35 +210,66 @@ impl Shaper<'_> {
                 TextAlign::Start | TextAlign::Justify => Alignment::Start,
             };
             layout.set_alignment(alignment, AlignmentOptions::default());
-            let approx_bytes =
-                std::mem::size_of::<crate::reflow::Shaped>() + text.len().saturating_mul(32);
-            Box::new(crate::reflow::Shaped {
-                leading,
-                approx_bytes,
-                layout,
-            })
-        });
-        let layout = &mut shaped.layout;
-        if layout.layout_max_advance() != avail_width {
+        };
+        let mut deferred = None;
+        let layout = if let Some(slot) = cached.filter(|_| inline.images.is_empty()) {
+            if slot.as_ref().is_some_and(|old| old.leading != leading) {
+                *slot = None;
+            }
+            let paragraph = slot.get_or_insert_with(|| {
+                let mut layout = Layout::default();
+                shape(&mut layout);
+                Arc::new(Shaped {
+                    leading,
+                    layout,
+                    justification: justify_cjk.then(|| (Box::from(text), font_size * scale)),
+                })
+            });
+            if paragraph.layout.layout_max_advance() != avail_width {
+                #[cfg(test)]
+                {
+                    self.engine.text_passes.broken += 1;
+                }
+                Arc::make_mut(paragraph)
+                    .layout
+                    .break_all_lines(Some(avail_width));
+            }
+            // Lists, links and decorated runs need their exact visual positions
+            // during pagination. Plain text needs just the source range and line box.
+            if !matches!(block.kind, BlockKind::ListItem { .. })
+                && paragraph
+                    .layout
+                    .styles()
+                    .iter()
+                    .all(|s| s.underline.is_none() && s.strikethrough.is_none())
+            {
+                deferred = Some(&*paragraph);
+            }
+            &paragraph.layout
+        } else {
+            shape(scratch);
             #[cfg(test)]
             {
                 self.engine.text_passes.broken += 1;
             }
-            layout.break_all_lines(Some(avail_width));
-        }
+            scratch.break_all_lines(Some(avail_width));
+            &*scratch
+        };
 
-        let marker_runs =
-            if !is_continuation && let BlockKind::ListItem { ordered, index, .. } = block.kind {
-                let marker = if ordered {
-                    format!("{index}.")
-                } else {
-                    "•".to_string()
-                };
-
-                self.shape_list_marker(&marker, font_size)
+        let mut marker_runs = if !self.force_clusters
+            && !is_continuation
+            && let BlockKind::ListItem { ordered, index, .. } = block.kind
+        {
+            let marker = if ordered {
+                format!("{index}.")
             } else {
-                Vec::new()
+                "•".to_string()
             };
+
+            self.shape_list_marker(&marker, font_size)
+        } else {
+            Vec::new()
+        };
 
         let line_count = layout.len();
         let space_before = if is_continuation {
@@ -289,15 +311,11 @@ impl Shaper<'_> {
                 continue;
             }
             let baseline_in_line = metrics.baseline - metrics.block_min_coord + extra * 0.5;
-            let mut runs = Vec::new();
+            let mut runs = std::mem::take(&mut marker_runs);
             let mut images = Vec::new();
             let mut line_decorations = Vec::new();
 
-            if line_idx == 0 && !marker_runs.is_empty() {
-                runs.extend(marker_runs.clone());
-            }
-
-            let shifts = if justify_cjk {
+            let shifts = if justify_cjk && (deferred.is_none() || collect_clusters) {
                 cjk::justify(&line, text, font_size * scale)
             } else {
                 Vec::new()
@@ -309,68 +327,71 @@ impl Shaper<'_> {
             } else {
                 Vec::new()
             };
-            let mut shifts = shifts.into_iter().peekable();
-            let mut last_shift = 0.0;
-            for item in line.items() {
-                if let PositionedLayoutItem::InlineBox(rect) = item {
-                    let image = &mut inline.images[rect.id as usize];
-                    let alt_runs = self.shape_image_label(&image.data.alt, &rect, font_size);
-                    images.push(PositionedImage {
-                        block_index: block.block_index,
-                        byte_offset: block.base_byte_offset + image.source_offset as u32,
-                        x: margin_x + x_offset_px + rect.x + last_shift,
-                        y: rect.y - metrics.block_min_coord,
-                        width: rect.width,
-                        height: rect.height,
-                        resource_key: std::mem::take(&mut image.data.resource_key),
-                        alt: std::mem::take(&mut image.data.alt),
-                        is_svg: image.data.is_svg,
-                        inline_svg: None,
-                        alt_runs,
-                    });
-                } else if let PositionedLayoutItem::GlyphRun(glyph_run) = item
-                    && let Some(mut run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
-                {
-                    let style = glyph_run.style();
-                    let font_size_px = run.font_size_px;
-                    let baseline_shift = glyph_run.baseline() - metrics.baseline;
-                    let first_shift = shifts.peek().copied().unwrap_or_default();
-                    for (glyph, shift) in run.glyphs.iter_mut().zip(&mut shifts) {
-                        glyph.x += shift;
-                        last_shift = shift;
-                    }
-                    let run_x0 = glyph_run.offset() + first_shift;
-                    let run_w = glyph_run.advance() + last_shift - first_shift;
-                    if style.underline.is_some() && run_w > 0.5 {
-                        line_decorations.push(LineDeco {
-                            x: run_x0,
-                            y_from_baseline: baseline_shift + (font_size_px * 0.14).max(1.5),
-                            width: run_w,
-                            height: (1.0 * scale).max(1.0),
-                            kind: if style.brush == RunColorKind::Accent {
-                                FillKind::LinkUnderline
-                            } else {
-                                FillKind::Underline
-                            },
+            if !self.force_clusters && deferred.is_none() {
+                runs.reserve_exact(line.len());
+                let mut shifts = shifts.into_iter().peekable();
+                let mut last_shift = 0.0;
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(rect) = item {
+                        let image = &mut inline.images[rect.id as usize];
+                        let alt_runs = self.shape_image_label(&image.data.alt, &rect, font_size);
+                        images.push(PositionedImage {
+                            block_index: block.block_index,
+                            byte_offset: block.base_byte_offset + image.source_offset as u32,
+                            x: margin_x + x_offset_px + rect.x + last_shift,
+                            y: rect.y - metrics.block_min_coord,
+                            width: rect.width,
+                            height: rect.height,
+                            resource_key: std::mem::take(&mut image.data.resource_key),
+                            alt: std::mem::take(&mut image.data.alt),
+                            is_svg: image.data.is_svg,
+                            inline_svg: None,
+                            alt_runs,
                         });
-                    }
-                    if style.strikethrough.is_some() && run_w > 0.5 {
-                        line_decorations.push(LineDeco {
-                            x: run_x0,
-                            y_from_baseline: baseline_shift - font_size_px * 0.28,
-                            width: run_w,
-                            height: (1.0 * scale).max(1.0),
-                            kind: FillKind::Strikethrough,
-                        });
-                    }
+                    } else if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                        && let Some(mut run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
+                    {
+                        let style = glyph_run.style();
+                        let font_size_px = run.font_size_px;
+                        let baseline_shift = glyph_run.baseline() - metrics.baseline;
+                        let first_shift = shifts.peek().copied().unwrap_or_default();
+                        for (glyph, shift) in run.glyphs.iter_mut().zip(&mut shifts) {
+                            glyph.x += shift;
+                            last_shift = shift;
+                        }
+                        let run_x0 = glyph_run.offset() + first_shift;
+                        let run_w = glyph_run.advance() + last_shift - first_shift;
+                        if style.underline.is_some() && run_w > 0.5 {
+                            line_decorations.push(LineDeco {
+                                x: run_x0,
+                                y_from_baseline: baseline_shift + (font_size_px * 0.14).max(1.5),
+                                width: run_w,
+                                height: (1.0 * scale).max(1.0),
+                                kind: if style.brush == RunColorKind::Accent {
+                                    FillKind::LinkUnderline
+                                } else {
+                                    FillKind::Underline
+                                },
+                            });
+                        }
+                        if style.strikethrough.is_some() && run_w > 0.5 {
+                            line_decorations.push(LineDeco {
+                                x: run_x0,
+                                y_from_baseline: baseline_shift - font_size_px * 0.28,
+                                width: run_w,
+                                height: (1.0 * scale).max(1.0),
+                                kind: FillKind::Strikethrough,
+                            });
+                        }
 
-                    runs.push(run);
+                        runs.push(run);
+                    }
                 }
             }
 
             let (byte_start, inline_offset) = inline.source_position(text_range.start);
             let (byte_end, _) = inline.source_position(text_range.end);
-            self.items.push(FlowItem::Line(RawLine {
+            (self.emit)(FlowItem::Line(RawLine {
                 clusters,
                 line_height_px: metrics.line_height + extra,
                 baseline_in_line,
@@ -394,8 +415,54 @@ impl Shaper<'_> {
                 table_divider_after: false,
                 decorations: line_decorations,
                 images,
-                runs,
+                glyphs: match deferred {
+                    Some(paragraph) => LineGlyphs::Deferred(DeferredLine {
+                        paragraph: paragraph.clone(),
+                        index: line_idx,
+                    }),
+                    None => LineGlyphs::Positioned(runs),
+                },
             }));
         }
+    }
+}
+
+impl DeferredLine {
+    fn line_and_shifts(&self) -> (parley::Line<'_, RunColorKind>, Vec<f32>) {
+        let p = &self.paragraph;
+        let line = p
+            .layout
+            .get(self.index)
+            .expect("line belongs to the retained paragraph");
+        let shifts = match &p.justification {
+            Some((text, em)) => cjk::justify(&line, text, *em),
+            None => Vec::new(),
+        };
+        (line, shifts)
+    }
+
+    pub fn clusters(&self, byte_start: u32) -> Vec<crate::TextCluster> {
+        let (line, shifts) = self.line_and_shifts();
+        // Deferred paragraphs have no inline object markers. Their layout byte
+        // offsets differ from source offsets only by the split fragment's base.
+        let base = byte_start - line.text_range().start as u32;
+        super::text_clusters(&line, &shifts, |byte| base + byte as u32)
+    }
+
+    pub fn positioned_runs(&self) -> Vec<crate::PositionedGlyphRun> {
+        let (line, shifts) = self.line_and_shifts();
+        let mut shifts = shifts.into_iter();
+        let mut runs = Vec::with_capacity(line.len());
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                && let Some(mut run) = positioned_run(&glyph_run, line.metrics().baseline, 0.0)
+            {
+                for (glyph, shift) in run.glyphs.iter_mut().zip(&mut shifts) {
+                    glyph.x += shift;
+                }
+                runs.push(run);
+            }
+        }
+        runs
     }
 }

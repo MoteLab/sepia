@@ -1,48 +1,92 @@
-use crate::{FillKind, FlowItem, PageDecoration, PageLayout, PositionedImage, PositionedLine};
+use std::collections::VecDeque;
 
-pub(super) fn paginate_items(
-    items: Vec<FlowItem>,
+use crate::{
+    FillKind, FlowItem, LayoutParams, PageDecoration, PageLayout, PositionedImage, PositionedLine,
+    RawLine,
+};
+
+/// Commit each line as soon as its page is known. Only a heading can need
+/// future lines: keep its wrapped tail and up to two following lines.
+pub(super) struct Paginator {
     margin_x: f32,
     margin_y: f32,
     content_w: f32,
     content_h: f32,
     scale: f32,
-) -> Vec<PageLayout> {
-    if items.is_empty() {
-        return vec![PageLayout {
-            page_index: 0,
-            lines: Vec::new(),
-            images: Vec::new(),
-            decorations: Vec::new(),
-        }];
+    cursor_y: f32,
+    pending: VecDeque<FlowItem>,
+    page: PageLayout,
+    pages: Vec<PageLayout>,
+}
+
+impl Paginator {
+    pub fn new(params: &LayoutParams) -> Self {
+        Self {
+            margin_x: params.margin_x_px(),
+            margin_y: params.margin_y_px(),
+            content_w: params.content_width_px(),
+            content_h: params.content_height_px(),
+            scale: params.scale_factor.max(0.5),
+            cursor_y: params.margin_y_px(),
+            pending: VecDeque::new(),
+            page: empty_page(0),
+            pages: Vec::new(),
+        }
     }
 
-    let max_y = margin_y + content_h;
-    let mut pages: Vec<PageLayout> = Vec::new();
-    let mut cur_lines: Vec<PositionedLine> = Vec::new();
-    let mut cur_images: Vec<PositionedImage> = Vec::new();
-    let mut cur_decos: Vec<PageDecoration> = Vec::new();
-    let mut cursor_y = margin_y;
+    pub fn push(&mut self, item: FlowItem) {
+        if self.pending.is_empty() && !matches!(&item, FlowItem::Line(line) if line.is_heading) {
+            self.place(item, 0.0);
+        } else {
+            self.pending.push_back(item);
+            self.flush_ready(false);
+        }
+    }
 
-    let flush_page = |pages: &mut Vec<PageLayout>,
-                      cur_lines: &mut Vec<PositionedLine>,
-                      cur_images: &mut Vec<PositionedImage>,
-                      cur_decos: &mut Vec<PageDecoration>,
-                      cursor_y: &mut f32| {
-        let page_index = pages.len();
-        pages.push(PageLayout {
-            page_index,
-            lines: std::mem::take(cur_lines),
-            images: std::mem::take(cur_images),
-            decorations: std::mem::take(cur_decos),
-        });
-        *cursor_y = margin_y;
-    };
+    pub fn finish(mut self) -> Vec<PageLayout> {
+        self.flush_ready(true);
+        self.pages.push(self.page);
+        self.pages
+    }
 
-    let mut iter = items.into_iter();
-    while let Some(item) = iter.next() {
-        let page_non_empty =
-            !cur_lines.is_empty() || !cur_images.is_empty() || !cur_decos.is_empty();
+    fn flush_ready(&mut self, end_of_chunk: bool) {
+        while let Some(item) = self.pending.front() {
+            let mut reserve = 0.0;
+            if let FlowItem::Line(line) = item
+                && line.is_heading
+            {
+                let Some(height) = heading_following_height(
+                    line,
+                    self.pending.iter().skip(1),
+                    self.content_h,
+                    end_of_chunk,
+                ) else {
+                    break;
+                };
+                reserve = height;
+            }
+            let item = self.pending.pop_front().expect("examined pending item");
+            self.place(item, reserve);
+        }
+    }
+
+    fn make_room(&mut self, before: f32, height: f32, after: f32, forced: bool) {
+        if self.page.lines.is_empty()
+            && self.page.images.is_empty()
+            && self.page.decorations.is_empty()
+        {
+            return;
+        }
+        if forced || self.cursor_y + before + height + after > self.margin_y + self.content_h {
+            let next = empty_page(self.pages.len() + 1);
+            self.pages.push(std::mem::replace(&mut self.page, next));
+            self.cursor_y = self.margin_y;
+        } else {
+            self.cursor_y += before;
+        }
+    }
+
+    fn place(&mut self, item: FlowItem, reserve: f32) {
         match item {
             FlowItem::Rule {
                 height_px,
@@ -52,28 +96,15 @@ pub(super) fn paginate_items(
                 space_after,
                 page_break_before,
             } => {
-                let top_gap = if page_non_empty { space_before } else { 0.0 };
-                if page_non_empty && (page_break_before || cursor_y + top_gap + height_px > max_y) {
-                    flush_page(
-                        &mut pages,
-                        &mut cur_lines,
-                        &mut cur_images,
-                        &mut cur_decos,
-                        &mut cursor_y,
-                    );
-                } else {
-                    cursor_y += top_gap;
-                }
-                let rule_y = cursor_y + (height_px - thickness_px) * 0.5;
-                let rule_x = margin_x + (content_w - width_px) * 0.5;
-                cur_decos.push(PageDecoration {
-                    x: rule_x,
-                    y: rule_y,
+                self.make_room(space_before, height_px, 0.0, page_break_before);
+                self.page.decorations.push(PageDecoration {
+                    x: self.margin_x + (self.content_w - width_px) * 0.5,
+                    y: self.cursor_y + (height_px - thickness_px) * 0.5,
                     width: width_px,
                     height: thickness_px,
                     kind: FillKind::Rule,
                 });
-                cursor_y += height_px + space_after;
+                self.cursor_y += height_px + space_after;
             }
             FlowItem::Image {
                 block_index,
@@ -86,24 +117,12 @@ pub(super) fn paginate_items(
                 keep_with_next_h,
                 data,
             } => {
-                let top_gap = if page_non_empty { space_before } else { 0.0 };
-                let needed = cursor_y + top_gap + height + keep_with_next_h;
-                if page_non_empty && (page_break_before || needed > max_y) {
-                    flush_page(
-                        &mut pages,
-                        &mut cur_lines,
-                        &mut cur_images,
-                        &mut cur_decos,
-                        &mut cursor_y,
-                    );
-                } else {
-                    cursor_y += top_gap;
-                }
-                cur_images.push(PositionedImage {
+                self.make_room(space_before, height, keep_with_next_h, page_break_before);
+                self.page.images.push(PositionedImage {
                     block_index,
                     byte_offset: 0,
                     x,
-                    y: cursor_y,
+                    y: self.cursor_y,
                     width,
                     height,
                     resource_key: data.resource_key,
@@ -112,119 +131,103 @@ pub(super) fn paginate_items(
                     is_svg: data.is_svg,
                     inline_svg: data.inline_svg,
                 });
-                cursor_y += height + space_after;
+                self.cursor_y += height + space_after;
             }
-            FlowItem::Line(line) => {
-                let top_gap = if page_non_empty {
-                    line.space_before
-                } else {
-                    0.0
-                };
-                let keep_with_next_h = if line.is_heading {
-                    heading_following_height(&line, iter.as_slice(), content_h)
-                } else {
-                    0.0
-                };
-                let needed_bottom = cursor_y + top_gap + line.line_height_px + keep_with_next_h;
-                if page_non_empty && (line.page_break_before || needed_bottom > max_y) {
-                    flush_page(
-                        &mut pages,
-                        &mut cur_lines,
-                        &mut cur_images,
-                        &mut cur_decos,
-                        &mut cursor_y,
-                    );
-                } else {
-                    cursor_y += top_gap;
-                }
-
-                let top_px = cursor_y;
-                let baseline_px = top_px + line.baseline_in_line;
-                for mut image in line.images {
-                    image.y += top_px;
-                    cur_images.push(image);
-                }
-
-                if line.is_code {
-                    cur_decos.push(PageDecoration {
-                        x: margin_x,
-                        y: top_px,
-                        width: content_w,
-                        height: line.line_height_px + 1.0,
-                        kind: FillKind::CodeBg,
-                    });
-                }
-                if line.is_blockquote {
-                    cur_decos.push(PageDecoration {
-                        x: margin_x + (6.0 * scale).round(),
-                        y: top_px,
-                        width: (3.0 * scale).max(2.0),
-                        height: line.line_height_px + 1.0,
-                        kind: FillKind::QuoteBar,
-                    });
-                }
-                for deco in line.decorations {
-                    cur_decos.push(PageDecoration {
-                        x: margin_x + line.x_offset_px + deco.x,
-                        y: baseline_px + deco.y_from_baseline,
-                        width: deco.width,
-                        height: deco.height,
-                        kind: deco.kind,
-                    });
-                }
-                if line.table_divider_after {
-                    cur_decos.push(PageDecoration {
-                        x: margin_x,
-                        y: top_px + line.line_height_px + (line.space_after * 0.5),
-                        width: content_w,
-                        height: (1.0 * scale).max(1.0),
-                        kind: FillKind::Rule,
-                    });
-                }
-
-                cur_lines.push(PositionedLine {
-                    clusters: line.clusters,
-                    top_px,
-                    baseline_px,
-                    line_height_px: line.line_height_px,
-                    x_offset_px: line.x_offset_px,
-                    block_index: line.block_index,
-                    byte_start: line.byte_start,
-                    inline_offset: line.inline_offset,
-                    byte_end: line.byte_end,
-                    is_heading: line.is_heading,
-                    runs: line.runs,
-                });
-                cursor_y += line.line_height_px + line.space_after;
-            }
+            FlowItem::Line(line) => self.place_line(line, reserve),
         }
     }
 
-    if !cur_lines.is_empty() || !cur_images.is_empty() || !cur_decos.is_empty() || pages.is_empty()
-    {
-        flush_page(
-            &mut pages,
-            &mut cur_lines,
-            &mut cur_images,
-            &mut cur_decos,
-            &mut cursor_y,
+    fn place_line(&mut self, line: RawLine, reserve: f32) {
+        self.make_room(
+            line.space_before,
+            line.line_height_px,
+            reserve,
+            line.page_break_before,
         );
-    }
+        let top_px = self.cursor_y;
+        let baseline_px = top_px + line.baseline_in_line;
+        for mut image in line.images {
+            image.y += top_px;
+            self.page.images.push(image);
+        }
 
-    pages
+        if line.is_code {
+            self.page.decorations.push(PageDecoration {
+                x: self.margin_x,
+                y: top_px,
+                width: self.content_w,
+                height: line.line_height_px + 1.0,
+                kind: FillKind::CodeBg,
+            });
+        }
+        if line.is_blockquote {
+            self.page.decorations.push(PageDecoration {
+                x: self.margin_x + (6.0 * self.scale).round(),
+                y: top_px,
+                width: (3.0 * self.scale).max(2.0),
+                height: line.line_height_px + 1.0,
+                kind: FillKind::QuoteBar,
+            });
+        }
+        for deco in line.decorations {
+            self.page.decorations.push(PageDecoration {
+                x: self.margin_x + line.x_offset_px + deco.x,
+                y: baseline_px + deco.y_from_baseline,
+                width: deco.width,
+                height: deco.height,
+                kind: deco.kind,
+            });
+        }
+        if line.table_divider_after {
+            self.page.decorations.push(PageDecoration {
+                x: self.margin_x,
+                y: top_px + line.line_height_px + (line.space_after * 0.5),
+                width: self.content_w,
+                height: (1.0 * self.scale).max(1.0),
+                kind: FillKind::Rule,
+            });
+        }
+        self.page.lines.push(PositionedLine {
+            clusters: line.clusters,
+            top_px,
+            baseline_px,
+            line_height_px: line.line_height_px,
+            x_offset_px: line.x_offset_px,
+            block_index: line.block_index,
+            byte_start: line.byte_start,
+            byte_end: line.byte_end,
+            inline_offset: line.inline_offset,
+            is_heading: line.is_heading,
+            glyphs: line.glyphs,
+        });
+        self.cursor_y += line.line_height_px + line.space_after;
+    }
 }
 
-// Keep a wrapped heading with up to two following lines. Stop at an explicit
-// page break and only reserve what would actually fit on a fresh page.
-fn heading_following_height(heading: &crate::RawLine, following: &[FlowItem], height: f32) -> f32 {
+fn empty_page(page_index: usize) -> PageLayout {
+    PageLayout {
+        page_index,
+        lines: Vec::new(),
+        images: Vec::new(),
+        decorations: Vec::new(),
+    }
+}
+
+// None means we need another item before deciding the page. Stop at an
+// explicit break and never reserve more than can fit on a fresh page.
+fn heading_following_height<'a>(
+    heading: &RawLine,
+    following: impl Iterator<Item = &'a FlowItem>,
+    height: f32,
+    end_of_chunk: bool,
+) -> Option<f32> {
     let mut reserved = 0.0;
     let mut gap = heading.space_after;
     let mut body_lines = 0;
     for item in following {
         let (needed, after) = match item {
             FlowItem::Line(next) if !next.page_break_before => {
-                // All rows in a table share a block. Only the first row
-                // (including any wrapped lines) belongs to its heading.
+                // Table rows share a block, only its first row is a heading.
                 if !next.is_heading || next.block_index != heading.block_index {
                     body_lines += 1;
                 }
@@ -243,16 +246,16 @@ fn heading_following_height(heading: &crate::RawLine, following: &[FlowItem], he
                 body_lines = 2;
                 (gap + space_before + height + keep_with_next_h, 0.0)
             }
-            _ => break,
+            _ => return Some(reserved),
         };
         if heading.line_height_px + reserved + needed > height {
-            break;
+            return Some(reserved);
         }
         reserved += needed;
         if body_lines == 2 {
-            break;
+            return Some(reserved);
         }
         gap = after;
     }
-    reserved
+    end_of_chunk.then_some(reserved)
 }

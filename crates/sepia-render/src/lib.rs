@@ -712,7 +712,7 @@ impl PageRenderer {
             }
             self.draw_runs(
                 buf,
-                &line.runs,
+                &line.positioned_runs(),
                 chapter.margin_x_px + line.x_offset_px,
                 line.baseline_px,
                 width,
@@ -1589,8 +1589,8 @@ mod tests {
         assert_eq!((line.byte_start, line.byte_end), (0, 12));
         assert_eq!(icon.byte_offset, 6);
         assert!(icon.y >= line.top_px && icon.y + icon.height <= line.top_px + line.line_height_px);
-        let link = line
-            .runs
+        let runs = line.positioned_runs();
+        let link = runs
             .iter()
             .find(|r| r.color_kind == RunColorKind::Accent)
             .unwrap();
@@ -1641,40 +1641,61 @@ mod tests {
         }
     }
 
+    fn draw_first_line(
+        renderer: &mut PageRenderer,
+        chapter: &ChapterLayout,
+        change: impl FnOnce(&mut [PositionedGlyphRun]),
+    ) -> Vec<u8> {
+        let line = &chapter.pages[0].lines[0];
+        let mut runs = line.positioned_runs().into_owned();
+        change(&mut runs);
+        let (w, h) = (chapter.viewport_width_px, chapter.viewport_height_px);
+        let palette = ThemeKind::Sepia.palette();
+        let mut rgba = palette.bg.repeat(w as usize * h as usize);
+        renderer.draw_runs(
+            &mut rgba,
+            &runs,
+            chapter.margin_x_px + line.x_offset_px,
+            line.baseline_px,
+            w,
+            h,
+            palette,
+        );
+        rgba
+    }
+
     #[test]
     fn close_physical_sizes_do_not_share_a_raster() {
-        let mut chapter = sample_layout("字", TypographyConfig::default());
+        let chapter = sample_layout("字", TypographyConfig::default());
         let mut renderer = PageRenderer::default();
-        let palette = ThemeKind::Sepia.palette();
-        chapter.pages[0].lines[0].runs[0].font_size_px = 22.08;
-        renderer.render_page(&chapter, 0, palette, 1, 1);
-        chapter.pages[0].lines[0].runs[0].font_size_px = 22.0;
-        let warm = renderer.render_page(&chapter, 0, palette, 2, 2);
-        let cold = PageRenderer::default().render_page(&chapter, 0, palette, 2, 2);
+        draw_first_line(&mut renderer, &chapter, |runs| runs[0].font_size_px = 22.08);
+        let warm = draw_first_line(&mut renderer, &chapter, |runs| runs[0].font_size_px = 22.0);
+        let cold = draw_first_line(&mut PageRenderer::default(), &chapter, |runs| {
+            runs[0].font_size_px = 22.0
+        });
         assert_eq!(renderer.stats().glyph_misses, 2);
-        assert!(warm.rgba == cold.rgba);
+        assert!(warm == cold);
     }
 
     #[test]
     fn synthetic_bold_thickens_strokes_without_reusing_regular_glyphs() {
         let heading = sample_layout("第一章", TypographyConfig::default());
-        let mut regular = heading.clone();
-        for run in &mut regular.pages[0].lines[0].runs {
-            run.embolden = false;
-        }
         let mut renderer = PageRenderer::default();
         let palette = ThemeKind::Sepia.palette();
-        let plain = renderer.render_page(&regular, 0, palette, 1, 1);
+        let plain = draw_first_line(&mut renderer, &heading, |runs| {
+            for run in runs {
+                run.embolden = false;
+            }
+        });
         let bold = renderer.render_page(&heading, 0, palette, 2, 2);
-        let ink = |page: &RenderedPage| -> u64 {
-            page.rgba
-                .as_chunks::<4>()
+        let ink = |rgba: &[u8]| -> u64 {
+            rgba.as_chunks::<4>()
                 .0
                 .iter()
                 .map(|px| u64::from(palette.bg[0] - px[0]))
                 .sum()
         };
-        assert!(ink(&bold) > ink(&plain));
+        assert!(ink(&bold.rgba) > ink(&plain));
         let cold = PageRenderer::default().render_page(&heading, 0, palette, 2, 2);
         assert!(bold.rgba == cold.rgba);
     }
@@ -1684,10 +1705,8 @@ mod tests {
         let mut fonts = TypographyConfig::default();
         std::mem::swap(&mut fonts.cjk_font, &mut fonts.latin_font);
         let mut fallback = sample_layout("龘𠂔", fonts);
-        let glyphs = fallback.pages[0].lines[0]
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs);
+        let runs = fallback.pages[0].lines[0].positioned_runs();
+        let glyphs = runs.iter().flat_map(|run| &run.glyphs);
         assert_eq!(glyphs.filter(|g| g.id != 0).count(), 2);
         let primary = sample_layout("龘𠂔", TypographyConfig::default());
         fallback.pages[0].lines[0].baseline_px = primary.pages[0].lines[0].baseline_px;

@@ -118,7 +118,7 @@ fn snapshot(doc: &ChapterDoc, chunks: &[ChapterLayout]) -> u64 {
                 ]
                 .map(f32::to_bits)
                 .hash(&mut state);
-                for run in &line.runs {
+                for run in line.positioned_runs().iter() {
                     for glyph in &run.glyphs {
                         (glyph.id, glyph.x.to_bits(), glyph.y_offset.to_bits()).hash(&mut state);
                     }
@@ -216,4 +216,79 @@ fn cached_reflow_matches_fresh_layout_across_viewports_and_books() {
     compare(&doc, 0, &params);
     compare(&doc, 1, &params);
     compare(&other, 0, &params);
+}
+
+#[test]
+fn deferred_lines_retain_anchors_and_style_after_reflow_and_cache_eviction() {
+    use sepia_core::{InlineStyle, TextAlign};
+    use sepia_layout::ReflowCache;
+    use std::sync::Arc;
+
+    let text = "城南的风，吹过 Stone Bridge，来到窗前。".repeat(20);
+    let paragraph = |id| {
+        TextBlock::plain(
+            id,
+            BlockKind::Paragraph,
+            text.clone(),
+            BlockStyle {
+                align: TextAlign::Justify,
+                first_line_indent: true,
+                ..Default::default()
+            },
+        )
+    };
+    let mut changed = paragraph(2);
+    changed.spans.push(InlineSpan::Text {
+        byte_range: 0..9,
+        style: InlineStyle {
+            bold: true,
+            ..Default::default()
+        },
+    });
+    let mut link = paragraph(3);
+    link.spans.push(InlineSpan::Link {
+        target: "#note".into(),
+        byte_range: 0..9,
+        is_footnote_ref: true,
+        style: InlineStyle::default(),
+    });
+    let doc = Arc::new(ChapterDoc::new(
+        "chapter",
+        "Chapter",
+        vec![
+            paragraph(0),
+            paragraph(1),
+            changed,
+            link,
+            TextBlock::plain(
+                4,
+                BlockKind::Paragraph,
+                "أول فقرة في الفصل".into(),
+                BlockStyle::default(),
+            ),
+        ],
+    ));
+    let mut engine = engine();
+    let mut cache = ReflowCache::default();
+    let mut p = params();
+    let original = engine.layout_chapter(&doc, &p);
+    let first = cache.layout_chunk(&mut engine, &doc, 0, &p, &mut |_| None);
+    let before = snapshot(&doc, &[original]);
+    assert_eq!(snapshot(&doc, std::slice::from_ref(&first)), before);
+    assert!(
+        first
+            .pages
+            .iter()
+            .flat_map(|p| &p.lines)
+            .filter(|line| line.block_index == 3)
+            .any(|line| !line.clusters.is_empty())
+    );
+    p.viewport_width_px /= 2;
+    let narrow = cache.layout_chunk(&mut engine, &doc, 0, &p, &mut |_| None);
+    assert!(narrow.page_count() > first.page_count());
+    let expected = engine.layout_chapter(&doc, &p);
+    cache.clear();
+    drop(engine);
+    assert_eq!(snapshot(&doc, &[first]), before);
+    assert_eq!(snapshot(&doc, &[narrow]), snapshot(&doc, &[expected]));
 }

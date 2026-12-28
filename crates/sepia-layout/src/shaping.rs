@@ -5,15 +5,18 @@ mod inline;
 mod text;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use parley::{
-    Alignment, AlignmentOptions, FontFamily, GlyphRun, LineHeight, OverflowWrap,
+    Alignment, AlignmentOptions, FontFamilyName, GenericFamily, GlyphRun, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty,
 };
 use sepia_core::{
     BlockKind, BlockSpacing, ChapterDoc, ImageBlockData, InlineSpan, TextBlock, has_cjk,
 };
 
+use crate::fonts::FontNeeds;
+use crate::model::LineGlyphs;
 use crate::{
     FlowItem, LayoutEngine, LayoutParams, PositionedGlyph, PositionedGlyphRun, RawLine,
     RunColorKind,
@@ -24,29 +27,61 @@ struct Shaper<'a> {
     params: &'a LayoutParams,
     scale: f32,
     para_gap: f32,
-    cjk_stack: String,
-    latin_stack: String,
-    mono_stack: String,
+    cjk_stack: Vec<FontFamilyName<'a>>,
+    latin_stack: Vec<FontFamilyName<'a>>,
+    mono_stack: Vec<FontFamilyName<'a>>,
     force_clusters: bool,
     bullet_cache: Option<(u32, Vec<PositionedGlyphRun>)>,
-    items: Vec<FlowItem>,
+    emit: &'a mut dyn FnMut(FlowItem),
+    simple_layout: parley::Layout<RunColorKind>,
 }
 
-fn font_stack(first: &str, second: &str, fallbacks: &[String], generic: &str) -> String {
-    let mut stack = String::new();
+// Parley accepts typed family lists directly. Resolve the same list for every
+// paragraph and Latin span without formatting and reparsing a CSS declaration.
+fn font_stack<'a>(
+    first: &'a str,
+    second: &'a str,
+    fallbacks: &'a [String],
+) -> Vec<FontFamilyName<'a>> {
     let second = if first == second { "" } else { second };
-    for name in [first, second]
+    [first, second]
         .into_iter()
         .chain(fallbacks.iter().map(String::as_str))
-    {
-        if !name.is_empty() && !name.contains('"') {
-            stack.push('"');
-            stack.push_str(name);
-            stack.push_str("\", ");
+        .filter(|name| !name.is_empty())
+        .map(FontFamilyName::named)
+        .collect()
+}
+
+impl FontNeeds {
+    fn include_text(&mut self, text: &str) {
+        if (self.cjk && self.devanagari && self.symbols) || text.is_ascii() {
+            return;
+        }
+        if !self.cjk {
+            self.cjk = has_cjk(text) || text.chars().any(cjk::han);
+        }
+        // Reject unrelated text by UTF-8 leading byte before decoding every
+        // scalar in a long CJK paragraph. The ranges only trigger loading.
+        // Parley still chooses the face for each cluster.
+        let bytes = text.as_bytes();
+        if !self.devanagari
+            && (bytes.contains(&0xe0) || bytes.contains(&0xe1) || bytes.contains(&0xea))
+        {
+            self.devanagari = text
+                .chars()
+                .any(|ch| matches!(ch as u32, 0x0900..=0x097f | 0x1cd0..=0x1cff | 0xa8e0..=0xa8ff));
+        }
+        if !self.symbols && (bytes.contains(&0xf0) || bytes.contains(&0xe2)) {
+            self.symbols = text.chars().any(|ch| {
+                matches!(ch as u32, 0x2300..=0x23ff | 0x25a0..=0x27bf | 0x2b00..=0x2bff | 0x1f000..=0x1faff)
+            });
         }
     }
-    stack.push_str(generic);
-    stack
+}
+
+fn alt_label(alt: &str) -> &str {
+    // Keep fallback shaping bounded even if the alt attribute is very large.
+    &alt[..alt.floor_char_boundary(512)]
 }
 
 impl LayoutEngine {
@@ -60,7 +95,8 @@ impl LayoutEngine {
         cached: &mut [crate::reflow::Slot],
         cancelled: &dyn Fn() -> bool,
         force_clusters: bool,
-    ) -> Option<Vec<FlowItem>>
+        emit: &mut dyn FnMut(FlowItem),
+    ) -> Option<()>
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
@@ -68,34 +104,38 @@ impl LayoutEngine {
         if !self.pending_fonts.is_empty()
             || (self.system_han.is_none() && fonts.cjk_font != crate::fonts::BUNDLED_HAN)
         {
-            let (mut latin, mut cjk, mut italic, mut mono) = (false, false, false, false);
+            let mut needs = FontNeeds::default();
             for block in &doc.blocks[block_range.clone()] {
                 match &block.kind {
                     BlockKind::ThematicBreak => continue,
                     BlockKind::CodeBlock => {
-                        mono = true;
-                        if !cjk && !block.text.is_ascii() {
-                            cjk = has_cjk(&block.text) || block.text.chars().any(cjk::han);
-                        }
+                        needs.mono = true;
+                        needs.include_text(&block.text);
                     }
                     BlockKind::Image(img) => {
                         if let Some(cap) = &img.caption {
-                            latin = true;
-                            if !cjk && !cap.is_ascii() {
-                                cjk = has_cjk(cap) || cap.chars().any(cjk::han);
-                            }
+                            needs.latin = true;
+                            needs.include_text(cap);
                         }
                     }
                     _ => {
-                        latin = true;
-                        if !cjk && !block.text.is_ascii() {
-                            cjk = has_cjk(&block.text) || block.text.chars().any(cjk::han);
+                        needs.latin = true;
+                        needs.include_text(&block.text);
+                        if let BlockKind::SimpleTable { rows } = &block.kind
+                            && block.text.is_empty()
+                        {
+                            for cell in rows.iter().flatten() {
+                                needs.include_text(cell);
+                            }
                         }
                         for span in &block.spans {
                             match span {
                                 InlineSpan::Text { style, .. } | InlineSpan::Link { style, .. } => {
-                                    italic |= style.italic;
-                                    mono |= style.code;
+                                    needs.italic |= style.italic;
+                                    needs.mono |= style.code;
+                                }
+                                InlineSpan::InlineImage { alt, .. } => {
+                                    needs.include_text(alt_label(alt))
                                 }
                                 _ => {}
                             }
@@ -103,33 +143,28 @@ impl LayoutEngine {
                     }
                 }
             }
-            self.ensure_fonts(fonts, latin, cjk, italic, mono);
+            self.ensure_fonts(fonts, needs);
         }
 
         let scale = params.scale_factor.max(0.5);
         let content_w = params.content_width_px();
         let para_gap = (params.typography.paragraph_spacing * scale).round();
 
-        let han = self.system_han.as_deref().unwrap_or_default();
-        let system = font_stack(han, "", &[], "system-ui, sans-serif");
-        let cjk_stack = font_stack(
-            &fonts.cjk_font,
-            &fonts.latin_font,
-            &fonts.fallback_fonts,
-            &system,
-        );
-        let latin_stack = font_stack(
-            &fonts.latin_font,
-            &fonts.cjk_font,
-            &fonts.fallback_fonts,
-            "system-ui, sans-serif",
-        );
-        let mono_stack = font_stack(
-            &fonts.mono_font,
-            "",
-            &[],
-            &format!("monospace, {cjk_stack}"),
-        );
+        let system = [
+            FontFamilyName::Generic(GenericFamily::SystemUi),
+            FontFamilyName::Generic(GenericFamily::SansSerif),
+        ];
+        let mut cjk_stack = font_stack(&fonts.cjk_font, &fonts.latin_font, &fonts.fallback_fonts);
+        let han = self.system_han.clone();
+        if let Some(family) = han.as_deref() {
+            cjk_stack.push(FontFamilyName::named(family));
+        }
+        cjk_stack.extend_from_slice(&system);
+        let mut latin_stack = font_stack(&fonts.latin_font, &fonts.cjk_font, &fonts.fallback_fonts);
+        latin_stack.extend_from_slice(&system);
+        let mut mono_stack = font_stack(&fonts.mono_font, "", &[]);
+        mono_stack.push(FontFamilyName::Generic(GenericFamily::Monospace));
+        mono_stack.extend_from_slice(&cjk_stack);
 
         let mut shaper = Shaper {
             engine: self,
@@ -141,9 +176,13 @@ impl LayoutEngine {
             mono_stack,
             force_clusters,
             bullet_cache: None,
-            items: Vec::new(),
+            simple_layout: parley::Layout::default(),
+            emit,
         };
 
+        let mut scratch = parley::Layout::default();
+        let mut paragraphs = HashMap::new();
+        let start = block_range.start;
         for (local, i) in block_range.enumerate() {
             if cancelled() {
                 return None;
@@ -151,7 +190,7 @@ impl LayoutEngine {
             let block = &doc.blocks[i];
             match &block.kind {
                 BlockKind::ThematicBreak => {
-                    shaper.items.push(FlowItem::Rule {
+                    (shaper.emit)(FlowItem::Rule {
                         height_px: (20.0 * scale).round(),
                         thickness_px: (1.5 * scale).max(1.0),
                         width_px: (content_w * 0.36).clamp(60.0, content_w),
@@ -163,10 +202,33 @@ impl LayoutEngine {
 
                 BlockKind::Image(img) => shaper.shape_image(block, img, i > 0, image_sizer),
                 BlockKind::SimpleTable { rows } => shaper.shape_table(block, rows, i > 0),
-                _ => shaper.shape_text(doc, i, image_sizer, cached.get_mut(local)),
+                _ => {
+                    // Identical paragraphs may share shaping, never source coordinates.
+                    // Exclude fragments: the final ideograph pair uses a different rule
+                    // when the semantic paragraph continues in the next block.
+                    let slot = if local < cached.len()
+                        && matches!(block.kind, BlockKind::Paragraph)
+                        && block.base_byte_offset == 0
+                        && !doc
+                            .blocks
+                            .get(i + 1)
+                            .is_some_and(|b| b.block_index == block.block_index)
+                    {
+                        let owner = *paragraphs.entry(block.text.as_str()).or_insert(local);
+                        let first = &doc.blocks[start + owner];
+                        if first.style == block.style && first.spans == block.spans {
+                            owner
+                        } else {
+                            local
+                        }
+                    } else {
+                        local
+                    };
+                    shaper.shape_text(doc, i, image_sizer, cached.get_mut(slot), &mut scratch);
+                }
             }
         }
-        Some(shaper.items)
+        Some(())
     }
 }
 
@@ -206,7 +268,7 @@ impl Shaper<'_> {
         let img_x = margin_x + ((content_w - disp_w) * 0.5).max(0.0);
         let has_caption = caption_lines.as_ref().is_some_and(|ls| !ls.is_empty());
 
-        self.items.push(FlowItem::Image {
+        (self.emit)(FlowItem::Image {
             block_index: block.block_index,
             x: img_x,
             width: disp_w,
@@ -228,7 +290,7 @@ impl Shaper<'_> {
                 if ci + 1 == cap_count {
                     line.space_after = spacing_px(block.style.margin_bottom, para_gap, true);
                 }
-                self.items.push(FlowItem::Line(line));
+                (self.emit)(FlowItem::Line(line));
             }
         }
     }
@@ -281,7 +343,7 @@ impl Shaper<'_> {
                 }
             }
             for line in shaped {
-                self.items.push(FlowItem::Line(line));
+                (self.emit)(FlowItem::Line(line));
             }
         }
     }
@@ -298,8 +360,8 @@ impl Shaper<'_> {
         base_byte_offset: u32,
     ) -> Vec<RawLine> {
         let scale = self.scale;
-        let cjk_stack = self.cjk_stack.as_str();
-        let latin_stack = self.latin_stack.as_str();
+        let cjk_stack = self.cjk_stack.as_slice();
+        let latin_stack = self.latin_stack.as_slice();
         let family = if has_cjk(text) {
             cjk_stack
         } else {
@@ -309,9 +371,7 @@ impl Shaper<'_> {
             self.engine
                 .layout_cx
                 .ranged_builder(&mut self.engine.font_cx, text, scale, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            Cow::Borrowed(family),
-        )));
+        builder.push_default(family);
         builder.push_default(StyleProperty::FontSize(font_size));
         builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
             1.45,
@@ -319,7 +379,8 @@ impl Shaper<'_> {
         builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
         builder.push_default(StyleProperty::Brush(brush));
 
-        let mut layout = builder.build(text);
+        let layout = &mut self.simple_layout;
+        builder.build_into(layout, text);
         layout.set_alignment(alignment, AlignmentOptions::default());
         layout.break_all_lines(Some(avail_width));
 
@@ -329,11 +390,14 @@ impl Shaper<'_> {
             let text_range = line.text_range();
             let baseline_in_line = metrics.baseline - metrics.block_min_coord;
             let mut runs = Vec::new();
-            for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(glyph_run) = item
-                    && let Some(run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
-                {
-                    runs.push(run);
+            if !self.force_clusters {
+                runs.reserve_exact(line.len());
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(glyph_run) = item
+                        && let Some(run) = positioned_run(&glyph_run, metrics.baseline, 0.0)
+                    {
+                        runs.push(run);
+                    }
                 }
             }
             out.push(RawLine {
@@ -358,7 +422,7 @@ impl Shaper<'_> {
                 table_divider_after: false,
                 decorations: Vec::new(),
                 images: Vec::new(),
-                runs,
+                glyphs: LineGlyphs::Positioned(runs),
             });
         }
         out
@@ -374,8 +438,7 @@ impl Shaper<'_> {
         if alt.is_empty() {
             return Vec::new();
         }
-        // Keep fallback shaping bounded even if the alt attribute is very large.
-        let label = &alt[..alt.floor_char_boundary(512)];
+        let label = alt_label(alt);
         let label_size = (font_size * 0.8).min(rect.height / (1.45 * scale));
         let lines = self.shape_simple_lines(
             label,
@@ -388,16 +451,20 @@ impl Shaper<'_> {
         );
         let mut runs = Vec::new();
         let mut top = 0.0;
-        for mut line in lines {
+        for line in lines {
             if top > 0.0 && top + line.line_height_px > rect.height {
                 break;
             }
-            for run in &mut line.runs {
+            let mut label_runs = match line.glyphs {
+                LineGlyphs::Positioned(runs) => runs,
+                LineGlyphs::Deferred(source) => source.positioned_runs(),
+            };
+            for run in &mut label_runs {
                 for glyph in &mut run.glyphs {
                     glyph.y_offset += top + line.baseline_in_line;
                 }
             }
-            runs.extend(line.runs);
+            runs.extend(label_runs);
             top += line.line_height_px;
         }
         runs
@@ -413,8 +480,8 @@ impl Shaper<'_> {
             }
         }
         let scale = self.scale;
-        let cjk_stack = self.cjk_stack.as_str();
-        let latin_stack = self.latin_stack.as_str();
+        let cjk_stack = self.cjk_stack.as_slice();
+        let latin_stack = self.latin_stack.as_slice();
         let family = if marker == "•" {
             cjk_stack
         } else {
@@ -424,12 +491,11 @@ impl Shaper<'_> {
             self.engine
                 .layout_cx
                 .ranged_builder(&mut self.engine.font_cx, marker, scale, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
-            Cow::Borrowed(family),
-        )));
+        builder.push_default(family);
         builder.push_default(StyleProperty::FontSize(font_size * 0.92));
         builder.push_default(StyleProperty::Brush(RunColorKind::Muted));
-        let mut layout = builder.build(marker);
+        let layout = &mut self.simple_layout;
+        builder.build_into(layout, marker);
         layout.break_all_lines(None);
 
         let mut runs = Vec::new();
