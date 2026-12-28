@@ -316,8 +316,9 @@ fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let original: BTreeMap<String, i32> = (0..8).map(|i| (format!("field{i}"), 0)).collect();
-    fs::write(&path, "other_version = 27\n").unwrap();
-    let gate = Barrier::new(original.len());
+    let lock = fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let gate = Barrier::new(original.len() + 1);
     std::thread::scope(|s| {
         for field in original.keys() {
             s.spawn(|| {
@@ -327,6 +328,11 @@ fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
                 config::save(&path, &original, &edit).unwrap();
             });
         }
+        // A ninth writer is still flushing its settings on a busy volume.
+        gate.wait();
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&path, "other_version = 27\n").unwrap();
+        drop(lock);
     });
     let all: BTreeMap<String, i32> = config::read(&path).unwrap();
     for key in original.keys() {

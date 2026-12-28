@@ -1,3 +1,4 @@
+pub mod atomic_file;
 pub mod document;
 pub mod progress;
 pub mod source;
