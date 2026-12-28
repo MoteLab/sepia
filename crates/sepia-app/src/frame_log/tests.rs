@@ -77,8 +77,8 @@ fn ignored_turns_do_not_allocate_inputs_and_queued_turns_keep_their_start() {
     app.turn_page(1);
     app.frame_log.as_mut().unwrap().frame = Duration::from_millis(200);
     app.session.page_count = 2;
-    let (delta, trace) = app.session.next_queued_turn().unwrap();
-    app.apply_turn(delta, trace);
+    let (delta, at, trace) = app.session.next_queued_turn().unwrap();
+    app.apply_turn(delta, at, trace);
     let log = app.frame_log.as_ref().unwrap();
     assert_eq!(log.inputs, 1);
     assert_eq!(
@@ -105,7 +105,11 @@ fn replacing_or_hiding_an_undrawn_page_cancels_it_immediately() {
     assert!(app.frame_log.as_ref().unwrap().accepted.is_some());
     let empty = tempfile::tempdir().unwrap();
     app.open_epub_file(&empty.path().join("missing.epub"));
-    assert!(app.status_error.is_some());
+    crate::app::tests::complete_open(&mut app);
+    // A failed open leaves the active book and its pending paint intact.
+    assert!(app.page_bitmap.is_some());
+    assert!(app.frame_log.as_ref().unwrap().accepted.is_some());
+    app.switch_sample(2);
     assert!(app.frame_log.as_ref().unwrap().accepted.is_none());
     let records = capture.lock().unwrap();
     assert_eq!(records.len(), 2);

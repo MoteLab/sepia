@@ -25,7 +25,8 @@ fn input_to_paint() {
     assert!(app.frame_log.is_some(), "set SEPIA_FRAME_LOG=1");
     let wakes = attach_worker(&mut app);
     let mut ctx = Context::new(Theme::light());
-    let mut surface = Offscreen::new(1040.0, 760.0, 1.0).unwrap();
+    let mut surface =
+        Offscreen::with_fonts(1040.0, 760.0, 1.0, &crate::app::interface_fonts()).unwrap();
 
     let frame = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| {
         ctx.frame(surface, app);
@@ -111,7 +112,8 @@ fn v04_hit_miss_and_reflow() {
         app.settings.motion = false;
         let wakes = attach_worker(&mut app);
         let mut ctx = Context::new(Theme::light());
-        let mut surface = Offscreen::new(log_w, log_h, scale).unwrap();
+        let mut surface =
+            Offscreen::with_fonts(log_w, log_h, scale, &crate::app::interface_fonts()).unwrap();
 
         let drive = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| {
             ctx.frame(surface, app);

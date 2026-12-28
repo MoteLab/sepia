@@ -58,11 +58,17 @@ pub(crate) struct SettingsView {
     shown: f32,
     section: Section,
     pub query: String,
-    // Kept across native title-bar changes, which create a new CPUI surface.
     scroll_offset: f32,
 }
 
 impl SettingsView {
+    pub(super) fn open_typography(&mut self) {
+        self.open = true;
+        self.section = Section::Typography;
+        self.query.clear();
+        self.scroll_offset = 0.;
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.open || self.shown > 0.0
     }
@@ -99,14 +105,18 @@ impl SettingsView {
         ui.column()
             .w(width)
             .h_fill()
-            .pt(12)
-            .px(8)
-            .gap(8)
+            .pt(16)
+            .px(12)
+            .gap(16)
             .bg(theme.secondary)
             .children(|ui| {
                 self.search(ui);
                 let nav = Theme {
                     radius_sm: 8.0,
+                    row_height: 36.,
+                    muted: theme
+                        .surface
+                        .mix(theme.accent, if theme.is_dark() { 0.2 } else { 0.12 }),
                     muted_foreground: theme.foreground,
                     ..theme
                 };
@@ -345,10 +355,7 @@ impl SepiaApp {
                     } else {
                         "搜索结果"
                     };
-                    ui.text("设置").muted();
-                    let muted = ui.theme().muted_foreground;
-                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
-                    ui.text(heading).truncate();
+                    ui.text(heading).text_size(19).font_semibold().truncate();
                     ui.spacer();
                 }
                 icon_control(ui, "关闭设置", IconName::Close).clicked()
@@ -401,7 +408,7 @@ impl SepiaApp {
         let columns = if width < 360.0 { 2 } else { 4 };
         let theme = ui.theme();
         let tile_w = ((width - (columns as f32 + 1.0) * GROUP_INSET) / columns as f32).floor();
-        let thumb_h = (tile_w * 0.625).round();
+        let thumb_h = (tile_w * 0.60).round().clamp(50., 78.);
         ui.column().w_fill().children(|ui| {
             ui.row().w_fill().h(HEADING_H).gap(8).children(|ui| {
                 ui.text("阅读主题").text_sm().muted();
@@ -483,7 +490,7 @@ impl SepiaApp {
                     &mut self.settings.system_title_bar,
                     defaults.system_title_bar,
                 ) {
-                    self.change_title_bar(ui);
+                    ui.set_decorations(self.settings.system_title_bar);
                 }
             }
             Contents => {
@@ -634,14 +641,12 @@ impl Setting {
     fn description(self) -> Option<&'static str> {
         match self {
             Self::Zoom => Some("同时缩放界面和正文"),
-            Self::StatusBar => Some("显示页码或滚动进度，多章节书籍还可显示章节号和总进度"),
-            Self::Motion => Some("打开或关闭设置、切换目录和控件时播放过渡动画"),
-            Self::TitleBar => Some("由系统绘制标题栏和窗口边框"),
+            Self::StatusBar => Some("显示页码、章节和阅读进度"),
+            Self::Motion => None,
+            Self::TitleBar => Some("使用系统窗口边框与按钮"),
             Self::Contents => Some("目录与正文并排时会重新分页"),
-            Self::LineWidth => Some("每栏最多约 42 个全角字，关闭后使用全宽"),
-            Self::Subpixel => {
-                Some("默认灰度；LCD RGB/BGR 仅建议在 100%–125% LCD 屏 1:1 像素下试验")
-            }
+            Self::LineWidth => Some("每行约 42 个全角字，关闭后使用全宽"),
+            Self::Subpixel => Some("LCD 模式建议在 100%–125% 缩放、像素一一对应时使用"),
             _ => None,
         }
     }
@@ -650,6 +655,8 @@ impl Setting {
         self.label().contains(query)
             || self.description().is_some_and(|hint| hint.contains(query))
             || match self {
+                Self::Motion => "过渡动画".contains(query),
+                Self::StatusBar => "滚动进度 总进度".contains(query),
                 Self::Mode => ReadingMode::CHOICES
                     .iter()
                     .any(|(_, name)| name.contains(query)),

@@ -66,6 +66,7 @@ struct Band {
     rows: u32,
     start: usize,
     pixels: Arc<[u8]>,
+    missing_glyphs: bool,
 }
 
 impl Band {
@@ -110,6 +111,10 @@ impl PageView {
         (self.width, self.height)
     }
 
+    pub fn missing_glyphs(&self) -> bool {
+        self.bands.iter().any(|band| band.missing_glyphs)
+    }
+
     fn push(&mut self, page: RenderedPage, x: u32, y: u32, first: u32, rows: u32) {
         let stride = page.width as usize * 4;
         let start = first as usize * stride;
@@ -132,6 +137,7 @@ impl PageView {
             rows,
             start,
             pixels,
+            missing_glyphs: page.missing_glyphs,
         });
     }
 
@@ -182,6 +188,7 @@ impl PageView {
                 rows: bottom - top,
                 start: 0,
                 pixels: rule.into(),
+                missing_glyphs: false,
             });
         }
         view.render_elapsed_us += start.elapsed().as_micros() as u64;
@@ -423,6 +430,7 @@ impl ScrollMap {
                     rgba: band.pixels.clone(),
                     from_cache: true,
                     render_elapsed_us: 0,
+                    missing_glyphs: band.missing_glyphs,
                 },
                 None => page(index)?,
             };

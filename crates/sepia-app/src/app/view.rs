@@ -18,9 +18,8 @@ use cpui::{
 use sepia_core::ThemeKind;
 
 use super::{Accuracy, SepiaApp, settings::TocLayout};
-use crate::frame_log::Action;
 use crate::presentation::ReadingMode;
-use crate::session::PageTarget;
+use crate::session::{PageTarget, Turn};
 
 const INSET: f32 = 6.0;
 pub(super) const PAGE: u32 = 1;
@@ -90,6 +89,13 @@ pub(super) fn fit_initial_window(ui: &mut Ui<'_>, requested: (f32, f32)) {
 
 impl SepiaApp {
     pub(super) fn draw(&mut self, ui: &mut Ui<'_>) {
+        if let Some(log) = &mut self.frame_log {
+            log.begin(ui);
+        }
+        if self.opening.is_some() && self.poll_open(ui.waker()) {
+            ui.set_title(self.window_title());
+        }
+        self.poll_settings();
         self.windows.observe(ui);
         // The reader follows the displayed bitmap until a repaint arrives.
         // The shelf has no page to wait for, even when returning from a book.
@@ -131,7 +137,21 @@ impl SepiaApp {
         if current != kind || self.settings.motion != motion {
             apply_theme(ui, current, self.settings.motion);
         }
-        if shelf || self.shelf.is_some() {
+        if self.opening.is_some() && (shelf || self.page_bitmap.is_some()) {
+            ui.overlay(Place::Fill).center().children(|ui| {
+                let line = ui.theme().border;
+                ui.row()
+                    .bg_surface()
+                    .border(1, line)
+                    .rounded_lg()
+                    .px(18)
+                    .py(10)
+                    .children(|ui| {
+                        ui.text("正在打开…").muted();
+                    });
+            });
+        }
+        if shelf || self.shelf.is_some() || !self.has_book() {
             return;
         }
         // A toolbar action in this pass can replace the book after the
@@ -254,19 +274,16 @@ impl SepiaApp {
         }
         if let Some(path) = open.as_deref() {
             self.open_epub_file(path);
-            ui.set_title(self.window_title());
+            ui.waker().wake();
         }
     }
 
     fn draw_reader(&mut self, ui: &mut Ui<'_>) {
-        if let Some(log) = &mut self.frame_log {
-            log.begin(ui);
-        }
         self.poll_calculation();
-        let shortcuts = self.note.is_none() && !self.settings_view.visible();
+        let shortcuts = self.note.is_none() && !self.settings_view.visible() && self.has_book();
         if shortcuts && ui.key_pressed(Key::Escape) {
             self.show_toc = false;
-            self.search = None;
+            ui.clear_focus();
             self.selection = None;
             self.regions.highlights.clear();
         }
@@ -276,14 +293,11 @@ impl SepiaApp {
         if shortcuts && ui.shortcut_pressed(Shortcut::command('d')) && self.can_bookmark() {
             self.open_marks(true);
         }
-        if shortcuts && self.search.is_none() {
+        if shortcuts && (!self.show_toc || self.search.is_none()) {
             self.reader_keys(ui);
         }
         self.reader_window(ui);
         self.note_popup(ui);
-        if !self.show_toc {
-            self.search = None;
-        }
     }
 
     fn reader_keys(&mut self, ui: &mut Ui<'_>) {
@@ -322,37 +336,29 @@ impl SepiaApp {
             Key::WordLeft,
             Key::WordRight,
         ];
-        if let Some(key) = navigation.into_iter().find(|&key| ui.key_pressed(key)) {
-            ui.clear_focus();
+        // Winit can deliver several taps, including reversals, in one frame.
+        let mut used = false;
+        for &key in &ui.input().keys {
+            if !navigation.contains(&key) || !ui.key_pressed(key) {
+                continue;
+            }
+            used = true;
             match key {
-                Key::Home if self.session.page_count > 0 && self.session.chunk_index == 0 => {
-                    self.session.set_page(0, 1);
-                    self.schedule(Action::Jump);
-                }
-                Key::Home => {
-                    self.jump_to_chapter(self.session.spine_index, None, PageTarget::START)
-                }
-                Key::End => {
-                    self.jump_to_chapter(self.session.spine_index, None, PageTarget::LastPage)
-                }
-                Key::WordLeft => {
-                    if self.session.spine_index > 0 {
-                        self.jump_to_chapter(self.session.spine_index - 1, None, PageTarget::START);
-                    }
-                }
-                Key::WordRight => {
-                    if self.session.spine_index + 1 < self.active_entry().book.spine().len() {
-                        self.jump_to_chapter(self.session.spine_index + 1, None, PageTarget::START);
-                    }
-                }
-                Key::Up | Key::Down if self.session.scroll.is_some() => {
+                Key::Home => self.relative_turn(Turn::ChapterStart(0)),
+                Key::End => self.relative_turn(Turn::ChapterEnd),
+                Key::WordLeft => self.relative_turn(Turn::ChapterStart(-1)),
+                Key::WordRight => self.relative_turn(Turn::ChapterStart(1)),
+                Key::Up | Key::Down if self.settings.mode == ReadingMode::Scroll => {
                     let line = self.settings.typography.font_size
                         * self.settings.typography.line_height_ratio;
-                    self.scroll_by(if key == Key::Up { -line } else { line });
+                    self.relative_turn(Turn::Line(if key == Key::Up { -line } else { line }));
                 }
                 Key::Left | Key::PageUp | Key::Up => self.turn_page(-1),
                 _ => self.turn_page(1),
             }
+        }
+        if used {
+            ui.clear_focus();
         }
     }
 
@@ -377,11 +383,24 @@ impl SepiaApp {
         let page_top = INSET + toolbar_h;
         let page_h = (height - page_top - footer_h).max(1.0);
         let panel_h = toolbar_h + page_h;
-        let buttons_w = self.contents_toggle(ui, toolbar_h);
+        let buttons_w = if self.has_book() {
+            self.contents_toggle(ui, toolbar_h)
+        } else {
+            8.
+        };
         let inner_w = (width - 2.0 * INSET).max(1.0);
         let sidebar_w = contents::panel_width(inner_w);
         let drawer_travel = sidebar_w + INSET;
         let visible = transition(ui, "contents", self.show_toc, drawer_travel);
+        if !self.show_toc {
+            // A closing drawer must show its own rows until the last frame.
+            // Stop background work immediately and keep only the visible list.
+            if visible <= 0. {
+                self.search = None;
+            } else if let Some(search) = &mut self.search {
+                search.cancel();
+            }
+        }
         let paper = Rect::new(INSET, page_top, inner_w, page_h);
         let scale = ui.scale_factor();
         let origin = self.position_page(paper, scale, drawer_travel, visible);
@@ -421,7 +440,16 @@ impl SepiaApp {
                         .top(0)
                         .size(inner_w, toolbar_h)
                         .when(!self.settings.system_title_bar, |row| row.drag_window())
-                        .children(|_| {});
+                        .children(|ui| {
+                            ui.row()
+                                .absolute()
+                                .left(12.)
+                                .right(12.)
+                                .bottom(0.)
+                                .h(1.)
+                                .bg(theme.border)
+                                .children(|_| {});
+                        });
                 });
             // Disable interactions during exit without CPUI dimming the icons
             // on top of the transition's own opacity.
@@ -522,8 +550,10 @@ impl SepiaApp {
                 if toggle.clicked() || ui.shortcut_pressed(contents_shortcut()) {
                     release_pointer_focus(ui);
                     self.show_toc = !self.show_toc;
-                    self.marks = None;
-                    self.search = None;
+                    if self.show_toc {
+                        self.marks = None;
+                        self.search = None;
+                    }
                 } else if (toggle.hovered() || toggle.focused())
                     && ui.input().keys.contains(&Key::Escape)
                 {
@@ -560,6 +590,13 @@ impl SepiaApp {
                         }
                         start += step;
                     }
+                    if !self.has_book() {
+                        if toolbar_button(ui, "打开书籍", IconName::FolderOpen) {
+                            contents::choose_book(ui);
+                        }
+                        start += step;
+                        return;
+                    }
                     if toolbar_button(ui, "搜索本书", IconName::Search) {
                         self.open_find();
                     }
@@ -571,6 +608,13 @@ impl SepiaApp {
                         start += step;
                     }
                 });
+        }
+        let missing = self
+            .page_bitmap
+            .as_ref()
+            .is_some_and(|page| page.missing_glyphs());
+        if missing {
+            start += step;
         }
         let width = (total - start).max(0.);
         let available = (width - inset).max(0.0);
@@ -587,21 +631,47 @@ impl SepiaApp {
                 .measure(font.weight(FontWeight::SEMIBOLD), title)
                 .ceil()
                 + 16.0;
-            if self.chapter_title != *title && !self.chapter_title.is_empty() {
+            if available >= 540. * theme.text_scale
+                && self.chapter_title != *title
+                && !self.chapter_title.is_empty()
+            {
                 natural += 20.0 + fonts.measure(font, &self.chapter_title).ceil();
             }
             natural.min(40.0 * theme.font_size)
         };
+        let caption = available.min(label_width);
+        let center = (total - caption) * 0.5;
+        let left = center.clamp(start, start + (available - caption));
         ui.row()
             .absolute()
-            .left(INSET + start)
+            .left(INSET + left)
             .top(INSET)
             .h(height)
             .gap(4)
-            .w(available.min(label_width))
+            .w(caption)
             .overflow_hidden()
             .when(!focused, |row| row.opacity(0.7))
-            .children(|ui| self.book_title(ui, available));
+            .children(|ui| ui.key("book-title", |ui| self.book_title(ui, available)));
+        if missing {
+            let warning = Theme {
+                foreground: ui.theme().accent,
+                ..ui.theme()
+            };
+            ui.row()
+                .absolute()
+                .left(INSET + start - step)
+                .top(INSET)
+                .h(height)
+                .children(|ui| {
+                    ui.with_theme(warning, |ui| {
+                        if icon_control(ui, "本页有缺字，选择后备字体", IconName::Warning).clicked()
+                        {
+                            ui.clear_focus();
+                            self.settings_view.open_typography();
+                        }
+                    });
+                });
+        }
         if !self.settings.system_title_bar {
             ui.row()
                 .absolute()
@@ -645,7 +715,7 @@ impl SepiaApp {
             }
         }
         if width >= 170.0 * scale && (!self.is_sample_mode || width >= 410.0 * scale) {
-            ui.row().w_fill().px(8).gap(4).children(|ui| {
+            ui.row().w_fill().px(8).gap(8).children(|ui| {
                 let title = &self.active_entry().book.metadata().title;
                 let chapter =
                     !compact && !self.chapter_title.is_empty() && self.chapter_title != *title;
@@ -654,8 +724,8 @@ impl SepiaApp {
                     .truncate()
                     .when(!chapter, |label| label.w_fill());
                 if chapter {
-                    let muted = ui.theme().muted_foreground;
-                    ui.icon(IconName::ChevronRight).size(12).text_color(muted);
+                    let line = ui.theme().border_strong;
+                    ui.column().w(1).h(12).bg(line).children(|_| {});
                     ui.text(&self.chapter_title).muted().truncate();
                 }
             });
@@ -692,7 +762,31 @@ impl SepiaApp {
                     .size(width, height)
                     .center()
                     .children(|ui| {
-                        if let Some(error) = &self.status_error {
+                        if self.failed_path.is_some() {
+                            let retry = ui
+                                .column()
+                                .w_fill()
+                                .px(24)
+                                .items_center()
+                                .gap(10)
+                                .children(|ui| {
+                                    ui.icon(IconName::FileOpen).size(28);
+                                    ui.text("无法打开这本书").text_size(18).font_semibold();
+                                    if let Some(error) = &self.status_error {
+                                        ui.text(error).muted().line_clamp(2);
+                                    }
+                                    ui.row().gap(8).children(|ui| {
+                                        let retry = ui.button("重试").outline().clicked();
+                                        if ui.button("选择其他书籍").primary().clicked() {
+                                            contents::choose_book(ui);
+                                        }
+                                        retry
+                                    })
+                                });
+                            if retry && let Some(path) = self.failed_path.take() {
+                                self.open_epub_file(&path);
+                            }
+                        } else if let Some(error) = &self.status_error {
                             ui.text(error).muted();
                         } else if self.page_bitmap.is_some() {
                             ui.custom_area(PAGE, width, height)
@@ -714,7 +808,12 @@ impl SepiaApp {
                                 }
                             }
                         } else {
-                            ui.text("正在排版渲染中…").muted();
+                            ui.text(if self.opening.is_some() {
+                                "正在打开…"
+                            } else {
+                                "正在排版…"
+                            })
+                            .muted();
                         }
                     });
                 let paper = ui.theme().surface;
@@ -785,6 +884,9 @@ impl SepiaApp {
         opacity: f32,
         enabled: bool,
     ) {
+        if !self.has_book() && !self.progress_error() {
+            return;
+        }
         let width = ui.window_size().0;
         let compact = width < 560.0 * ui.theme().text_scale;
         // A full-width row would join the drawer's damage at the bottom
@@ -796,7 +898,7 @@ impl SepiaApp {
             .h(bar.h)
             .max_w(bar.w)
             .pl(4)
-            .gap(6)
+            .gap(if compact { 4 } else { 9 })
             .opacity(opacity)
             .disabled(!enabled)
             .children(|ui| self.page_progress(ui, mode, compact));
@@ -814,17 +916,32 @@ impl SepiaApp {
 
     fn page_progress(&mut self, ui: &mut Ui<'_>, mode: ReadingMode, compact: bool) {
         if self.progress_error() {
-            let message = if self.restore_failed {
+            let changed = self.restore_failed && self.library.is_some();
+            let message = if changed {
+                super::library::SOURCE_CHANGED
+            } else if let Some(error) = self.close_error {
+                error
+            } else if self.restore_failed {
                 "无法读取进度"
             } else {
                 "阅读进度未保存"
             };
             ui.text(message).text_sm().muted().truncate();
-            if ui.button("重试").small().clicked() {
-                self.retry_progress();
+            if ui
+                .button(if changed { "重新打开" } else { "重试" })
+                .small()
+                .clicked()
+            {
+                if changed {
+                    self.retry_progress();
+                    ui.waker().wake();
+                } else if self.close_error.is_some() {
+                    ui.request_close();
+                } else {
+                    self.retry_progress();
+                }
             }
-            if self.close_failed && ui.button("仍然退出").small().ghost().clicked() {
-                self.save_settings();
+            if self.close_error.is_some() && ui.button("仍然退出").small().ghost().clicked() {
                 ui.close_window();
             }
             return;
@@ -874,9 +991,24 @@ impl SepiaApp {
                 ""
             };
             if !compact {
-                ui.text(format_args!("章节 {}/{}", session.spine_index + 1, total))
-                    .text_sm()
-                    .muted();
+                ui.text(format_args!(
+                    "第 {} / {} 章",
+                    session.spine_index + 1,
+                    total
+                ))
+                .text_sm()
+                .muted();
+            }
+            if !compact && ui.window_size().0 > 680. * ui.theme().text_scale {
+                let track = ui.theme().border_strong;
+                let ink = ui.theme().accent;
+                ui.canvas(96., 10.).pointer_events_none().paint(|p| {
+                    p.rounded(Rect::new(0., 3.5, 96., 3.), 1.5, track);
+                    let filled = progress * 0.96;
+                    if filled > 0. {
+                        p.rounded(Rect::new(0., 3.5, filled.max(2.), 3.), 1.5, ink);
+                    }
+                });
             }
             ui.text(format_args!("{estimate}{progress:.1}%"))
                 .text_sm()

@@ -154,6 +154,8 @@ pub struct RenderedPage {
     pub rgba: Arc<[u8]>,
     pub render_elapsed_us: u64,
     pub from_cache: bool,
+    /// At least one run contains the font's missing-glyph marker.
+    pub missing_glyphs: bool,
 }
 
 struct CachedPageEntry {
@@ -654,10 +656,12 @@ impl PageRenderer {
             alloc_bg_arc(byte_len, palette.bg)
         };
 
-        if let Some(page) = chapter.pages.get(page_index) {
+        let missing_glyphs = if let Some(page) = chapter.pages.get(page_index) {
             let buf = Arc::get_mut(&mut rgba).expect("unique page buffer");
-            self.rasterize_page_into(buf, page, chapter, palette, &mut resource_loader, cancelled)?;
-        }
+            self.rasterize_page_into(buf, page, chapter, palette, &mut resource_loader, cancelled)?
+        } else {
+            false
+        };
 
         if cancelled() {
             return None;
@@ -668,6 +672,7 @@ impl PageRenderer {
             rgba,
             render_elapsed_us: started.elapsed().as_micros() as u64,
             from_cache: false,
+            missing_glyphs,
         };
         self.page_cache.insert(key, rendered.clone(), prefetch);
         Some(rendered)
@@ -681,7 +686,7 @@ impl PageRenderer {
         palette: ThemePalette,
         resource_loader: &mut Option<ResourceLoader<'_>>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let (width, height) = (
             chapter.viewport_width_px.max(1),
             chapter.viewport_height_px.max(1),
@@ -706,13 +711,18 @@ impl PageRenderer {
         }
 
         // 3. Text glyph runs.
+        let mut missing_glyphs = false;
         for line in &page.lines {
             if cancelled() {
                 return None;
             }
+            let runs = line.positioned_runs();
+            missing_glyphs |= runs
+                .iter()
+                .any(|run| run.glyphs.iter().any(|glyph| glyph.id == 0));
             self.draw_runs(
                 buf,
-                &line.positioned_runs(),
+                &runs,
                 chapter.margin_x_px + line.x_offset_px,
                 line.baseline_px,
                 width,
@@ -731,7 +741,7 @@ impl PageRenderer {
                 fill_rect_alpha(buf, width, height, deco, color);
             }
         }
-        Some(())
+        Some(missing_glyphs)
     }
 
     #[allow(clippy::too_many_arguments)]

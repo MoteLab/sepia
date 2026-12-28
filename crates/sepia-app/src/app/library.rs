@@ -1,5 +1,6 @@
 //! Reading actions stay ordered within each window. A quick lookup can update
 //! the first frame, but writes wait for full identity verification.
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,15 +11,43 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use sepia_core::{BookFile, BookId, BookMetadata, BookSource, ReadingAnchor};
 use sepia_epub::EpubBook;
 use sepia_storage::{Bookmark, ShelfBook, Thumbnail};
-use sepia_storage::{Library, LibraryId, Probe, interaction_time};
+use sepia_storage::{Library, LibraryId, Probe, Verified};
 
 use super::{BookEntry, SepiaApp};
 use crate::frame_log::Action;
 use crate::session::ReadingSession;
 
+pub(super) const SOURCE_CHANGED: &str = "文件已变更，进度未保存";
+
+enum Source {
+    Open(Probe),
+    Checked(Verified),
+    Changed,
+}
+
+impl Source {
+    fn verify(&mut self) -> std::io::Result<()> {
+        if let Self::Open(probe) = self {
+            *self = match probe.verify() {
+                Ok(file) => Self::Checked(file),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    Self::Changed
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(())
+    }
+}
+
 struct Opening {
     id: BookId,
-    probe: Probe,
+    source: Source,
     meta: BookMetadata,
     chapters: usize,
 }
@@ -56,10 +85,19 @@ enum Command {
     Queue(Job),
     Retry,
     Flush(Sender<bool>),
+    Stop,
+}
+
+#[derive(PartialEq, Eq)]
+enum Identity {
+    Preview,
+    Verified,
+    Changed,
 }
 
 struct Restored {
     id: BookId,
+    identity: Identity,
     anchor: Option<ReadingAnchor>,
     weights: Option<Vec<u64>>,
 }
@@ -99,20 +137,35 @@ impl Worker {
         match job {
             Job::Open(open) => {
                 let id = open.id;
-                let preview = self.library.preview(&open.probe)?;
-                if preview.is_some() {
+                if let Source::Open(probe) = &open.source
+                    && let Some(preview) = self.library.preview(probe)?
+                {
                     self.publish(Restored {
                         id,
-                        anchor: preview,
+                        identity: Identity::Preview,
+                        anchor: Some(preview),
                         weights: None,
                     });
                 }
-                let file = open.probe.verify()?;
-                let key = self.library.register(&file, &open.meta)?;
+                open.source.verify()?;
+                let Source::Checked(file) = &open.source else {
+                    // An in-place change makes this handle permanently unfit
+                    // for saving. Leave other books and shelf operations usable.
+                    self.active = None;
+                    self.publish(Restored {
+                        id,
+                        identity: Identity::Changed,
+                        anchor: None,
+                        weights: None,
+                    });
+                    return Ok(());
+                };
+                let key = self.library.register(file, &open.meta)?;
                 let position = self.library.position(key)?;
                 self.active = Some((id, key, position.as_ref().map_or(0, |p| p.revision)));
                 self.publish(Restored {
                     id,
+                    identity: Identity::Verified,
                     anchor: position.map(|p| p.anchor),
                     weights: self.library.weights(key, open.chapters).unwrap_or_default(),
                 });
@@ -214,10 +267,12 @@ fn enqueue(pending: &mut VecDeque<Job>, job: Job) {
         Job::Import(_) | Job::Shelf(..) | Job::Cover(..) => pending.len(),
     };
     if index > 0
-        && let (Job::Save(old, ..), Job::Save(new, ..)) = (&pending[index - 1], &job)
+        && let (Job::Save(old, time, ..), Job::Save(new, next, ..)) = (&pending[index - 1], &job)
         && old == new
     {
-        pending[index - 1] = job;
+        if next >= time {
+            pending[index - 1] = job;
+        }
     } else {
         pending.insert(index, job);
     }
@@ -234,14 +289,21 @@ fn serve(
     let mut pending = VecDeque::new();
     while let Ok(command) = commands.recv() {
         let flush = match command {
-            Command::Queue(job) => {
-                enqueue(&mut pending, job);
+            Command::Queue(mut job) => {
                 if failed.load(Ordering::Acquire) {
+                    // A failed database must not retain an open file for every
+                    // book visited before retry. Keep only its verified identity.
+                    if let Job::Open(open) = &mut job {
+                        let _ = open.source.verify();
+                    }
+                    enqueue(&mut pending, job);
                     continue;
                 }
+                enqueue(&mut pending, job);
                 None
             }
             Command::Retry => None,
+            Command::Stop => return,
             Command::Flush(reply) => Some(reply),
         };
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -266,6 +328,11 @@ fn serve(
             Ok(())
         })();
         if let Err(e) = &result {
+            for job in &mut pending {
+                if let Job::Open(open) = job {
+                    let _ = open.source.verify();
+                }
+            }
             eprintln!("书库读写失败：{e}");
         }
         if failed.swap(result.is_err(), Ordering::AcqRel) != result.is_err() {
@@ -279,10 +346,12 @@ fn serve(
 
 pub(super) struct Client {
     commands: Sender<Command>,
+    worker: Option<std::thread::JoinHandle<()>>,
     results: Receiver<Restored>,
     failed: Arc<AtomicBool>,
+    flushed: Cell<bool>,
     navigated: bool,
-    input: Option<i64>,
+    restoring: bool,
     preview: Option<ReadingAnchor>,
 }
 
@@ -292,21 +361,24 @@ impl Client {
         let (tx, results) = unbounded();
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("sepia-library".into())
             .spawn(move || serve(directory, rx, tx, flag, waker))
             .expect("spawn library worker");
         Self {
             commands,
+            worker: Some(worker),
             results,
             failed,
+            flushed: Cell::new(true),
             navigated: false,
-            input: None,
+            restoring: false,
             preview: None,
         }
     }
 
     fn send(&self, command: Command) {
+        self.flushed.set(false);
         if self.commands.send(command).is_err() {
             self.failed.store(true, Ordering::Release);
         }
@@ -323,7 +395,9 @@ impl Client {
     pub fn flush(&self) -> bool {
         let (reply, rx) = bounded(1);
         self.send(Command::Flush(reply));
-        rx.recv().unwrap_or(false)
+        let saved = rx.recv().unwrap_or(false);
+        self.flushed.set(true);
+        saved
     }
 
     pub fn shelf(&self, remove: Option<LibraryId>) -> Receiver<Vec<ShelfBook>> {
@@ -357,15 +431,13 @@ impl Client {
 
     pub fn navigation(&mut self) {
         self.navigated = true;
-        self.input = Some(interaction_time());
     }
 
-    /// Returns whether navigation queued a new reading position.
-    pub fn adopted(&mut self, entry: &BookEntry, session: &ReadingSession) -> bool {
-        // Opening, repainting, resizing and closing are not reading actions.
-        let Some(at) = self.input.take() else {
-            return false;
-        };
+    pub fn restoring(&self) -> bool {
+        self.restoring && !self.navigated && !self.failed()
+    }
+
+    pub fn adopted(&self, entry: &BookEntry, session: &ReadingSession, at: i64) {
         let progress = session
             .last_pagination()
             .map(|page| entry.progress(page.spine_index, page.chapter_fraction()) / 100.0);
@@ -375,7 +447,6 @@ impl Client {
             session.current_anchor.clone(),
             progress,
         )));
-        true
     }
 
     pub fn cache(&self, id: BookId, weights: &[u64]) {
@@ -385,7 +456,15 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.flush();
+        if !self.flushed.get() {
+            self.flush();
+        }
+        // The flush acknowledges transactions. The last SQLite connection
+        // also checkpoints the WAL on close, before the process can exit.
+        let _ = self.commands.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -395,26 +474,22 @@ impl SepiaApp {
             return;
         };
         client.navigated = false;
-        client.input = None;
         client.preview = None;
         let entry = &self.books[self.active_book_idx];
-        if let Some(path) = &entry.book_key {
-            match Probe::open(path.as_ref()) {
-                Ok(probe) => {
-                    self.restore_failed = false;
-                    client.send(Command::Queue(Job::Open(Box::new(Opening {
-                        id: entry.id,
-                        probe,
-                        meta: entry.book.metadata().clone(),
-                        chapters: entry.book.spine().len(),
-                    }))));
-                }
-                Err(_) => self.restore_failed = true,
-            }
+        client.restoring = entry.probe.is_some();
+        if let Some(probe) = &entry.probe {
+            self.restore_failed = false;
+            client.send(Command::Queue(Job::Open(Box::new(Opening {
+                id: entry.id,
+                source: Source::Open(probe.clone()),
+                meta: entry.book.metadata().clone(),
+                chapters: entry.book.spine().len(),
+            }))));
         }
     }
 
     pub(crate) fn poll_library(&mut self) {
+        self.poll_json();
         let Some(client) = &mut self.library else {
             return;
         };
@@ -422,15 +497,34 @@ impl SepiaApp {
         let Some(result) = client
             .results
             .try_iter()
+            .inspect(|r| {
+                if r.identity == Identity::Changed {
+                    self.notice = Some(SOURCE_CHANGED);
+                    if self.closing.is_some() {
+                        self.close_error = Some(SOURCE_CHANGED);
+                    }
+                }
+            })
             .filter(|r| r.id == entry.id)
             .last()
         else {
+            if client.failed() && self.session.has_queued_turns() {
+                self.replay_turns();
+            }
             return;
         };
+        client.restoring = result.identity == Identity::Preview;
+        if result.identity == Identity::Changed {
+            self.restore_failed = true;
+            self.navigation_at = None;
+            self.replay_turns();
+            return;
+        }
         if let Some(weights) = result.weights {
             entry.calibrate(weights);
         }
         if client.navigated || client.preview == result.anchor {
+            self.replay_turns();
             return;
         }
         client.preview = result.anchor.clone();
@@ -440,8 +534,12 @@ impl SepiaApp {
             self.session.restore(index, anchor);
         } else {
             // Identical edges but different interiors: abandon the provisional page.
-            self.session.open(entry.book.as_ref());
+            let start = ReadingAnchor::start_of(&entry.book.spine()[0].href);
+            self.session.restore(0, start);
         }
         self.schedule(Action::Open);
+        if self.shelf.is_some() {
+            self.finish_shelf_return();
+        }
     }
 }
