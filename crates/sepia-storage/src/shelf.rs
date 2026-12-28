@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, params};
 use sepia_core::ReadingAnchor;
 
-use super::{Library, LibraryId, interaction_time, read_anchor, retry};
+use super::{Library, LibraryId, Verified, interaction_time, read_anchor, retry};
 
 pub struct ShelfBook {
     pub id: LibraryId,
@@ -71,14 +71,27 @@ impl Library {
         .optional()
     }
 
-    pub fn cache_thumbnail(&self, id: LibraryId, cover: &Thumbnail) -> rusqlite::Result<()> {
+    /// A shelf path may point at a different edition by the time its cover loads.
+    pub fn cache_thumbnail(
+        &self,
+        id: LibraryId,
+        file: &Verified,
+        cover: &Thumbnail,
+    ) -> rusqlite::Result<bool> {
         retry(|| {
             let mut stmt = self.db.prepare_cached(
-                "INSERT OR REPLACE INTO covers(book_id,width,height,rgba) VALUES(?,?,?,?)",
+                "INSERT OR REPLACE INTO covers(book_id,width,height,rgba)
+                 SELECT id,?,?,? FROM books WHERE id=? AND full_hash=?",
             )?;
-            stmt.execute(params![id.0, cover.width, cover.height, cover.rgba])
-        })?;
-        Ok(())
+            stmt.execute(params![
+                cover.width,
+                cover.height,
+                cover.rgba,
+                id.0,
+                file.full.as_bytes()
+            ])
+        })
+        .map(|rows| rows == 1)
     }
 
     pub fn bookmarks(&self, id: LibraryId) -> rusqlite::Result<Vec<Bookmark>> {

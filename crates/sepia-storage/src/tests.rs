@@ -283,6 +283,7 @@ fn removing_shelf_entry_preserves_source_bookmarks_and_progress() {
     }
     db.cache_thumbnail(
         id,
+        &Probe::open(&file).unwrap().verify().unwrap(),
         &Thumbnail {
             width: 2,
             height: 1,
@@ -339,4 +340,22 @@ fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
         assert_eq!(all[key], 1);
     }
     assert_eq!(all["other_version"], 27);
+}
+
+#[test]
+fn same_path_new_edition_cannot_replace_the_original_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    fs::write(&path, b"first").unwrap();
+    let mut db = Library::open(dir.path()).unwrap();
+    let original = register(&mut db, &path);
+    fs::write(&path, b"second").unwrap();
+    let other = Probe::open(&path).unwrap().verify().unwrap();
+    let cover = Thumbnail {
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    assert!(!db.cache_thumbnail(original, &other, &cover).unwrap());
+    assert!(db.thumbnail(original).unwrap().is_none());
 }

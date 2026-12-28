@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use sepia_core::{BookId, BookMetadata, BookSource, ReadingAnchor};
+use sepia_core::{BookFile, BookId, BookMetadata, BookSource, ReadingAnchor};
 use sepia_epub::EpubBook;
 use sepia_storage::{Bookmark, ShelfBook, Thumbnail};
 use sepia_storage::{Library, LibraryId, Probe, interaction_time};
@@ -79,10 +79,13 @@ impl Worker {
     }
 
     fn import_one(&mut self, path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-        let Ok(epub) = EpubBook::open(path) else {
+        let Ok(file) = BookFile::open(path) else {
             return Ok(false);
         };
-        let Ok(mut probe) = Probe::open(path) else {
+        let Ok(mut probe) = Probe::from_file(path, file.clone()) else {
+            return Ok(false);
+        };
+        let Ok(epub) = EpubBook::for_shelf(file) else {
             return Ok(false);
         };
         let Ok(file) = probe.verify() else {
@@ -151,7 +154,9 @@ impl Worker {
             }
             Job::Cover(id, path, reply) => {
                 let cover = self.library.thumbnail(*id).ok().flatten().or_else(|| {
-                    let book = EpubBook::open(path).ok()?;
+                    let file = BookFile::open(&*path).ok()?;
+                    let mut probe = Probe::from_file(Path::new(path), file.clone()).ok()?;
+                    let book = EpubBook::for_shelf(file).ok()?;
                     let (width, height, rgba) =
                         crate::worker::decode_cover_thumbnail(&book, 180, 256)?;
                     let thumb = Thumbnail {
@@ -159,7 +164,10 @@ impl Worker {
                         height,
                         rgba: rgba.to_vec(),
                     };
-                    let _ = self.library.cache_thumbnail(*id, &thumb);
+                    let verified = probe.verify().ok()?;
+                    if !self.library.cache_thumbnail(*id, &verified, &thumb).ok()? {
+                        return None;
+                    }
                     Some(thumb)
                 });
                 let _ = reply
