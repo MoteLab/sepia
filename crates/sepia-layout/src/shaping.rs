@@ -32,6 +32,23 @@ struct Shaper<'a> {
     items: Vec<FlowItem>,
 }
 
+fn font_stack(first: &str, second: &str, fallbacks: &[String], generic: &str) -> String {
+    let mut stack = String::new();
+    let second = if first == second { "" } else { second };
+    for name in [first, second]
+        .into_iter()
+        .chain(fallbacks.iter().map(String::as_str))
+    {
+        if !name.is_empty() && !name.contains('"') {
+            stack.push('"');
+            stack.push_str(name);
+            stack.push_str("\", ");
+        }
+    }
+    stack.push_str(generic);
+    stack
+}
+
 impl LayoutEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn shape_blocks<F>(
@@ -47,7 +64,10 @@ impl LayoutEngine {
     where
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
-        if !self.pending_fonts.is_empty() {
+        let fonts = &params.typography;
+        if !self.pending_fonts.is_empty()
+            || (self.system_han.is_none() && fonts.cjk_font != crate::fonts::BUNDLED_HAN)
+        {
             let (mut latin, mut cjk, mut italic, mut mono) = (false, false, false, false);
             for block in &doc.blocks[block_range.clone()] {
                 match &block.kind {
@@ -83,24 +103,32 @@ impl LayoutEngine {
                     }
                 }
             }
-            self.ensure_fonts(&params.typography, latin, cjk, italic, mono);
+            self.ensure_fonts(fonts, latin, cjk, italic, mono);
         }
 
         let scale = params.scale_factor.max(0.5);
         let content_w = params.content_width_px();
         let para_gap = (params.typography.paragraph_spacing * scale).round();
 
-        let cjk_stack = format!(
-            "\"{}\", \"{}\", \"Microsoft YaHei\", \"Noto Serif CJK SC\", serif",
-            params.typography.cjk_font, params.typography.latin_font
+        let han = self.system_han.as_deref().unwrap_or_default();
+        let system = font_stack(han, "", &[], "system-ui, sans-serif");
+        let cjk_stack = font_stack(
+            &fonts.cjk_font,
+            &fonts.latin_font,
+            &fonts.fallback_fonts,
+            &system,
         );
-        let latin_stack = format!(
-            "\"{}\", \"{}\", \"Georgia\", \"Microsoft YaHei\", serif",
-            params.typography.latin_font, params.typography.cjk_font
+        let latin_stack = font_stack(
+            &fonts.latin_font,
+            &fonts.cjk_font,
+            &fonts.fallback_fonts,
+            "system-ui, sans-serif",
         );
-        let mono_stack = format!(
-            "\"{}\", \"{}\", monospace",
-            params.typography.mono_font, params.typography.cjk_font
+        let mono_stack = font_stack(
+            &fonts.mono_font,
+            "",
+            &[],
+            &format!("monospace, {cjk_stack}"),
         );
 
         let mut shaper = Shaper {

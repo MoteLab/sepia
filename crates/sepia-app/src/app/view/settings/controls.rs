@@ -59,6 +59,19 @@ fn edit_row<T: Copy + PartialEq>(
     default: T,
     control: impl FnOnce(&mut Ui<'_>, &mut T),
 ) -> Option<T> {
+    control_row(ui, setting, current != default, |ui, reset| {
+        let mut value = if reset { default } else { current };
+        control(ui, &mut value);
+        (value != current).then_some(value)
+    })
+}
+
+pub(super) fn control_row<R>(
+    ui: &mut Ui<'_>,
+    setting: Setting,
+    modified: bool,
+    control: impl FnOnce(&mut Ui<'_>, bool) -> R,
+) -> R {
     let description = setting.description();
     let row_height = if description.is_some() { 54 } else { 40 };
     // The group draws the 1px separator between rows.
@@ -71,7 +84,7 @@ fn edit_row<T: Copy + PartialEq>(
                 let label = setting.label();
                 let reset = ui.row().w_fill().min_h(24).gap(8).children(|ui| {
                     ui.text(label).truncate();
-                    current != default && reset_button(ui, label)
+                    modified && reset_button(ui, label)
                 });
                 if let Some(description) = description {
                     ui.text(description)
@@ -87,9 +100,7 @@ fn edit_row<T: Copy + PartialEq>(
             if reset {
                 ui.clear_focus();
             }
-            let mut value = if reset { default } else { current };
-            control(ui, &mut value);
-            (value != current).then_some(value)
+            control(ui, reset)
         })
 }
 
@@ -107,6 +118,32 @@ pub(super) fn toggle(ui: &mut Ui<'_>, setting: Setting, value: &mut bool, defaul
     changed.is_some()
 }
 
+pub(super) fn choice_trigger(ui: &mut Ui<'_>, setting: Setting, selected: &str) -> cpui::Response {
+    let theme = ui.theme();
+    let button = Theme {
+        foreground: control_text(theme),
+        spacing: 5.0,
+        ..theme
+    };
+    ui.with_theme(button, |ui| {
+        ui.button(selected)
+            .icon_end(IconName::ChevronUpDown)
+            .ghost()
+            .offset(GLYPH_PAD, 0)
+            .aria_label(setting.label())
+            .aria_description(selected)
+            .response()
+    })
+}
+
+pub(super) fn menu_choice(ui: &mut Ui<'_>, name: &str, selected: bool) -> bool {
+    ui.menu_item(name)
+        .when(selected, |item| {
+            item.icon(IconName::Check).aria_description("当前选项")
+        })
+        .clicked()
+}
+
 pub(super) fn choice<T: Copy + PartialEq>(
     ui: &mut Ui<'_>,
     setting: Setting,
@@ -115,34 +152,14 @@ pub(super) fn choice<T: Copy + PartialEq>(
     choices: &[(T, &str)],
 ) -> Option<T> {
     edit_row(ui, setting, value, default, |ui, field| {
-        let theme = ui.theme();
         let selected = choices
             .iter()
             .find(|(v, _)| v == field)
             .map_or("", |(_, label)| *label);
-        let button = Theme {
-            foreground: control_text(theme),
-            spacing: 5.0,
-            ..theme
-        };
-        let trigger = ui.with_theme(button, |ui| {
-            ui.button(selected)
-                .icon_end(IconName::ChevronUpDown)
-                .ghost()
-                .offset(GLYPH_PAD, 0)
-                .aria_label(setting.label())
-                .aria_description(selected)
-                .response()
-        });
+        let trigger = choice_trigger(ui, setting, selected);
         ui.dropdown_menu(&trigger).align(Align::End).children(|ui| {
             for &(key, name) in choices {
-                if ui
-                    .menu_item(name)
-                    .when(*field == key, |item| {
-                        item.icon(IconName::Check).aria_description("当前选项")
-                    })
-                    .clicked()
-                {
+                if menu_choice(ui, name, *field == key) {
                     *field = key;
                 }
             }

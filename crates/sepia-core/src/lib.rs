@@ -150,6 +150,9 @@ pub struct TypographyConfig {
     pub latin_font: String,
     pub cjk_font: String,
     pub mono_font: String,
+    /// Extra families in the order in which missing glyphs should be resolved.
+    #[serde(default)]
+    pub fallback_fonts: Vec<String>,
 }
 
 impl Default for TypographyConfig {
@@ -164,7 +167,28 @@ impl Default for TypographyConfig {
             latin_font: "Literata".to_string(),
             cjk_font: "LXGW WenKai GB Screen".to_string(),
             mono_font: "JetBrains Mono".to_string(),
+            fallback_fonts: Vec::new(),
         }
+    }
+}
+
+impl TypographyConfig {
+    /// Empty family names use platform fonts. Layout fixtures use the
+    /// explicit bundled families from Default for reproducible pagination.
+    pub fn system() -> Self {
+        Self {
+            latin_font: String::new(),
+            cjk_font: String::new(),
+            mono_font: String::new(),
+            ..Self::default()
+        }
+    }
+
+    pub fn same_fonts(&self, other: &Self) -> bool {
+        self.latin_font == other.latin_font
+            && self.cjk_font == other.cjk_font
+            && self.mono_font == other.mono_font
+            && self.fallback_fonts == other.fallback_fonts
     }
 }
 

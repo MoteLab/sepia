@@ -247,6 +247,8 @@ impl PageCache {
                 entry.visible = false;
             }
         }
+        // A large foreground page may only fit once the old visible page is unpinned.
+        self.make_room(bytes, prefetch);
         if let Some(old) = self.entries.insert(
             key,
             CachedPageEntry {
@@ -260,7 +262,6 @@ impl PageCache {
             self.cur_bytes = self.cur_bytes.saturating_sub(old.bytes);
         }
         self.cur_bytes += bytes;
-        self.evict_if_needed(Some(key), prefetch);
     }
 
     fn evict_prefetch_and_non_visible(&mut self) {
@@ -278,90 +279,41 @@ impl PageCache {
         });
     }
 
-    fn evict_if_needed(&mut self, protect: Option<PageCacheKey>, inserting_prefetch: bool) {
-        while self.cur_bytes > self.max_bytes && !self.entries.is_empty() {
-            // Priority order under memory pressure:
-            // 1. Prefetched pages (oldest first)
-            // 2. Non-visible previously viewed pages (oldest first)
-            // 3. Visible pages (oldest first, never evicted by a prefetch insertion)
+    /// Make space without disturbing the currently displayed page. Foreground
+    /// renders discard speculative pages first. During prefetch, use LRU so
+    /// the second column of the next spread cannot displace the first one.
+    fn make_room(&mut self, bytes: usize, prefetch: bool) -> Option<Arc<[u8]>> {
+        let target = self.max_bytes.checked_sub(bytes)?;
+        let mut reusable = None;
+        while self.cur_bytes > target {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(k, e)| Some(**k) != protect && e.prefetch)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| (*k, 0u8))
-                .or_else(|| {
-                    self.entries
-                        .iter()
-                        .filter(|(k, e)| Some(**k) != protect && !e.visible)
-                        .min_by_key(|(_, e)| e.last_used)
-                        .map(|(k, _)| (*k, 1u8))
-                })
-                .or_else(|| {
-                    (!inserting_prefetch)
-                        .then(|| {
-                            self.entries
-                                .iter()
-                                .filter(|(k, _)| Some(**k) != protect)
-                                .min_by_key(|(_, e)| e.last_used)
-                                .map(|(k, _)| (*k, 2u8))
-                        })
-                        .flatten()
-                });
-            let Some((k, tier)) = victim else {
+                .filter(|(_, entry)| !entry.visible)
+                .min_by_key(|(_, entry)| (!prefetch && !entry.prefetch, entry.last_used));
+            let Some((&key, _)) = victim else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&k) {
-                self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
-                match tier {
-                    0 => self.evictions_prefetch += 1,
-                    1 => self.evictions_non_visible += 1,
-                    _ => self.evictions_visible += 1,
-                }
+            let removed = self.entries.remove(&key).unwrap();
+            self.cur_bytes -= removed.bytes;
+            if removed.prefetch {
+                self.evictions_prefetch += 1;
+            } else {
+                self.evictions_non_visible += 1;
+            }
+            if reusable.is_none()
+                && removed.bytes == bytes
+                && Arc::strong_count(&removed.page.rgba) == 1
+            {
+                reusable = Some(removed.page.rgba);
             }
         }
+        reusable
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.cur_bytes = 0;
-    }
-
-    fn evict_one_reusable(&mut self, expected_bytes: usize) -> Option<Arc<[u8]>> {
-        if self.cur_bytes.saturating_add(expected_bytes) <= self.max_bytes {
-            return None;
-        }
-        // Only pre-evict lowest-priority non-visible victims whose buffer can be reused in-place.
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(_, e)| {
-                e.prefetch
-                    && e.page.rgba.len() == expected_bytes
-                    && Arc::strong_count(&e.page.rgba) == 1
-            })
-            .min_by_key(|(_, e)| e.last_used)
-            .map(|(k, _)| (*k, 0u8))
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .filter(|(_, e)| {
-                        !e.visible
-                            && !e.prefetch
-                            && e.page.rgba.len() == expected_bytes
-                            && Arc::strong_count(&e.page.rgba) == 1
-                    })
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| (*k, 1u8))
-            })?;
-        let removed = self.entries.remove(&victim.0)?;
-        self.cur_bytes = self.cur_bytes.saturating_sub(removed.bytes);
-        if victim.1 == 0 {
-            self.evictions_prefetch += 1;
-        } else {
-            self.evictions_non_visible += 1;
-        }
-        Some(removed.page.rgba)
     }
 
     fn clear_stale(
@@ -412,6 +364,8 @@ pub struct PageRenderer {
     font_keys: HashMap<(u64, u32), CacheKey>,
     glyph_cache: GlyphCache,
     page_cache: PageCache,
+    page_budget_bytes: usize,
+    viewport: Option<(u32, u32)>,
     image_cache: ImageCache,
     book_id: Option<BookId>,
     image_decoder: ImageDecoder,
@@ -446,12 +400,29 @@ impl PageRenderer {
             font_keys: HashMap::new(),
             glyph_cache: GlyphCache::new(glyph_budget_bytes),
             page_cache: PageCache::new(page_budget_bytes),
+            page_budget_bytes,
+            viewport: None,
             image_cache: ImageCache::new(image_budget_bytes),
             book_id: None,
             image_decoder: ImageDecoder::default(),
             subpixel_mode: SubpixelMode::Grayscale,
             pending_reuse: None,
         }
+    }
+
+    /// Limit page bitmaps to the current and adjacent screens, subject to the
+    /// configured byte budget. Pass the full physical viewport even for spreads.
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        if self.viewport == Some((width, height)) {
+            return;
+        }
+        self.viewport = Some((width, height));
+        let screen_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        self.page_cache.max_bytes = self.page_budget_bytes.min(screen_bytes.saturating_mul(2));
+        self.page_cache.clear();
+        self.pending_reuse = None;
     }
 
     pub fn subpixel_mode(&self) -> SubpixelMode {
@@ -539,12 +510,9 @@ impl PageRenderer {
 
     /// Drops cached pages outside the active layout generations while preserving glyph and image caches.
     pub fn retain_generations(&mut self, layout_generations: &[u64], paint_generation: u64) {
-        let stale = self
+        self.pending_reuse = self
             .page_cache
             .clear_stale(layout_generations, paint_generation);
-        if stale.is_some() {
-            self.pending_reuse = stale;
-        }
     }
 
     pub fn render_page(
@@ -640,6 +608,8 @@ impl PageRenderer {
         cancelled: &dyn Fn() -> bool,
         prefetch: bool,
     ) -> Option<RenderedPage> {
+        // A hit or a cancelled request must also release a stale generation's buffer.
+        let pending = self.pending_reuse.take();
         if cancelled() {
             return None;
         }
@@ -671,17 +641,13 @@ impl PageRenderer {
 
         let started = Instant::now();
         let byte_len = (width as usize) * (height as usize) * 4;
-        let reused = self
-            .pending_reuse
-            .take()
-            .filter(|b| b.len() == byte_len && Arc::strong_count(b) == 1)
-            .or_else(|| {
-                (!prefetch)
-                    .then(|| self.page_cache.evict_one_reusable(byte_len))
-                    .flatten()
-            });
-        let mut rgba = if let Some(mut buf_arc) = reused {
-            let buf = Arc::get_mut(&mut buf_arc).expect("unique recycled page buffer");
+        let reused = pending
+            .filter(|b| b.len() == byte_len)
+            .or_else(|| self.page_cache.make_room(byte_len, prefetch));
+        // The UI can still hold the previous page while its successor is prefetched.
+        let mut rgba = if let Some(mut buf_arc) = reused
+            && let Some(buf) = Arc::get_mut(&mut buf_arc)
+        {
             fill_bg(buf, palette.bg);
             buf_arc
         } else {
@@ -1844,6 +1810,7 @@ mod tests {
         let chapter = layout_engine.layout_chapter(&doc, &params);
         assert!(chapter.page_count() >= 2);
         let mut renderer = PageRenderer::default();
+        renderer.set_viewport(params.viewport_width_px, params.viewport_height_px);
         let palette = ThemeKind::Sepia.palette();
 
         let p0 = renderer.render_page(&chapter, 0, palette, 1, 1);
@@ -1858,6 +1825,66 @@ mod tests {
         assert_eq!(stats.page_visible_entries, 1);
         assert_eq!(stats.page_prefetch_entries, 0);
         assert_eq!(stats.page_evictions_visible, 0);
+    }
+
+    #[test]
+    fn two_screen_cache_keeps_prefetching_while_ui_holds_previous_page() {
+        let chapter = sample_layout(&"秋夜读书。\n\n".repeat(60), TypographyConfig::default());
+        assert!(chapter.page_count() >= 6);
+        let palette = ThemeKind::Sepia.palette();
+        let (width, height) = (chapter.viewport_width_px, chapter.viewport_height_px);
+        let mut renderer = PageRenderer::default();
+        let mut displayed = None;
+        for index in 0..5 {
+            renderer.set_viewport(width, height);
+            let current = renderer.render_page(&chapter, index, palette, 1, 1);
+            assert_eq!(current.from_cache, index != 0);
+            let prefetched = renderer
+                .try_prefetch_page(&chapter, index + 1, palette, (1, 1), None, &|| false)
+                .unwrap();
+            if let Some(previous) = displayed {
+                assert!(!Arc::ptr_eq(&previous, &prefetched.rgba));
+            }
+            displayed = Some(current.rgba);
+            let stats = renderer.stats();
+            assert_eq!(stats.page_bytes, 2 * (width * height * 4) as usize);
+            assert_eq!(stats.page_visible_entries, 1);
+            assert_eq!(stats.page_prefetch_entries, 1);
+        }
+        renderer.retain_generation(2, 1);
+        assert!(renderer.pending_reuse.is_some());
+        renderer.set_viewport(width / 2, height);
+        assert!(renderer.pending_reuse.is_none());
+        assert_eq!(renderer.stats().page_bytes, 0);
+    }
+
+    #[test]
+    fn two_screen_cache_keeps_both_columns_of_prefetched_spread() {
+        let chapter = sample_layout(&"秋夜读书。\n\n".repeat(60), TypographyConfig::default());
+        assert!(chapter.page_count() >= 6);
+        let palette = ThemeKind::Sepia.palette();
+        let mut renderer = PageRenderer::default();
+        renderer.set_viewport(chapter.viewport_width_px * 2, chapter.viewport_height_px);
+        for start in [0, 2] {
+            for index in start..start + 2 {
+                let column = renderer.render_page(&chapter, index, palette, 1, 1);
+                assert_eq!(column.from_cache, start != 0);
+            }
+            for index in start + 2..start + 4 {
+                renderer
+                    .try_prefetch_page(&chapter, index, palette, (1, 1), None, &|| false)
+                    .unwrap();
+            }
+            assert_eq!(renderer.stats().page_entries, 4);
+            assert_eq!(renderer.stats().page_prefetch_entries, 2);
+        }
+        for index in 2..6 {
+            assert!(
+                renderer
+                    .render_page(&chapter, index, palette, 1, 1)
+                    .from_cache
+            );
+        }
     }
 
     #[test]

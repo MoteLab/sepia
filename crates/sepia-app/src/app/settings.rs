@@ -58,7 +58,7 @@ pub(super) struct PageInsets {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            typography: TypographyConfig::default(),
+            typography: TypographyConfig::system(),
             theme: ThemeKind::Sepia,
             subpixel_mode: SubpixelMode::Grayscale,
             mode: ReadingMode::default(),
@@ -182,6 +182,12 @@ impl Settings {
             settings.zoom_percent = 100;
         }
         let t = &mut settings.typography;
+        // Older versions wrote the bundled defaults even when the user
+        // only changed a margin. Preserve custom families and code fonts.
+        if t.same_fonts(&TypographyConfig::default()) {
+            t.latin_font.clear();
+            t.cjk_font.clear();
+        }
         t.font_size = t.font_size.clamp(12.0, 36.0).round();
         t.line_height_ratio = t.line_height_ratio.clamp(1.2, 2.2);
         t.margin_x = t.margin_x.clamp(16.0, 160.0);

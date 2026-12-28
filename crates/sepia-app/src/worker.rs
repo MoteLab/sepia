@@ -393,6 +393,7 @@ pub fn spawn_render_worker(
             let mut layouts = LayoutCache::new(DEFAULT_LAYOUT_CACHE_BYTES);
             let mut dim_cache: HashMap<(BookId, String), Option<(u32, u32)>> = HashMap::new();
             let mut last_book: Option<BookId> = None;
+            let mut last_fonts: Option<sepia_core::TypographyConfig> = None;
 
             while let Ok(mut cmd) = cmd_rx.recv() {
                 // Coalesce burst requests (rapid page flips / window resize drags).
@@ -408,6 +409,7 @@ pub fn spawn_render_worker(
                         dim_cache.clear();
                         shared.clear_other_books(None);
                         last_book = None;
+                        last_fonts = None;
                         continue;
                     }
                     WorkerCommand::Render(req) => *req,
@@ -420,6 +422,20 @@ pub fn spawn_render_worker(
                 if let Some(trace) = &mut req.trace {
                     trace.worker_started();
                 }
+                // Shaped runs and the engine both own font data. Switching
+                // families should release the previous files even mid-book.
+                let fonts = &req.params.typography;
+                if last_fonts
+                    .as_ref()
+                    .is_some_and(|old| !old.same_fonts(fonts))
+                {
+                    layouts.clear();
+                    reflow.clear();
+                    layout_engine = None;
+                    renderer = PageRenderer::default();
+                    last_fonts = None;
+                }
+                last_fonts.get_or_insert_with(|| fonts.clone());
                 if last_book != Some(req.book_id) {
                     layouts.clear_other_books(req.book_id);
                     reflow.clear();
@@ -500,9 +516,20 @@ pub fn spawn_render_worker(
                 };
 
                 let decoder = renderer.set_book(req.book_id, req.book.as_ref());
+                renderer.set_viewport(req.params.viewport_width_px, req.params.viewport_height_px);
                 renderer.set_subpixel_mode(req.subpixel_mode);
                 let col_params = req.mode.column_params(&req.params);
 
+                // Obsolete viewport layouts can hold a full scroll frame and
+                // thousands of positioned glyphs. Keep the reusable shaping
+                // state for the active chunk while rebreaking its lines.
+                if let Some(previous) = layouts.entries.first()
+                    && (previous.viewport.viewport_width_px != col_params.viewport_width_px
+                        || previous.viewport.viewport_height_px != col_params.viewport_height_px
+                        || previous.viewport.scale_factor != col_params.scale_factor)
+                {
+                    layouts.clear();
+                }
                 if req.mode == ReadingMode::Spread {
                     let Some((mut left_idx, mut layout_reused, mut layout_elapsed_us)) =
                         ensure_layout(
