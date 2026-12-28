@@ -38,7 +38,7 @@
 
 ## 从源码构建
 
-需要安装 [Rustup](https://rustup.rs)（自动选择 `rust-toolchain.toml` 锁定的工具链）和 [Git LFS](https://git-lfs.com)（用于拉取内置字体）：
+需要安装 [Rustup](https://rustup.rs)（自动选择 `rust-toolchain.toml` 锁定的工具链）和 [Git LFS](https://git-lfs.com)（用于拉取内置字体，界面与回退字体来源及复现方法见 [packaging/fonts/README.md](packaging/fonts/README.md)）：
 
 ```sh
 git lfs pull
