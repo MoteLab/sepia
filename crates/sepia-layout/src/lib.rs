@@ -13,7 +13,7 @@ use std::time::Instant;
 use parley::{FontContext, LayoutContext};
 use sepia_core::{ChapterDoc, ImageBlockData};
 
-pub use fonts::{LoadedFontInfo, discover_font_dir};
+pub use fonts::{LoadedFontInfo, available_font_families, discover_font_dir};
 pub use model::{
     ChapterLayout, FillKind, LayoutParams, NormalizedCoords, PageDecoration, PageLayout,
     PositionedGlyph, PositionedGlyphRun, PositionedImage, PositionedLine, RunColorKind,
@@ -26,6 +26,7 @@ pub struct LayoutEngine {
     layout_cx: LayoutContext<RunColorKind>,
     loaded_fonts: Vec<LoadedFontInfo>,
     pending_fonts: Vec<std::path::PathBuf>,
+    system_han: Option<String>,
     #[cfg(test)]
     text_passes: TextPasses,
 }

@@ -102,8 +102,6 @@ fn same_shaping(old: &LayoutParams, new: &LayoutParams) -> bool {
     let (a, b) = (&old.typography, &new.typography);
     old.scale_factor == new.scale_factor
         && a.font_size == b.font_size
-        && a.cjk_font == b.cjk_font
-        && a.latin_font == b.latin_font
-        && a.mono_font == b.mono_font
+        && a.same_fonts(b)
         && a.first_line_indent_em == b.first_line_indent_em
 }

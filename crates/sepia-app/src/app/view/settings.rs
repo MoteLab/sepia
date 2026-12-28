@@ -1,4 +1,5 @@
 mod controls;
+mod fonts;
 
 use cpui::{
     Color, FillRule, IconName, Key, Motion, Path, Place, Rect, Scrollbar, Theme, Ui,
@@ -383,7 +384,7 @@ impl SepiaApp {
                 &defaults,
                 filter,
                 "正文",
-                &[Mode, FontSize, LineHeight, LineWidth, Subpixel],
+                &[Mode, FontFamily, FontSize, LineHeight, LineWidth, Subpixel],
             );
             found |= self.settings_group(ui, &defaults, filter, "页边距", &[MarginX, MarginY]);
         }
@@ -518,6 +519,11 @@ impl SepiaApp {
                     });
                 }
             }
+            FontFamily => {
+                if fonts::picker(ui, &mut self.settings.typography) {
+                    self.request_reflow(crate::frame_log::Action::Reflow);
+                }
+            }
             FontSize => {
                 if let Some(size) = number(
                     ui,
@@ -597,6 +603,7 @@ enum Setting {
     TitleBar,
     Contents,
     Mode,
+    FontFamily,
     FontSize,
     LineHeight,
     LineWidth,
@@ -614,6 +621,7 @@ impl Setting {
             Self::TitleBar => "系统标题栏",
             Self::Contents => "目录遮盖",
             Self::Mode => "阅读模式",
+            Self::FontFamily => "字体",
             Self::FontSize => "字号",
             Self::LineHeight => "行距",
             Self::LineWidth => "限制行宽",
@@ -657,6 +665,16 @@ impl Setting {
                         .any(|(_, name)| name.contains(query))
                         || "次像素".contains(query)
                 }
+                Self::FontFamily => [
+                    "系统默认",
+                    "其他字体",
+                    "后备字体",
+                    "霞鹜文楷",
+                    "Literata",
+                    "JetBrains Mono",
+                ]
+                .iter()
+                .any(|name| name.contains(query)),
                 Self::FontSize => "字体大小".contains(query),
                 Self::LineHeight => "行高".contains(query),
                 _ => false,

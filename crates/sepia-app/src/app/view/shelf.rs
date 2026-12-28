@@ -70,6 +70,7 @@ pub(crate) struct Shelf {
     filtered: Vec<usize>,
     covers: HashMap<LibraryId, (Option<Bitmap>, u64)>,
     cover_tick: u64,
+    visible_since: u64,
     pending: HashMap<LibraryId, Receiver<Option<Bitmap>>>,
 }
 
@@ -86,6 +87,10 @@ impl Shelf {
     }
 
     pub(in crate::app) fn into_cache(mut self) -> ShelfCache {
+        // Returning to the shelf should paint the last screen immediately.
+        // Older thumbnails can be read from the library when scrolled back in.
+        self.covers
+            .retain(|_, (_, tick)| *tick > self.visible_since);
         for (id, rx) in self.pending.drain() {
             if let Ok(cover) = rx.try_recv() {
                 self.cover_tick += 1;
@@ -361,6 +366,7 @@ impl Shelf {
         let layout = card::Layout::for_window(ui);
         let cols = ((available / (layout.width + 8.0)).floor() as usize).max(1);
         let gap = (available / cols as f32 - layout.width).max(0.0);
+        self.visible_since = self.cover_tick;
         let mut visible = HashSet::new();
         let mut open = None;
         let mut remove = None;

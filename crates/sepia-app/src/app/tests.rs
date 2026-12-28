@@ -1020,6 +1020,106 @@ fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
 }
 
 #[test]
+fn changing_reading_font_replaces_the_layout_at_the_same_anchor() {
+    let (mut app, _wakes) = reader((520, 346));
+    app.switch_sample(1);
+    render(&mut app);
+    assert!(app.session.page_count > 1);
+    app.turn_page(1);
+    render(&mut app);
+    let anchor = app.session.current_anchor.clone();
+    let original = app.page_bitmap.clone().unwrap();
+    for family in ["JetBrains Mono", ""] {
+        app.settings.typography.latin_font = family.to_owned();
+        app.settings.typography.cjk_font = family.to_owned();
+        app.request_reflow(Action::Reflow);
+        render(&mut app);
+        assert_eq!(app.session.current_anchor, anchor);
+        assert!(!app.last_layout_reused);
+        assert_eq!(
+            app.page_bitmap.as_ref().unwrap().rgba() == original.rgba(),
+            family.is_empty()
+        );
+    }
+}
+
+#[test]
+fn font_menu_reflows_persists_and_resets_only_reading_fonts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.load_settings(path.clone());
+    app.settings.motion = false;
+    app.adjust_font_size(2.0);
+    assert!(app.settings.typography.cjk_font.is_empty());
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(1040.0, 760.0, 1.0).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    open_settings(&mut ctx, &mut surface, &mut app);
+    let before = app.session.gens.layout;
+    for label in ["排版", "字体", "其他字体", "JetBrains Mono"] {
+        click_control(&mut ctx, label);
+        advance_frame(&mut ctx, &mut surface, &mut app);
+    }
+    assert_eq!(app.settings.typography.latin_font, "JetBrains Mono");
+    assert_eq!(app.session.gens.layout, before + 1);
+    for label in ["字体", "后备字体", "后备字体 霞鹜文楷", "关闭设置"] {
+        click_control(&mut ctx, label);
+        advance_frame(&mut ctx, &mut surface, &mut app);
+    }
+    let mut reopened = SepiaApp::from_samples(load_samples(), None);
+    reopened.load_settings(path);
+    assert_eq!(reopened.settings.typography.cjk_font, "JetBrains Mono");
+    assert_eq!(
+        reopened.settings.typography.fallback_fonts,
+        ["LXGW WenKai GB Screen"]
+    );
+    open_settings(&mut ctx, &mut surface, &mut app);
+    for label in ["字体", "系统默认"] {
+        click_control(&mut ctx, label);
+        advance_frame(&mut ctx, &mut surface, &mut app);
+    }
+    assert!(
+        app.settings
+            .typography
+            .same_fonts(&Settings::default().typography)
+    );
+    assert_eq!(app.settings.typography.font_size, 22.0);
+}
+
+#[test]
+fn legacy_bundled_defaults_migrate_without_losing_other_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut old = Settings {
+        typography: sepia_core::TypographyConfig::default(),
+        ..Settings::default()
+    };
+    old.typography.margin_x = 84.0;
+    for custom in [false, true] {
+        if custom {
+            old.typography.cjk_font = "Custom family".into();
+        }
+        let mut value = serde_json::to_value(&old).unwrap();
+        value["typography"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallback_fonts");
+        std::fs::write(&path, value.to_string()).unwrap();
+        let mut app = SepiaApp::from_samples(load_samples(), None);
+        app.load_settings(dir.path().join("config.toml"));
+        if custom {
+            assert!(app.settings.typography.same_fonts(&old.typography));
+        } else {
+            assert!(app.settings.typography.cjk_font.is_empty());
+            assert!(app.settings.typography.latin_font.is_empty());
+        }
+        assert_eq!(app.settings.typography.mono_font, old.typography.mono_font);
+        assert_eq!(app.settings.typography.margin_x, 84.0);
+    }
+}
+
+#[test]
 fn settings_search_finds_other_sections_and_resets_only_the_chosen_value() {
     use cpui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
     let mut app = SepiaApp::from_samples(load_samples(), None);

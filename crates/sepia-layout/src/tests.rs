@@ -239,6 +239,41 @@ fn superscript_and_subscript_keep_their_baseline_shift() {
 }
 
 #[test]
+fn system_fonts_keep_bundled_files_lazy_and_cover_chinese() {
+    let mut engine = LayoutEngine::new_lazy(discover_font_dir().as_deref());
+    let mut params = LayoutParams {
+        viewport_width_px: 800,
+        viewport_height_px: 600,
+        scale_factor: 1.0,
+        typography: TypographyConfig::system(),
+    };
+    let latin = ChapterDoc::from_plain_text("latin", "Sample", "Reading");
+    let page = engine.layout_chapter(&latin, &params);
+    assert!(!page.pages[0].lines[0].runs.is_empty());
+    assert!(engine.loaded_fonts().is_empty());
+
+    let han = ChapterDoc::from_plain_text("han", "Sample", "中文");
+    let page = engine.layout_chapter(&han, &params);
+    let glyph = &page.pages[0].lines[0].runs[0].glyphs[0];
+    assert_ne!(glyph.id, 0, "use the bundled fallback if the OS lacks Han");
+    if engine.system_han.as_deref() != Some(crate::fonts::BUNDLED_HAN) {
+        assert!(engine.loaded_fonts().is_empty());
+    }
+
+    params.typography.latin_font = "Missing primary font".into();
+    params
+        .typography
+        .fallback_fonts
+        .push("JetBrains Mono".into());
+    let page = engine.layout_chapter(&latin, &params);
+    let data = &page.pages[0].lines[0].runs[0].font_data.data;
+    let mono = discover_font_dir()
+        .unwrap()
+        .join("JetBrainsMono-Regular.ttf");
+    assert_eq!(data.len(), std::fs::metadata(mono).unwrap().len() as usize);
+}
+
+#[test]
 fn lazy_fonts_follow_configured_families_across_roles() {
     let font_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     let defaults = TypographyConfig::default();
