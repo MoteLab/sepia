@@ -1,6 +1,8 @@
 //! The render worker owns visible pages (P0) and speculative page rasters
 //! (P2). Explicit lookups (P1) can interrupt prefetch. This worker services
 //! those lookups before a neighbor (P3) or one chapter of statistics (P4).
+pub mod text;
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -8,6 +10,7 @@ use std::thread;
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use sepia_core::{BookId, BookSource, ChapterDoc};
+use text::TextSession;
 
 /// Sub-budget for parsed `ChapterDoc` entries inside the 16 MiB layout tier.
 pub const DOC_CACHE_BYTES: usize = 6 * 1024 * 1024;
@@ -97,6 +100,7 @@ impl DocCache {
 #[derive(Default)]
 struct State {
     docs: Mutex<DocCache>,
+    search: Mutex<Weak<TextSession>>,
     interactions: AtomicUsize,
 }
 
@@ -239,15 +243,16 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn for_search(
-        &self,
-        id: BookId,
-        book: &dyn BookSource,
-        index: usize,
-    ) -> Option<Arc<ChapterDoc>> {
-        self.state
-            .cached(id, index)
-            .or_else(|| book.load_background_chapter(index).ok().map(Arc::new))
+    pub fn search_text(&self, id: BookId, book: &Arc<dyn BookSource>) -> Arc<TextSession> {
+        let mut slot = self.state.search.lock().unwrap();
+        if let Some(text) = slot.upgrade()
+            && text.belongs_to(id, book)
+        {
+            return text;
+        }
+        let text = Arc::new(TextSession::new(id, book));
+        *slot = Arc::downgrade(&text);
+        text
     }
 
     pub fn interactive(&self, job: impl FnOnce() + Send + 'static) {
@@ -407,6 +412,17 @@ impl Scan {
             return false;
         }
         let index = neighbor.unwrap_or(self.cursor);
+        let search = state
+            .search
+            .lock()
+            .unwrap()
+            .upgrade()
+            .filter(|text| text.belongs_to(plan.id, &book));
+        if neighbor.is_none()
+            && let Some(chapter) = search.as_ref().and_then(|s| s.cached(index))
+        {
+            return self.record(index, chapter.text.chars().count() as u64, plan, results);
+        }
         let doc = if let Some(hit) = state.cached(plan.id, index) {
             Some(hit)
         } else {
@@ -420,6 +436,9 @@ impl Scan {
             self.stopped = true;
             return false;
         };
+        if let Some(text) = search {
+            text.remember(index, &doc);
+        }
         if neighbor.is_some() {
             state.insert(plan.id, index, doc.clone(), true, false);
         }
@@ -437,6 +456,19 @@ impl Scan {
                 return false;
             }
             chars += block.text.chars().count() as u64;
+        }
+        self.record(index, chars, plan, results)
+    }
+
+    fn record(
+        &mut self,
+        index: usize,
+        chars: u64,
+        plan: &Plan,
+        results: &Sender<(BookId, Vec<u64>)>,
+    ) -> bool {
+        if !plan.current() {
+            return false;
         }
         self.weights[index] = chars.max(1);
         while self.cursor < self.weights.len() && self.weights[self.cursor] != 0 {

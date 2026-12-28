@@ -919,6 +919,22 @@ impl SepiaApp {
     }
 }
 
+// A whole excerpt is a single tab stop. Its visible text is allowed to
+// wrap independently of the keyboard target and its focus outline.
+fn drawer_action(ui: &mut Ui<'_>, label: &str, height: f32) -> bool {
+    let response = ui.column().absolute().inset(0).children(|ui| {
+        ui.canvas(cpui::Sizing::FILL, height)
+            .keys(&[Key::Enter, Key::Space])
+            .aria_role(cpui::accesskit::Role::Button)
+            .aria_label(label)
+            .rounded(6.)
+            .paint(|_| {})
+    });
+    response.clicked()
+        || ui.key_pressed_on(&response, Key::Enter)
+        || ui.key_pressed_on(&response, Key::Space)
+}
+
 fn window_buttons(ui: &mut Ui<'_>, close_label: &str) {
     let theme = ui.theme();
     let controls = Theme {

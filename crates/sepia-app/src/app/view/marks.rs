@@ -55,6 +55,7 @@ impl SepiaApp {
         if add {
             self.open_marks(true);
         }
+        ui.separator();
         let marks = self.marks.as_mut().unwrap();
         if let Ok(rows) = marks.loading.try_recv() {
             marks.rows = rows;
@@ -72,8 +73,9 @@ impl SepiaApp {
         let mut jump = None;
         let hover = ui.theme().secondary;
         let mut delete = None;
+        let row_height = 82. * ui.theme().text_scale;
         ui.list(marks.rows.len())
-            .row_height(68.)
+            .row_height(row_height)
             .fill()
             .scrollbar(Scrollbar::Auto)
             .show(|ui, i| {
@@ -82,15 +84,19 @@ impl SepiaApp {
                     let (_, row) = ui
                         .row()
                         .w_fill()
-                        .h(66)
-                        .px(8)
+                        .h(row_height - 2.)
+                        .pl(16)
+                        .pr(8)
+                        .gap(8)
+                        .overflow_hidden()
                         .hover(|s| s.bg(hover))
                         .children_with_response(|ui| {
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                if ui.button(&mark.chapter).w_fill().small().ghost().clicked() {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                if super::drawer_action(ui, &mark.chapter, row_height - 2.) {
                                     jump = Some(mark.anchor.clone());
                                 }
-                                ui.text(&mark.excerpt).text_sm().muted().truncate();
+                                ui.text(&mark.chapter).font_semibold().truncate();
+                                ui.text(&mark.excerpt).muted().line_clamp(2);
                             });
                             if icon_button(ui, "删除书签", IconName::Trash) {
                                 delete = Some(mark.id);

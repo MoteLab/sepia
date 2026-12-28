@@ -33,7 +33,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 blake3 = "1"
 toml = "1"
 
-cpui = "0.4"
+cpui = "0.4.3"
 parley = { version = "0.14", features = ["complex-scripts"] }
 fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
 swash = "0.2"

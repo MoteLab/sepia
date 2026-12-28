@@ -1,10 +1,13 @@
 use super::{PageTarget, SepiaApp};
 use crate::search::{Search, Selection};
-use cpui::{IconName, Key, Scrollbar, Ui};
+use cpui::{IconName, Scrollbar, Ui};
 use sepia_core::ReadingAnchor;
 
 impl SepiaApp {
     pub(super) fn open_find(&mut self) {
+        if !self.show_toc {
+            self.search = None;
+        }
         self.marks = None;
         self.show_toc = true;
         self.search.get_or_insert_with(Search::default).focus = true;
@@ -24,7 +27,9 @@ impl SepiaApp {
         self.regions.highlights.clear();
         self.selection = Some(selected);
         self.show_toc = false;
-        self.search = None;
+        if let Some(search) = &mut self.search {
+            search.cancel();
+        }
     }
 
     pub(super) fn find_panel(&mut self, ui: &mut Ui<'_>, height: f32) {
@@ -32,7 +37,8 @@ impl SepiaApp {
             return;
         };
         let entry = &self.books[self.active_book_idx];
-        ui.row().w_fill().h(height).pl(42).pr(8).children(|ui| {
+        let mut submitted = false;
+        ui.row().w_fill().h(height).pl(46).pr(12).children(|ui| {
             let input = ui
                 .text_input(&mut search.query)
                 .w_fill()
@@ -42,6 +48,7 @@ impl SepiaApp {
                 .clearable()
                 .aria_label("搜索本书")
                 .response();
+            submitted = input.submitted();
             if std::mem::take(&mut search.focus) {
                 ui.focus(&input);
             }
@@ -57,18 +64,24 @@ impl SepiaApp {
             }
         });
         search.poll();
-        ui.row().w_fill().px(14).h(32).children(|ui| {
+        ui.row().w_fill().px(18).h(32).children(|ui| {
             ui.text(search.status()).text_sm().muted().truncate();
         });
-        let mut selected = if !self.settings_view.visible() && ui.key_pressed(Key::Enter) {
+        ui.separator();
+        let mut selected = if !self.settings_view.visible() && submitted {
             search.matches.first().map(|m| m.selection.clone())
         } else {
             None
         };
-        let hover = ui.theme().secondary;
+        let theme = ui.theme();
+        let hover = theme.secondary;
+        let highlight = theme
+            .surface
+            .mix(theme.accent, if theme.is_dark() { 0.36 } else { 0.19 });
+        let row_height = 86. * theme.text_scale;
         ui.key(&search.query, |ui| {
             ui.list(search.matches.len())
-                .row_height(76.)
+                .row_height(row_height)
                 .fill()
                 .scrollbar(Scrollbar::Auto)
                 .scrollbar_gutter()
@@ -77,22 +90,32 @@ impl SepiaApp {
                     let (_, row) = ui
                         .column()
                         .w_fill()
-                        .h(74)
-                        .px(12)
-                        .gap(3)
+                        .h(row_height - 2.)
+                        .px(16)
+                        .py(6)
+                        .gap(4)
+                        .overflow_hidden()
                         .hover(|s| s.bg(hover))
                         .children_with_response(|ui| {
-                            if ui
-                                .button(hit.chapter.as_ref())
-                                .w_fill()
-                                .ghost()
-                                .small()
-                                .aria_label(format_args!("定位第 {} 处", i + 1))
-                                .clicked()
-                            {
+                            let label = format!("定位第 {} 处", i + 1);
+                            if super::drawer_action(ui, &label, row_height - 2.) {
                                 selected = Some(hit.selection.clone());
                             }
-                            ui.text(&hit.excerpt).text_sm().muted().line_clamp(2);
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text(hit.chapter.as_ref())
+                                    .w_fill()
+                                    .truncate()
+                                    .font_semibold();
+                                ui.text(i + 1).text_sm().muted().tabular_nums(true);
+                            });
+                            let (before, text, after) = hit.excerpt_parts();
+                            ui.rich_text::<()>(|t| {
+                                t.text(before).muted();
+                                t.text(text).font_bold().bg(highlight);
+                                t.text(after).muted();
+                            })
+                            .w_fill()
+                            .line_clamp(2);
                         });
                     if row.clicked() {
                         selected = Some(hit.selection.clone());
