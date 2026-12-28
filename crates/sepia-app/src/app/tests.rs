@@ -11,6 +11,12 @@ mod images;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+impl RenderResult {
+    fn rgba(&self) -> Arc<[u8]> {
+        self.page.as_ref().expect("rendered page").rgba()
+    }
+}
+
 #[test]
 fn initial_window_fits_scaled_work_area() {
     for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -140,7 +146,7 @@ fn worker_wakes_ui_and_reuses_layout_on_theme_change() {
         let previous = app.session.gens;
         app.set_theme(theme);
         let result = request(&mut app);
-        assert_eq!(result.rgba[..4], theme.palette().bg);
+        assert_eq!(result.rgba()[..4], theme.palette().bg);
         app.apply_result(result);
         wakes.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(app.session.current_anchor, anchor);
@@ -399,10 +405,7 @@ fn opening_and_closing_the_drawer_keeps_the_rendered_page_in_all_modes() {
         // The strip previously covered by the drawer must also be restored.
         assert!(target.snapshot().pixels[rows] == pixels);
         assert_eq!(app.session.latest_request.load(Ordering::Relaxed), request);
-        assert!(std::ptr::eq(
-            app.page_bitmap.as_ref().unwrap().rgba(),
-            bitmap.rgba()
-        ));
+        assert!(Arc::ptr_eq(app.page_bitmap.as_ref().unwrap(), &bitmap));
     }
 }
 
@@ -782,7 +785,7 @@ fn wide_pages_recenter_without_reflow_until_the_reader_chooses_full_width() {
         ctx.frame(&mut surface, &mut app);
         let page = receive_page(&app);
         assert_eq!(page.request_id, previous + 1);
-        assert_eq!(page.width, app.viewport_phys.0);
+        assert_eq!(page.page.as_ref().unwrap().size().0, app.viewport_phys.0);
         app.apply_result(page);
         ctx.frame(&mut surface, &mut app);
     }
@@ -793,7 +796,7 @@ fn wide_pages_recenter_without_reflow_until_the_reader_chooses_full_width() {
     ctx.frame(&mut surface, &mut app);
     assert_eq!(bounds(&ctx, "Sepia reading page"), centered);
     let full = receive_page(&app);
-    assert_eq!(full.width, 2225);
+    assert_eq!(full.page.as_ref().unwrap().size().0, 2225);
     app.apply_result(full);
     ctx.frame(&mut surface, &mut app);
     assert!(bounds(&ctx, "Sepia reading page").unwrap().x0 < 7.);
@@ -1668,23 +1671,29 @@ fn reflow_preserves_pending_cross_chapter_spread_turns() {
 fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let (mut app, _wakes) = reader((400, 430));
     let left = request(&mut app);
-    let first = left.rgba.clone();
+    let first = left.rgba();
     let count = left.page_count;
     app.apply_result(left);
     app.turn_page(1);
     let right = request(&mut app);
-    let second = right.rgba.clone();
+    let second = right.rgba();
     let anchor = right.anchor.clone();
     app.apply_result(right);
 
     app.set_viewport((801, 430), 1.0);
     app.set_mode(ReadingMode::Spread);
     let spread = request(&mut app);
-    assert_eq!(spread.width, 801);
+    assert_eq!(spread.page.as_ref().unwrap().size().0, 801);
     assert_eq!(spread.page_count, count.div_ceil(2));
     assert_eq!(spread.page_index, 0);
     assert_eq!(spread.anchor, anchor);
-    for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+    for (y, row) in spread
+        .rgba()
+        .as_chunks::<{ 801 * 4 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let range = y * 1600..(y + 1) * 1600;
         assert_eq!(&row[..1600], &first[range.clone()], "left row {y}");
         assert_eq!(&row[1604..], &second[range], "right row {y}");
@@ -1698,7 +1707,7 @@ fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let back = request(&mut app);
     assert_eq!(back.anchor, anchor);
     assert_eq!(back.page_index, 1);
-    assert_eq!(back.rgba, second);
+    assert_eq!(back.rgba(), second);
 }
 
 #[test]
@@ -1708,7 +1717,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     app.set_mode(ReadingMode::Scroll);
     let start = request(&mut app);
     assert!(start.layout_reused);
-    let pixels = start.rgba.clone();
+    let pixels = start.rgba();
     app.apply_result(start);
     app.scroll_by(75.0);
     let moved = request(&mut app);
@@ -1718,7 +1727,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     // The first visible column is now 75px farther into the same text.
     assert_eq!(
         &pixels[119 * stride..274 * stride],
-        &moved.rgba[44 * stride..199 * stride]
+        &moved.rgba()[44 * stride..199 * stride]
     );
     app.apply_result(moved);
     let original = app.session.current_anchor.clone();
@@ -1735,7 +1744,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     app.set_theme(ThemeKind::Night);
     let night = request(&mut app);
     assert_eq!(
-        night.rgba[100 * stride..100 * stride + 4],
+        night.rgba()[100 * stride..100 * stride + 4],
         ThemeKind::Night.palette().bg
     );
     app.apply_result(night);
@@ -1780,7 +1789,7 @@ fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
     app.scroll_by(40.0);
     let start = request(&mut app);
     assert_eq!(start.scroll.unwrap().offset, 80);
-    let original = start.rgba.clone();
+    let original = start.rgba();
     let misses = start.stats.page_misses;
     app.apply_result(start);
 
@@ -1795,7 +1804,7 @@ fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
     app.scroll_by(-2.0);
     let back = request(&mut app);
     assert_eq!(back.scroll.unwrap().offset, 80);
-    assert!(back.rgba == original);
+    assert!(back.rgba() == original);
 }
 
 #[test]
@@ -1958,7 +1967,7 @@ fn scroll_starts_at_the_figure_above_its_caption() {
     let first = request(&mut app);
     assert_eq!(first.scroll.unwrap().offset, 0);
     assert!(first.scroll.unwrap().limit > 0);
-    assert!(first.rgba.as_chunks::<4>().0.contains(&[10, 20, 30, 255]));
+    assert!(first.rgba().as_chunks::<4>().0.contains(&[10, 20, 30, 255]));
     app.apply_result(first);
 
     app.set_mode(ReadingMode::Single);
@@ -2003,7 +2012,7 @@ fn rapid_theme_changes_keep_the_reader_and_settings_on_the_same_palette() {
         }
         assert_eq!(*reader.theme(), shown);
         let result = receive_page(&app);
-        assert_eq!(result.rgba[..4], kind.palette().bg);
+        assert_eq!(result.rgba()[..4], kind.palette().bg);
         app.apply_result(result);
         for frame in 0..frames {
             now += Duration::from_millis(16);
@@ -3256,7 +3265,7 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     let gray = request(&mut app);
     let offset_before = gray.scroll.unwrap().offset;
     assert!(offset_before > 0);
-    let gray_rgba = gray.rgba.clone();
+    let gray_rgba = gray.rgba();
     app.apply_result(gray);
 
     app.set_subpixel_mode(SubpixelMode::LcdRgb);
@@ -3264,8 +3273,8 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     assert!(rgb.layout_reused);
     assert!(!rgb.from_cache);
     assert_eq!(rgb.scroll.unwrap().offset, offset_before);
-    assert!(rgb.rgba != gray_rgba);
-    let rgb_rgba = rgb.rgba.clone();
+    assert!(rgb.rgba() != gray_rgba);
+    let rgb_rgba = rgb.rgba();
     app.apply_result(rgb);
 
     // Subsequent scrolling reuses the refreshed LCD RGB framebuffer instead of stale Grayscale rows.
@@ -3273,33 +3282,33 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     let scrolled_rgb = request(&mut app);
     let offset_after = scrolled_rgb.scroll.unwrap().offset;
     assert!(offset_after > offset_before);
-    let scrolled_rgb_rgba = scrolled_rgb.rgba.clone();
+    let scrolled_rgb_rgba = scrolled_rgb.rgba();
     app.apply_result(scrolled_rgb);
 
     app.set_subpixel_mode(SubpixelMode::LcdBgr);
     let bgr = request(&mut app);
     assert!(bgr.layout_reused);
     assert_eq!(bgr.scroll.unwrap().offset, offset_after);
-    assert!(bgr.rgba != scrolled_rgb_rgba);
+    assert!(bgr.rgba() != scrolled_rgb_rgba);
     app.apply_result(bgr);
 
     app.set_subpixel_mode(SubpixelMode::LcdRgb);
     let fresh_rgb = request(&mut app);
     assert_eq!(fresh_rgb.scroll.unwrap().offset, offset_after);
-    assert!(fresh_rgb.rgba == scrolled_rgb_rgba);
+    assert!(fresh_rgb.rgba() == scrolled_rgb_rgba);
     app.apply_result(fresh_rgb);
 
     app.set_subpixel_mode(SubpixelMode::Grayscale);
     let back_gray = request(&mut app);
     assert_eq!(back_gray.scroll.unwrap().offset, offset_after);
-    assert!(back_gray.rgba != scrolled_rgb_rgba);
+    assert!(back_gray.rgba() != scrolled_rgb_rgba);
     app.apply_result(back_gray);
 
     app.scroll_by(-16.0);
     let back_origin = request(&mut app);
     assert_eq!(back_origin.scroll.unwrap().offset, offset_before);
-    assert!(back_origin.rgba == gray_rgba);
-    assert!(back_origin.rgba != rgb_rgba);
+    assert!(back_origin.rgba() == gray_rgba);
+    assert!(back_origin.rgba() != rgb_rgba);
 }
 
 fn write_titled_library_book(path: &Path, title: &str, author: &str, color: [u8; 4]) {
@@ -3452,12 +3461,12 @@ fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
         app.jump_to_chapter(spine, None, PageTarget::START);
         let first = request(&mut app);
         let count = first.page_count;
-        let mut pages = vec![first.rgba.clone()];
+        let mut pages = vec![first.rgba()];
         app.apply_result(first);
         for _ in 1..count {
             app.turn_page(1);
             let page = request(&mut app);
-            pages.push(page.rgba.clone());
+            pages.push(page.rgba());
             app.apply_result(page);
         }
         single_pages.push(pages);
@@ -3470,8 +3479,14 @@ fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
     assert_eq!(single_pages[3].len(), 1);
 
     let assert_halves = |spread: &RenderResult, left: &[u8], right: Option<&[u8]>, bg: [u8; 4]| {
-        assert_eq!(spread.width, 801);
-        for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+        assert_eq!(spread.page.as_ref().unwrap().size().0, 801);
+        for (y, row) in spread
+            .rgba()
+            .as_chunks::<{ 801 * 4 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let range = y * 1600..(y + 1) * 1600;
             assert_eq!(&row[..1600], &left[range.clone()], "left row {y}");
             if let Some(right) = right {

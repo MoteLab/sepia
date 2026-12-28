@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
+use cpui::{App, AppControl, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use sepia_core::{
     BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
@@ -172,8 +172,7 @@ pub(crate) struct SepiaApp {
     settings_view: SettingsView,
     pub(crate) status_error: Option<String>,
 
-    /// Cached CPUI Bitmap reused verbatim across idle frames.
-    pub(crate) page_bitmap: Option<Bitmap>,
+    pub(crate) page_bitmap: Option<Arc<crate::presentation::PageView>>,
     page_theme: Option<ThemeKind>,
     page_width_limit: u32,
     page_revision: u64,
@@ -568,7 +567,7 @@ impl SepiaApp {
         self.last_stats = res.stats;
         self.last_layout_cache_bytes = res.layout_cache_bytes;
         self.regions = res.regions;
-        self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
+        self.page_bitmap = res.page;
         self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);
         self.page_revision = res.request_id;
         let persist_start = self.frame_log.as_ref().map(|_| Instant::now());
@@ -897,8 +896,7 @@ impl App for SepiaApp {
             let left = rect.x.max(self.page_clip_left);
             let clip = Rect::new(left, rect.y, rect.right() - left, rect.h);
             // The worker already rasterized at device resolution.
-            let (w, h) = page.size();
-            frame.pixels((rect.x, rect.y), w, h, page.rgba(), clip);
+            page.paint(frame, rect, clip);
         }
     }
 }

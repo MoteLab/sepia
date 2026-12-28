@@ -23,9 +23,17 @@ impl Regions {
     ) -> Self {
         let mut regions = Self::default();
         if let Some((map, pos)) = scrolling {
-            map.visible_pages(pos, |index, dy, clip| {
-                regions.append_page(doc, layout, index, 0.0, dy, clip, selection);
-            });
+            for (index, dy, clip) in map.visible_pages(pos) {
+                regions.append_page(
+                    doc,
+                    layout,
+                    index,
+                    0.0,
+                    dy as f32,
+                    clip.start as f32..clip.end as f32,
+                    selection,
+                );
+            }
         } else {
             regions.append_page(
                 doc,
