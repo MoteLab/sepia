@@ -1,17 +1,20 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Cursor, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sepia_core::{BookError, ResourceLimitKind};
+use sepia_core::{BookError, BookFile, ResourceLimitKind};
 use zip::ZipArchive;
 
 use crate::limits::{ResourceLimits, normalize_archive_root_path, read_bounded_with_hint};
 
+// Local headers are short and can be separated by megabytes of compressed
+// data. Coalesce nearby reads without pulling in 8 KiB for every distant one.
+const ZIP_READ_AHEAD: usize = 256;
+
 enum ArchiveReader {
-    File(File),
+    File(BufReader<BookFile>),
     Memory(Cursor<Vec<u8>>),
 }
 
@@ -25,10 +28,27 @@ impl Read for ArchiveReader {
 }
 
 impl Seek for ArchiveReader {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
-            ArchiveReader::File(f) => f.seek(pos),
+            ArchiveReader::File(f) => {
+                // zip seeks to each local header and then to its data. A
+                // regular absolute seek discards even a still-useful buffer.
+                if let SeekFrom::Start(target) = pos
+                    && let Some(delta) = target.checked_signed_diff(f.stream_position()?)
+                {
+                    f.seek_relative(delta)?;
+                    return Ok(target);
+                }
+                f.seek(pos)
+            }
             ArchiveReader::Memory(c) => c.seek(pos),
+        }
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        match self {
+            ArchiveReader::File(f) => f.stream_position(),
+            ArchiveReader::Memory(c) => c.stream_position(),
         }
     }
 }
@@ -51,8 +71,15 @@ pub struct EpubArchive {
 
 impl EpubArchive {
     pub fn open_file(path: &Path, limits: ResourceLimits) -> Result<Self, BookError> {
-        let file = File::open(path)?;
-        Self::from_reader(ArchiveReader::File(file), limits)
+        Self::from_file(BookFile::open(path)?, limits)
+    }
+
+    pub(crate) fn from_file(mut file: BookFile, limits: ResourceLimits) -> Result<Self, BookError> {
+        file.rewind()?;
+        Self::from_reader(
+            ArchiveReader::File(BufReader::with_capacity(ZIP_READ_AHEAD, file)),
+            limits,
+        )
     }
 
     pub fn open_bytes(bytes: Vec<u8>, limits: ResourceLimits) -> Result<Self, BookError> {
@@ -90,14 +117,10 @@ impl EpubArchive {
             if file.is_dir() {
                 continue;
             }
-            let raw_name = file
-                .name()
-                .map_err(|e| {
-                    BookError::InvalidArchive(format!("invalid ZIP entry name {idx}: {e}"))
-                })?
-                .into_owned();
+            let raw_name = file.name().map_err(|e| {
+                BookError::InvalidArchive(format!("invalid ZIP entry name {idx}: {e}"))
+            })?;
             let size = file.size();
-            drop(file);
 
             if let Ok(norm) = normalize_archive_root_path(&raw_name) {
                 let meta = EntryMeta {
@@ -224,5 +247,31 @@ impl EpubArchive {
             &normalized,
             meta.uncompressed_size.min(usize::MAX as u64) as usize,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_seeks_across_and_within_the_read_buffer_return_the_right_bytes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/archive.rs");
+        let expected = std::fs::read(&path).unwrap();
+        let file = BookFile::open(path).unwrap();
+        let mut reader = ArchiveReader::File(BufReader::with_capacity(ZIP_READ_AHEAD, file));
+        let mut chunk = [0; 30];
+        for offset in [0, 80, 15, 254, 603, 861, 700, 20, expected.len() - 30] {
+            let position = reader.seek(SeekFrom::Start(offset as u64)).unwrap();
+            assert_eq!(position, offset as u64);
+            reader.read_exact(&mut chunk).unwrap();
+            let end = offset + chunk.len();
+            assert_eq!(chunk, expected[offset..end]);
+            assert_eq!(reader.stream_position().unwrap(), end as u64);
+        }
+        assert_eq!(reader.read(&mut chunk).unwrap(), 0);
+        reader.rewind().unwrap();
+        reader.read_exact(&mut chunk).unwrap();
+        assert_eq!(chunk, expected[..chunk.len()]);
     }
 }

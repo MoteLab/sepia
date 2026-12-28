@@ -1,4 +1,5 @@
 pub mod atomic_file;
+mod book_file;
 pub mod document;
 pub mod progress;
 pub mod source;
@@ -7,6 +8,7 @@ pub mod test_fixtures;
 
 use serde::{Deserialize, Serialize};
 
+pub use book_file::BookFile;
 pub use document::{
     BlockKind, BlockSpacing, BlockStyle, ChapterDoc, DOCUMENT_MODEL_VERSION, ImageBlockData,
     InlineSpan, InlineStyle, MAX_PARAGRAPH_CHUNK_BYTES, ReadingAnchor, SearchSegment,
