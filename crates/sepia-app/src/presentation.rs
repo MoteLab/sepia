@@ -1,5 +1,5 @@
 //! Reading modes operate on the worker's paginated lines, in physical pixels.
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use sepia_core::{ChapterDoc, ReadingAnchor, ThemePalette};
@@ -46,78 +46,197 @@ impl ReadingMode {
     }
 }
 
-/// Composes a left single-column rendered page and an optional right single-column
-/// rendered page (from the same chapter, next virtual chunk, or next chapter) into
-/// a full-viewport two-page spread with a subtle center divider rule.
-pub fn compose_spread(
-    left: &RenderedPage,
-    right: Option<&RenderedPage>,
-    viewport_width: u32,
-    margin_y_px: f32,
-    palette: ThemePalette,
-) -> RenderedPage {
-    let start = Instant::now();
-    let col_w = left.width as usize;
-    let width = viewport_width.max(1) as usize;
-    let height = left.height as usize;
-    let col_stride = col_w * 4;
-    let out_stride = width * 4;
-    let dx = width.saturating_sub(col_w);
-    let dx_bytes = dx * 4;
+/// A view borrows complete columns or clipped rows from the raster cache.
+/// The paper underneath already has the current palette's background color.
+#[derive(Clone)]
+pub struct PageView {
+    width: u32,
+    height: u32,
+    bands: Vec<Band>,
+    pub render_elapsed_us: u64,
+    pub from_cache: bool,
+    background: [u8; 4],
+}
 
-    let mut rgba: Arc<[u8]> = std::iter::repeat_n(0u8, out_stride * height).collect();
-    let buf = Arc::get_mut(&mut rgba).expect("freshly allocated spread buffer");
+#[derive(Clone)]
+struct Band {
+    x: u32,
+    y: u32,
+    width: u32,
+    rows: u32,
+    start: usize,
+    pixels: Arc<[u8]>,
+    missing_glyphs: bool,
+}
 
-    for y in 0..height {
-        let dst = &mut buf[y * out_stride..(y + 1) * out_stride];
-        let src_range = y * col_stride..(y + 1) * col_stride;
-        dst[..col_stride].copy_from_slice(&left.rgba[src_range.clone()]);
-        if dx_bytes > col_stride {
-            fill_rgba(&mut dst[col_stride..dx_bytes], palette.bg);
-        }
-        if let Some(right) = right {
-            dst[dx_bytes..dx_bytes + col_stride].copy_from_slice(&right.rgba[src_range]);
-        } else {
-            fill_rgba(&mut dst[dx_bytes..], palette.bg);
-        }
-    }
-
-    // Draw the 1px vertical spine rule matching sepia-render's FillKind::Rule alpha blend.
-    let rule_x = col_w.min(width.saturating_sub(1));
-    let rule_h = (height as f32 - 2.0 * margin_y_px).max(1.0);
-    let y0 = (margin_y_px.floor() as i32).clamp(0, height as i32) as usize;
-    let y1 = ((margin_y_px + rule_h).ceil() as i32).clamp(0, height as i32) as usize;
-    const RULE_ALPHA: u32 = 90;
-    const INV_ALPHA: u32 = 255 - RULE_ALPHA;
-    let sr = palette.muted[0] as u32 * RULE_ALPHA;
-    let sg = palette.muted[1] as u32 * RULE_ALPHA;
-    let sb = palette.muted[2] as u32 * RULE_ALPHA;
-    for y in y0..y1 {
-        let off = y * out_stride + rule_x * 4;
-        buf[off] = div255_round(sr + buf[off] as u32 * INV_ALPHA);
-        buf[off + 1] = div255_round(sg + buf[off + 1] as u32 * INV_ALPHA);
-        buf[off + 2] = div255_round(sb + buf[off + 2] as u32 * INV_ALPHA);
-        buf[off + 3] = 255;
-    }
-
-    let from_cache = left.from_cache && right.is_none_or(|r| r.from_cache);
-    let render_elapsed_us = left
-        .render_elapsed_us
-        .saturating_add(right.map_or(0, |r| r.render_elapsed_us))
-        .saturating_add(start.elapsed().as_micros() as u64);
-    RenderedPage {
-        width: viewport_width.max(1),
-        height: left.height,
-        rgba,
-        render_elapsed_us,
-        from_cache,
+impl Band {
+    fn data(&self) -> &[u8] {
+        &self.pixels[self.start..self.start + self.rows as usize * self.width as usize * 4]
     }
 }
 
-#[inline(always)]
-fn div255_round(v: u32) -> u8 {
-    let t = v + 128;
-    ((t + (t >> 8)) >> 8) as u8
+/// Keep a single span per row. Interior spaces are cheaper to paint than
+/// to split into individual draws. The last partial group can include ink.
+#[inline]
+fn ink_span<'a>(row: &'a [u8], paper: &[[u8; 4]; 16]) -> Option<(usize, &'a [u8])> {
+    let paper = paper.as_flattened();
+    let mut pixels = row;
+    while let Some(rest) = pixels.strip_prefix(paper) {
+        pixels = rest;
+    }
+    let offset = (row.len() - pixels.len()) / 4;
+    while let Some(rest) = pixels.strip_suffix(paper) {
+        pixels = rest;
+    }
+    if pixels.len() < paper.len() && pixels == &paper[..pixels.len()] {
+        None
+    } else {
+        Some((offset, pixels))
+    }
+}
+
+impl PageView {
+    fn new(width: u32, height: u32, palette: ThemePalette) -> Self {
+        Self {
+            width,
+            height,
+            bands: Vec::new(),
+            render_elapsed_us: 0,
+            from_cache: true,
+            background: palette.bg,
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn missing_glyphs(&self) -> bool {
+        self.bands.iter().any(|band| band.missing_glyphs)
+    }
+
+    fn push(&mut self, page: RenderedPage, x: u32, y: u32, first: u32, rows: u32) {
+        let stride = page.width as usize * 4;
+        let start = first as usize * stride;
+        // Hundreds of very short pages may fit on screen. Only the first
+        // two may pin a full cache entry; retain just the rows after that.
+        let (pixels, start) = if self.bands.len() >= 2 && rows < page.height {
+            (
+                Arc::from(&page.rgba[start..start + rows as usize * stride]),
+                0,
+            )
+        } else {
+            (page.rgba, start)
+        };
+        self.from_cache &= page.from_cache;
+        self.render_elapsed_us += page.render_elapsed_us;
+        self.bands.push(Band {
+            x,
+            y,
+            width: page.width,
+            rows,
+            start,
+            pixels,
+            missing_glyphs: page.missing_glyphs,
+        });
+    }
+
+    pub fn single(page: RenderedPage, palette: ThemePalette) -> Self {
+        let mut view = Self::new(page.width, page.height, palette);
+        view.push(page, 0, 0, 0, view.height);
+        view
+    }
+
+    pub fn spread(
+        left: RenderedPage,
+        right: Option<RenderedPage>,
+        width: u32,
+        margin: f32,
+        palette: ThemePalette,
+    ) -> Self {
+        let start = Instant::now();
+        let height = left.height;
+        let column = left.width;
+        let mut view = Self::new(width, height, palette);
+        view.push(left, 0, 0, 0, height);
+        if let Some(page) = right {
+            view.push(page, width - column, 0, 0, height);
+        }
+        // Blend the hairline over the first pixel of the right page for an
+        // even width. An odd width leaves a single paper pixel between pages.
+        let top = (margin.floor() as u32).min(height);
+        let bottom = ((margin + (height as f32 - 2.0 * margin).max(1.)).ceil() as u32).min(height);
+        if top < bottom {
+            let right = view.bands.get(1).filter(|band| band.x == column);
+            let mut rule = Vec::with_capacity((bottom - top) as usize * 4);
+            for y in top..bottom {
+                let mut color = palette.bg;
+                if let Some(band) = right {
+                    let pixel = y as usize * column as usize * 4;
+                    color.copy_from_slice(&band.pixels[pixel..pixel + 4]);
+                }
+                for (channel, ink) in color[..3].iter_mut().zip(palette.muted) {
+                    *channel =
+                        ((u32::from(ink) * 90 + u32::from(*channel) * 165 + 127) / 255) as u8;
+                }
+                rule.extend_from_slice(&color);
+            }
+            view.bands.push(Band {
+                x: column,
+                y: top,
+                width: 1,
+                rows: bottom - top,
+                start: 0,
+                pixels: rule.into(),
+                missing_glyphs: false,
+            });
+        }
+        view.render_elapsed_us += start.elapsed().as_micros() as u64;
+        view
+    }
+
+    pub fn paint(&self, frame: &mut cpui::Frame<'_>, rect: cpui::Rect, clip: cpui::Rect) {
+        let scale = frame.scale();
+        // Round the origin only once. Both the hit boxes and the raster
+        // offsets are expressed in whole device pixels relative to it.
+        let left = (rect.x * scale).round();
+        let top = (rect.y * scale).round();
+        // The panel has already painted the paper. Skip whole groups of 16
+        // paper pixels on both edges, including the blank rows between lines.
+        let paper = [self.background; 16];
+        for band in &self.bands {
+            let stride = band.width as usize * 4;
+            let x = left + band.x as f32;
+            let y = top + band.y as f32;
+            for (i, row) in band.data().chunks_exact(stride).enumerate() {
+                let Some((offset, pixels)) = ink_span(row, &paper) else {
+                    continue;
+                };
+                let at = ((x + offset as f32) / scale, (y + i as f32) / scale);
+                frame.pixels(at, (pixels.len() / 4) as u32, 1, pixels, clip);
+            }
+        }
+    }
+
+    /// Reference pixels for the layout and navigation regression suite.
+    #[cfg(test)]
+    pub fn rgba(&self) -> Arc<[u8]> {
+        let stride = self.width as usize * 4;
+        let mut image = self
+            .background
+            .repeat(self.width as usize * self.height as usize);
+        for band in &self.bands {
+            for (i, row) in band
+                .data()
+                .chunks_exact(band.width as usize * 4)
+                .enumerate()
+            {
+                let start = (band.y as usize + i) * stride + band.x as usize * 4;
+                image[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        image.into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,15 +255,16 @@ pub struct ScrollMap {
     margin: u32,
     visible: u32,
     step: u32,
-    previous: Option<ScrollFrame>,
+    previous: Option<PreviousView>,
 }
 
-struct ScrollFrame {
-    offset: u32,
-    paint_generation: u64,
+// Only the display owns the last view. Reuse either visible page even if
+// it has already fallen out of the raster cache on a high-DPI display.
+struct PreviousView {
+    first_page: usize,
+    generation: u64,
     palette: ThemePalette,
-    /// Shared via Arc with the UI's currently displayed `page_bitmap` (cleared on mode/layout/shelf switches).
-    rgba: Arc<[u8]>,
+    view: Weak<PageView>,
 }
 
 impl ScrollMap {
@@ -185,10 +305,6 @@ impl ScrollMap {
         }
     }
 
-    pub fn clear_frame(&mut self) {
-        self.previous = None;
-    }
-
     pub fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.starts.capacity() * std::mem::size_of::<u32>()
     }
@@ -210,26 +326,20 @@ impl ScrollMap {
             .min(self.starts.len() - 2)
     }
 
-    /// Same viewport transform used when copying rows from cached page images.
+    /// Device pixel shift and the exact half-open range for each page body.
     pub fn visible_pages(
         &self,
         pos: ScrollPosition,
-        mut visit: impl FnMut(usize, f32, std::ops::Range<f32>),
-    ) {
+    ) -> impl Iterator<Item = (usize, i64, std::ops::Range<u32>)> + '_ {
         let end = pos.offset.saturating_add(self.visible);
-        for index in self.page_at(pos.offset)..self.starts.len() - 1 {
-            let top = self.starts[index];
-            if top >= end {
-                break;
-            }
-            let from = top.max(pos.offset) - pos.offset + self.margin;
-            let to = self.starts[index + 1].min(end) - pos.offset + self.margin;
-            visit(
-                index,
-                (i64::from(top) - i64::from(pos.offset)) as f32,
-                from as f32..to as f32,
-            );
-        }
+        (self.page_at(pos.offset)..self.starts.len() - 1)
+            .take_while(move |&i| self.starts[i] < end)
+            .map(move |i| {
+                let top = self.starts[i];
+                let from = top.max(pos.offset) - pos.offset + self.margin;
+                let to = self.starts[i + 1].min(end) - pos.offset + self.margin;
+                (i, i64::from(top) - i64::from(pos.offset), from..to)
+            })
     }
 
     pub fn at_anchor(&self, page: &PageLayout, anchor: &ReadingAnchor) -> ScrollPosition {
@@ -285,76 +395,80 @@ impl ScrollMap {
         (index, anchor, pos)
     }
 
-    /// The renderer caches full pages. A wheel event copies only visible rows,
-    /// never allocating an image as tall as the entire book or chapter.
+    /// Share the same row boundaries with footnote hit testing and highlights.
     pub fn render(
         &mut self,
         chapter: &ChapterLayout,
         pos: ScrollPosition,
         palette: ThemePalette,
-        paint_generation: u64,
+        generation: u64,
         mut page: impl FnMut(usize) -> Option<RenderedPage>,
-    ) -> Option<RenderedPage> {
+    ) -> Option<Arc<PageView>> {
         let start = Instant::now();
-        let width = chapter.viewport_width_px;
-        let height = chapter.viewport_height_px;
-        let stride = width as usize * 4;
-        let total_bytes = stride * height as usize;
-        let mut rgba: Arc<[u8]> = std::iter::repeat_n(0u8, total_bytes).collect();
-        let buf = Arc::get_mut(&mut rgba).expect("freshly allocated scroll buffer");
-        let top_bytes = (self.margin as usize * stride).min(total_bytes);
-        fill_rgba(&mut buf[..top_bytes], palette.bg);
-        let mut cursor = top_bytes;
-        let mut from_cache = true;
-        let end = pos.offset.saturating_add(self.visible);
+        let mut view = PageView::new(
+            chapter.viewport_width_px,
+            chapter.viewport_height_px,
+            palette,
+        );
         let previous = self
             .previous
             .as_ref()
-            .filter(|p| p.paint_generation == paint_generation && p.palette == palette);
-        for index in self.page_at(pos.offset)..self.starts.len() - 1 {
-            let top = self.starts[index];
-            if top >= end {
-                break;
-            }
-            let first = top.max(pos.offset);
-            let last = self.starts[index + 1].min(end);
-            let len = (last - first) as usize * stride;
-            // A high-DPI page may evict its neighbor. Reuse the displayed
-            // rows so only pages with newly exposed content need a lookup.
-            if let Some(prev) = previous
-                && first >= prev.offset
-                && last <= prev.offset.saturating_add(self.visible)
-            {
-                let src = (first - prev.offset + self.margin) as usize * stride;
-                buf[cursor..cursor + len].copy_from_slice(&prev.rgba[src..src + len]);
-                cursor += len;
-                continue;
-            }
-            let tile = page(index)?;
-            from_cache &= tile.from_cache;
-            let src = (first - top + self.margin) as usize * stride;
-            buf[cursor..cursor + len].copy_from_slice(&tile.rgba[src..src + len]);
-            cursor += len;
+            .filter(|p| p.generation == generation && p.palette == palette)
+            .and_then(|p| Some((p.first_page, p.view.upgrade()?)));
+        let page_bytes = view.width as usize * view.height as usize * 4;
+        for (index, dy, clip) in self.visible_pages(pos) {
+            let first = (i64::from(clip.start) - dy) as u32;
+            let retained = previous.as_ref().and_then(|(start, old)| {
+                old.bands
+                    .get(index.checked_sub(*start)?)
+                    .filter(|band| band.pixels.len() == page_bytes)
+            });
+            let tile = match retained {
+                Some(band) => RenderedPage {
+                    width: view.width,
+                    height: view.height,
+                    rgba: band.pixels.clone(),
+                    from_cache: true,
+                    render_elapsed_us: 0,
+                    missing_glyphs: band.missing_glyphs,
+                },
+                None => page(index)?,
+            };
+            view.push(tile, 0, clip.start, first, clip.end - clip.start);
         }
-        fill_rgba(&mut buf[cursor..], palette.bg);
-        self.previous = Some(ScrollFrame {
-            offset: pos.offset,
-            paint_generation,
+        view.render_elapsed_us = start.elapsed().as_micros() as u64;
+        let view = Arc::new(view);
+        self.previous = Some(PreviousView {
+            first_page: self.page_at(pos.offset),
+            generation,
             palette,
-            rgba: rgba.clone(),
+            view: Arc::downgrade(&view),
         });
-        Some(RenderedPage {
-            width,
-            height,
-            rgba,
-            render_elapsed_us: start.elapsed().as_micros() as u64,
-            from_cache,
-        })
+        Some(view)
     }
 }
 
-fn fill_rgba(dst: &mut [u8], bg: [u8; 4]) {
-    for px in dst.as_chunks_mut::<4>().0 {
-        *px = bg;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cropped_row_keeps_every_non_paper_pixel() {
+        let bg = [246u8, 244, 238, 255];
+        let paper = [bg; 16];
+        for width in 1..80 {
+            let mut row = bg.repeat(width);
+            assert!(ink_span(&row, &paper).is_none());
+            for pixel in 0..width {
+                for channel in 0..4 {
+                    let index = pixel * 4 + channel;
+                    row[index] ^= 1;
+                    let (left, data) = ink_span(&row, &paper).unwrap();
+                    assert!(left <= pixel && left + data.len() / 4 > pixel);
+                    assert_eq!(data, &row[left * 4..left * 4 + data.len()]);
+                    row[index] ^= 1;
+                }
+            }
+        }
     }
 }

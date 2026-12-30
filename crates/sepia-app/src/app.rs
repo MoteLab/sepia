@@ -1,5 +1,7 @@
+mod close;
 mod cover;
 mod library;
+mod open;
 mod progress;
 mod settings;
 #[cfg(test)]
@@ -12,26 +14,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cpui::{App, AppControl, Bitmap, Frame, Rect, Ui, Waker, Window};
+use cpui::{App, AppControl, Frame, Rect, Ui, Waker, Window};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use sepia_core::{
     BookId, BookSource, JsonProgressStore, PlainTextBook, ReadingAnchor, SubpixelMode, ThemeKind,
-    TocItem, book_key_for_path,
+    TocItem,
 };
-use sepia_epub::EpubBook;
 use sepia_render::RenderCacheStats;
 
 use crate::cli::CliArgs;
 use crate::frame_log::{Action, FrameLog, Trace};
 use crate::presentation::ReadingMode;
 use crate::scheduler::{Plan, Scheduler};
-use crate::session::{PageTarget, ReadingSession};
+use crate::session::{PageTarget, ReadingSession, Turn};
 use crate::worker::{RenderRequest, RenderResult, WorkerCommand, spawn_render_worker};
 use cover::CoverLoader;
 use progress::ProgressWriter;
 use settings::{Settings, SettingsFile};
 use view::SettingsView;
 use view::{DEFAULT_SIZE, EmptyWindow, MIN_SIZE};
+pub(crate) use window::interface_fonts;
 use window::{TITLE, Windows};
 
 struct FlatTocRow {
@@ -72,6 +74,7 @@ pub(crate) struct BookEntry {
     label: String,
     /// Canonical path for opening the book and importing legacy progress (`None` for ephemeral built-in samples).
     book_key: Option<String>,
+    probe: Option<sepia_storage::Probe>,
     pub(crate) book: Arc<dyn BookSource>,
     flat_toc: Vec<FlatTocRow>,
     toc_by_spine: Arc<[toc::ChapterToc]>,
@@ -81,6 +84,15 @@ pub(crate) struct BookEntry {
 }
 
 impl BookEntry {
+    fn empty() -> Self {
+        Self::from_source(
+            BookId(0),
+            "Sepia",
+            None,
+            Arc::new(PlainTextBook::single_chapter("Sepia", "empty", "")),
+        )
+    }
+
     fn from_source(
         id: BookId,
         label: impl Into<String>,
@@ -101,6 +113,7 @@ impl BookEntry {
             id,
             label: label.into(),
             book_key,
+            probe: None,
             book,
             flat_toc,
             toc_by_spine,
@@ -147,6 +160,7 @@ pub(crate) struct SepiaApp {
 
     pub(crate) settings: Settings,
     settings_file: Option<SettingsFile>,
+    settings_result: Option<Receiver<bool>>,
     windows: Windows,
     notice: Option<&'static str>,
     pub(crate) session: ReadingSession,
@@ -156,6 +170,8 @@ pub(crate) struct SepiaApp {
     scale_factor: f32,
 
     scheduler: Scheduler,
+    opening: Option<open::PendingOpen>,
+    failed_path: Option<PathBuf>,
     presented: Option<u64>,
     after_paint: Option<Plan>,
     cover: CoverLoader,
@@ -172,8 +188,7 @@ pub(crate) struct SepiaApp {
     settings_view: SettingsView,
     pub(crate) status_error: Option<String>,
 
-    /// Cached CPUI Bitmap reused verbatim across idle frames.
-    pub(crate) page_bitmap: Option<Bitmap>,
+    pub(crate) page_bitmap: Option<Arc<crate::presentation::PageView>>,
     page_theme: Option<ThemeKind>,
     page_width_limit: u32,
     page_revision: u64,
@@ -189,8 +204,12 @@ pub(crate) struct SepiaApp {
     library_dir: Option<PathBuf>,
     library: Option<library::Client>,
     progress: Option<ProgressWriter>,
+    restoring_json: Option<Receiver<progress::RestoreResult>>,
+    navigation_at: Option<i64>,
     restore_failed: bool,
-    close_failed: bool,
+    closing: Option<close::Closing>,
+    close_error: Option<&'static str>,
+    waker: Option<Waker>,
 
     worker_tx: Option<Sender<WorkerCommand>>,
     pub(crate) worker_rx: Option<Receiver<RenderResult>>,
@@ -211,6 +230,7 @@ impl SepiaApp {
             is_sample_mode: true,
             settings: Settings::default(),
             settings_file: None,
+            settings_result: None,
             windows: Windows::default(),
             notice: None,
             chapter_title: initial_title,
@@ -218,6 +238,8 @@ impl SepiaApp {
             viewport_phys: (0, 0),
             scale_factor: 1.0,
             scheduler: Scheduler::default(),
+            opening: None,
+            failed_path: None,
             presented: None,
             after_paint: None,
             cover: CoverLoader::default(),
@@ -248,21 +270,19 @@ impl SepiaApp {
             library_dir: None,
             library: None,
             progress: progress_store.map(ProgressWriter::new),
+            restoring_json: None,
+            navigation_at: None,
             restore_failed: false,
-            close_failed: false,
+            closing: None,
+            close_error: None,
+            waker: None,
             worker_tx: None,
             worker_rx: None,
         }
     }
 
     pub(crate) fn empty(progress_store: Option<JsonProgressStore>) -> Self {
-        let placeholder = BookEntry::from_source(
-            BookId(1),
-            "Sepia",
-            None,
-            Arc::new(PlainTextBook::single_chapter("Sepia", "empty", "")),
-        );
-        let mut app = Self::from_samples(vec![placeholder], progress_store);
+        let mut app = Self::from_samples(vec![BookEntry::empty()], progress_store);
         app.is_sample_mode = false;
         app
     }
@@ -271,14 +291,15 @@ impl SepiaApp {
         path: &Path,
         progress_store: Option<JsonProgressStore>,
     ) -> Result<Self, String> {
-        let epub = EpubBook::open(path).map_err(|e| e.to_string())?;
-        let book_key = book_key_for_path(path);
-        let title = epub.metadata().title.clone();
-        let entry = BookEntry::from_source(BookId(1), title, Some(book_key), Arc::new(epub));
+        let entry = BookEntry::from_epub(BookId(1), path)?;
         let mut app = Self::from_samples(vec![entry], progress_store);
         app.is_sample_mode = false;
         app.restore_saved_progress_for_active();
         Ok(app)
+    }
+
+    fn has_book(&self) -> bool {
+        self.active_entry().id != BookId(0)
     }
 
     fn active_entry(&self) -> &BookEntry {
@@ -299,7 +320,36 @@ impl SepiaApp {
             writer.flush();
             return;
         };
-        let Ok(saved) = writer.restore(key) else {
+        if !self.is_sample_mode
+            && let Some(waker) = &self.waker
+        {
+            self.restoring_json = Some(writer.begin_restore(key, &self.scheduler, waker.clone()));
+            return;
+        }
+        let saved = writer.restore(key);
+        self.restore_json(saved);
+    }
+
+    fn poll_json(&mut self) {
+        let Some(pending) = &self.restoring_json else {
+            return;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err(()),
+        };
+        self.restoring_json = None;
+        if let Some(writer) = &mut self.progress {
+            writer.remember(&result);
+        }
+        self.restore_json(result);
+        self.schedule(Action::Open);
+    }
+
+    fn restore_json(&mut self, result: progress::RestoreResult) {
+        let entry = self.active_entry();
+        let Ok(saved) = result else {
             // Don't overwrite an unreadable position with a fallback first page.
             self.restore_failed = true;
             return;
@@ -312,7 +362,11 @@ impl SepiaApp {
     }
 
     fn retry_progress(&mut self) {
-        if self.restore_failed {
+        if self.restore_failed && self.library.is_some() {
+            if let Some(path) = self.active_entry().book_key.clone() {
+                self.open_epub_file(Path::new(&path));
+            }
+        } else if self.restore_failed {
             self.restore_saved_progress_for_active();
             if !self.restore_failed {
                 self.schedule(Action::Open);
@@ -325,13 +379,14 @@ impl SepiaApp {
     }
 
     fn persist_progress(&mut self) {
+        let at = self.navigation_at.take();
         if self.restore_failed {
             return;
         }
         let entry = &self.books[self.active_book_idx];
-        if let Some(client) = &mut self.library {
-            let queued = client.adopted(entry, &self.session);
-            if queued && let Some(shelf) = &mut self.shelf {
+        if let (Some(client), Some(at)) = (&self.library, at) {
+            client.adopted(entry, &self.session, at);
+            if let Some(shelf) = &mut self.shelf {
                 // The reader can return to the shelf before a turn finishes.
                 // Read after the save, including any newer position from another window.
                 shelf.refresh(client, None);
@@ -344,12 +399,14 @@ impl SepiaApp {
                 key,
                 &entry.book.metadata().title,
                 &self.session.current_anchor,
+                at,
             );
         }
     }
 
     pub(crate) fn progress_error(&self) -> bool {
         self.restore_failed
+            || self.close_error.is_some()
             || self.library.as_ref().is_some_and(library::Client::failed)
             || self.progress.as_ref().is_some_and(ProgressWriter::failed)
     }
@@ -367,33 +424,12 @@ impl SepiaApp {
         }
     }
 
-    pub(crate) fn open_epub_file(&mut self, path: &Path) {
-        match EpubBook::open(path) {
-            Ok(epub) => {
-                let id = BookId(self.next_book_id);
-                self.next_book_id += 1;
-                let book_key = book_key_for_path(path);
-                let title = epub.metadata().title.clone();
-                let entry = BookEntry::from_source(id, title, Some(book_key), Arc::new(epub));
-                if let Some(shelf) = self.shelf.take() {
-                    self.shelf_cache = shelf.into_cache();
-                }
-                self.books = vec![entry];
-                self.active_book_idx = 0;
-                self.is_sample_mode = false;
-                self.activate_book();
-            }
-            Err(e) => {
-                if self.shelf.is_some() {
-                    self.notice = Some("无法打开这本书，请检查文件位置或格式");
-                } else {
-                    self.clear_page(Some(format!("打开 EPUB 失败：{e}")));
-                }
-            }
-        }
+    fn navigation_in_flight(&self) -> bool {
+        self.navigation_at.is_some() || self.session.has_queued_turns()
     }
 
     pub(crate) fn start_worker(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
         if let Some(dir) = self.library_dir.take() {
             self.library = Some(library::Client::start(dir, waker.clone()));
             if self.shelf.is_some() {
@@ -455,18 +491,20 @@ impl SepiaApp {
     }
 
     pub(crate) fn schedule(&mut self, action: Action) {
-        self.schedule_input(action, None);
+        self.schedule_input(action, None, None);
     }
 
-    fn schedule_input(&mut self, action: Action, queued: Trace) {
+    fn schedule_input(&mut self, action: Action, queued: Trace, at: Option<i64>) {
         // A reversal or a new destination supersedes any page waiting for the drawer.
         self.deferred_page = None;
         // Explicit navigation supersedes the fallback used after a failed restore.
         if matches!(action, Action::Turn | Action::Jump) {
+            self.navigation_at = Some(at.unwrap_or_else(sepia_storage::interaction_time));
             if let Some(client) = &mut self.library {
                 client.navigation();
             } else {
                 self.restore_failed = false;
+                self.restoring_json = None;
             }
         }
         if let Some(log) = &mut self.frame_log {
@@ -476,6 +514,9 @@ impl SepiaApp {
     }
 
     pub(crate) fn dispatch_render(&mut self) {
+        if self.restoring_json.is_some() {
+            return;
+        }
         let Some(tx) = &self.worker_tx else {
             return;
         };
@@ -537,7 +578,12 @@ impl SepiaApp {
                 trace.failed();
             }
             self.session.chapter_failed();
-            self.clear_page(Some(format!("章节加载失败：{err}")));
+            self.navigation_at = None;
+            if self.shelf.is_some() {
+                self.release_reader();
+            } else {
+                self.clear_page(Some(format!("章节加载失败：{err}")));
+            }
             return;
         }
 
@@ -568,7 +614,7 @@ impl SepiaApp {
         self.last_stats = res.stats;
         self.last_layout_cache_bytes = res.layout_cache_bytes;
         self.regions = res.regions;
-        self.page_bitmap = Bitmap::from_rgba(res.width, res.height, res.rgba);
+        self.page_bitmap = res.page;
         self.page_theme = self.page_bitmap.as_ref().map(|_| self.settings.theme);
         self.page_revision = res.request_id;
         let persist_start = self.frame_log.as_ref().map(|_| Instant::now());
@@ -577,8 +623,27 @@ impl SepiaApp {
             log.record_persist(start.elapsed());
         }
 
-        while let Some((delta, trace)) = self.session.next_queued_turn() {
-            self.apply_turn(delta, trace);
+        self.replay_turns();
+    }
+
+    fn restoring_position(&self) -> bool {
+        self.restoring_json.is_some()
+            || self
+                .library
+                .as_ref()
+                .is_some_and(library::Client::restoring)
+    }
+
+    fn replay_turns(&mut self) {
+        // A relative turn belongs to the restored page. Only an explicit jump
+        // can supersede an earlier reading position before verification.
+        if !self.restoring_position() {
+            while let Some((delta, at, trace)) = self.session.next_queued_turn() {
+                self.apply_turn(delta, at, trace);
+            }
+        }
+        if self.shelf.is_some() {
+            self.finish_shelf_return();
         }
     }
 
@@ -644,7 +709,9 @@ impl SepiaApp {
     }
 
     fn activate_book(&mut self) {
-        self.close_failed = false;
+        self.navigation_at = None;
+        self.restoring_json = None;
+        self.close_error = None;
         self.note = None;
         self.search = None;
         self.selection = None;
@@ -694,11 +761,8 @@ impl SepiaApp {
     }
 
     fn scroll_by(&mut self, logical_pixels: f32) {
-        if self
-            .session
-            .scroll_by((logical_pixels * self.scale_factor).round() as i64)
-        {
-            self.schedule(Action::Turn);
+        if logical_pixels != 0. && self.settings.mode == ReadingMode::Scroll {
+            self.relative_turn(Turn::Scroll(logical_pixels));
         }
     }
 
@@ -797,21 +861,39 @@ impl SepiaApp {
     }
 
     pub(crate) fn turn_page(&mut self, delta: isize) {
-        if delta == 0 {
-            return;
+        if delta != 0 {
+            self.relative_turn(Turn::Page(delta));
         }
-        if self.session.page_count == 0 {
-            // Preserve the input time while waiting for the next page boundary.
-            let trace = self.frame_log.as_mut().map(|log| log.input(Action::Turn));
-            self.session.queue_turn(delta, trace);
-            return;
-        }
-        self.apply_turn(delta, None);
     }
 
-    pub(crate) fn apply_turn(&mut self, delta: isize, trace: Trace) {
-        if self.session.turn(delta) {
-            self.schedule_input(Action::Turn, trace);
+    fn relative_turn(&mut self, delta: Turn) {
+        if !self.has_book() {
+            return;
+        }
+        let at = sepia_storage::interaction_time();
+        if self.session.has_queued_turns()
+            || self.session.waiting_for_page(delta)
+            || self.restoring_position()
+        {
+            // A turn queued before a newer write in another window must never win on replay.
+            let trace = self.frame_log.as_mut().map(|log| log.input(delta.action()));
+            self.session.queue_turn(delta, at, trace);
+            return;
+        }
+        self.apply_turn(delta, at, None);
+    }
+
+    pub(crate) fn apply_turn(&mut self, delta: Turn, at: i64, trace: Trace) {
+        let moved = match delta {
+            Turn::ChapterStart(offset) => self.session.turn_chapter(offset, PageTarget::START),
+            Turn::ChapterEnd => self.session.turn_chapter(0, PageTarget::LastPage),
+            Turn::Page(direction) => self.session.turn(direction),
+            Turn::Line(pixels) | Turn::Scroll(pixels) => self
+                .session
+                .scroll_by((pixels * self.scale_factor).round() as i64),
+        };
+        if moved {
+            self.schedule_input(delta.action(), trace, Some(at));
         }
     }
 
@@ -858,22 +940,21 @@ impl SepiaApp {
 
 impl App for SepiaApp {
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.save_settings();
-        if self.windows.save().is_err() {
-            self.notice = Some("窗口尺寸未能保存到本地");
-        }
-        self.close_failed = self.progress.as_ref().is_some_and(|writer| !writer.flush())
-            || self.library.as_ref().is_some_and(|client| !client.flush());
-        !self.close_failed
+        self.request_close();
+        false
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // A page that finished while close_requested was flushing never reached the reader.
-        if !app.windows().contains(&self.windows.reader()) {
+        if !app.windows().contains(&Window::MAIN) {
             app.quit();
             return;
         }
-        self.finish_window_change(app);
+        if self.closing.is_some() {
+            if self.poll_close() {
+                app.close_window(Window::MAIN);
+            }
+            return;
+        }
         self.start_after_paint();
         if self.worker_tx.is_none() {
             self.start_worker(app.waker());
@@ -885,7 +966,13 @@ impl App for SepiaApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.draw(ui);
+        if self.closing.is_some() {
+            ui.column().fill().bg_surface().center().children(|ui| {
+                ui.text("正在保存…").muted();
+            });
+        } else {
+            self.draw(ui);
+        }
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
@@ -897,8 +984,7 @@ impl App for SepiaApp {
             let left = rect.x.max(self.page_clip_left);
             let clip = Rect::new(left, rect.y, rect.right() - left, rect.h);
             // The worker already rasterized at device resolution.
-            let (w, h) = page.size();
-            frame.pixels((rect.x, rect.y), w, h, page.rgba(), clip);
+            page.paint(frame, rect, clip);
         }
     }
 }
@@ -956,19 +1042,10 @@ pub(crate) fn run(cli: CliArgs) -> Result<(), cpui::Error> {
         return cpui::run(options, EmptyWindow);
     }
 
-    let mut app = if let Some(path) = cli.epub_path.as_deref() {
-        match SepiaApp::from_epub_path(path, progress_store.clone()) {
-            Ok(app) => app,
-            Err(err) => {
-                eprintln!("打开 EPUB 失败 ({}): {err}", path.display());
-                let mut app = SepiaApp::empty(progress_store);
-                app.clear_page(Some(format!("无法打开 {}：{err}", path.display())));
-                app
-            }
-        }
-    } else {
-        SepiaApp::empty(progress_store)
-    };
+    let mut app = SepiaApp::empty(progress_store);
+    if let Some(path) = cli.epub_path.as_deref() {
+        app.open_epub_file(path);
+    }
     if let Some(dirs) = crate::paths::app_dirs() {
         if app.progress.is_none() {
             app.library_dir = Some(dirs.data_local_dir.clone());

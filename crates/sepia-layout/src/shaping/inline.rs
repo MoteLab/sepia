@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use parley::{FontFamily, FontStyle, FontWeight, StyleProperty, VerticalAlign};
+use parley::{FontFamilyName, FontStyle, FontWeight, StyleProperty, VerticalAlign};
 use sepia_core::{BlockKind, ImageBlockData, InlineSpan, TextBlock};
 
 use crate::RunColorKind;
@@ -88,14 +88,14 @@ impl<'a> InlineText<'a> {
         (byte as u32, (count - before) as u32)
     }
 
-    pub(super) fn apply_styles<'b>(
+    pub(super) fn apply_styles(
         &self,
-        builder: &mut parley::RangedBuilder<'b, RunColorKind>,
+        builder: &mut parley::RangedBuilder<'_, RunColorKind>,
         block: &TextBlock,
         font_size: f32,
         block_cjk: bool,
-        latin_stack: &'b str,
-        mono_stack: &'b str,
+        latin_stack: &[FontFamilyName<'_>],
+        mono_stack: &[FontFamilyName<'_>],
     ) {
         let is_code = matches!(block.kind, BlockKind::CodeBlock);
         let text = self.text.as_ref();
@@ -103,10 +103,7 @@ impl<'a> InlineText<'a> {
         // while keeping fullwidth Chinese punctuation in the CJK reading font.
         if block_cjk && !is_code {
             for range in ascii_latin_runs(text) {
-                builder.push(
-                    StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(latin_stack))),
-                    range,
-                );
+                builder.push(latin_stack, range);
             }
         }
 
@@ -134,12 +131,12 @@ impl<'a> InlineText<'a> {
     }
 }
 
-fn push_inline_style<'a>(
-    builder: &mut parley::RangedBuilder<'a, RunColorKind>,
+fn push_inline_style(
+    builder: &mut parley::RangedBuilder<'_, RunColorKind>,
     range: std::ops::Range<usize>,
     style: sepia_core::InlineStyle,
     base_font_size: f32,
-    mono_stack: &'a str,
+    mono_stack: &[FontFamilyName<'_>],
     is_link: bool,
 ) {
     if style.bold {
@@ -155,10 +152,7 @@ fn push_inline_style<'a>(
         builder.push(StyleProperty::Strikethrough(true), range.clone());
     }
     if style.code {
-        builder.push(
-            StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(mono_stack))),
-            range.clone(),
-        );
+        builder.push(mono_stack, range.clone());
         builder.push(StyleProperty::FontSize(base_font_size * 0.9), range.clone());
     } else if style.superscript || style.subscript {
         builder.push(

@@ -4,19 +4,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use cpui::{
-    Align, Bitmap, ButtonVariant, Color, FileDialog, FillRule, IconName, Key, Painter, Path, Rect,
-    Response, Scrollbar, Shortcut, Theme, Ui,
+    Align, Bitmap, ButtonVariant, FileDialog, FillRule, IconName, Key, Path, Rect, Response,
+    Scrollbar, Shortcut, Theme, Ui,
 };
 use crossbeam_channel::Receiver;
 use sepia_storage::{LibraryId, ShelfBook};
 
-use super::{INSET, STATUSBAR_H, SepiaApp, TOOLBAR_H, window_buttons};
+use super::{SepiaApp, window_buttons};
 use crate::app::{
     library::{Client, ImportOutcome},
     window::app_icon,
 };
 
 use card::{BookAction, CARD_PAD};
+
+const TITLE_HEIGHT: f32 = 52.0;
 
 const SORTS: [&str; 3] = ["最近阅读", "按书名", "按作者"];
 const MAX_CACHED_COVERS: usize = 64;
@@ -195,20 +197,36 @@ impl Shelf {
     fn title_bar(&mut self, ui: &mut Ui<'_>, system: bool, modal: bool) {
         let theme = ui.theme();
         let width = ui.window_size().0;
-        let side = (3.0 * theme.control_height + 12.0).max(96.0);
-        let search_width = (width - 2.0 * (side + 10.0)).clamp(100.0, 360.0);
+        // Below 480 logical pixels the gear and window buttons need more
+        // space than the brand. Reserve their actual footprint before search.
+        let compact = width < 480.;
+        let controls = if system {
+            0.
+        } else {
+            3. * theme.control_height + 10.
+        };
+        let search_width = if compact {
+            width - 48. - controls - 60.
+        } else {
+            (width - 2. * (controls + 54.)).min(340.)
+        };
         ui.row()
             .w_fill()
-            .h(TOOLBAR_H.max(theme.control_height + 10.0))
+            .h(TITLE_HEIGHT.max(theme.control_height + 14.0))
             .px(10)
             .when(!system, |row| row.drag_window())
             .children(|ui| {
-                ui.row().w_fill().pl(4).gap(7).children(|ui| {
-                    ui.image(app_icon()).size(18, 18);
-                    if width >= 390.0 {
-                        ui.text("Sepia").font_semibold();
-                    }
-                });
+                ui.row()
+                    .w_fill()
+                    .when(compact && !self.books.is_empty(), |row| row.w(48.))
+                    .pl(if width >= 690.0 { 20 } else { 4 })
+                    .gap(8)
+                    .children(|ui| {
+                        ui.image(app_icon()).size(24, 24);
+                        if !compact || self.books.is_empty() {
+                            ui.text("Sepia").text_size(17).font_semibold();
+                        }
+                    });
                 if !self.books.is_empty() {
                     self.search(ui, search_width, modal);
                 }
@@ -232,11 +250,11 @@ impl Shelf {
         let (input, bar) = ui
             .row()
             .w(width)
-            .h(theme.control_height)
-            .px(7)
+            .h(theme.control_height + 4.0)
+            .px(10)
             .gap(4)
-            .bg_surface()
-            .rounded_md()
+            .bg(theme.secondary)
+            .rounded(10)
             .border(1, theme.border)
             .focus_within(|s| s.border(1, theme.accent))
             .children_with_response(|ui| {
@@ -269,54 +287,62 @@ impl Shelf {
 
     fn toolbar(&mut self, ui: &mut Ui<'_>, pad: f32, failed: bool) {
         let compact = ui.window_size().0 < 470.0 * ui.theme().text_scale;
-        ui.row().w_fill().px(pad).h(60).gap(10).children(|ui| {
-            ui.text("我的书架")
-                .text_size(if compact { 17 } else { 20 })
-                .font_semibold();
-            if !self.books.is_empty() {
-                let total = self.books.len();
-                let group = ui.theme().secondary;
-                ui.row().px(7).py(1).rounded(9).bg(group).children(|ui| {
-                    if self.query.trim().is_empty() {
-                        ui.text(format_args!("{total} 本")).text_sm().muted();
-                    } else {
-                        ui.text(format_args!("{} / {total} 本", self.filtered.len()))
-                            .text_sm()
-                            .muted();
-                    }
-                });
-            }
-            ui.spacer();
-            if !self.books.is_empty() {
-                self.sort_menu(ui, compact);
-            }
-            let label = if failed {
-                "打开书籍"
-            } else {
-                "导入书籍"
-            };
-            let button = if compact {
-                compact_button(
-                    ui,
-                    label,
-                    IconName::FolderOpen,
-                    ButtonVariant::Outline,
-                    None,
-                )
-            } else {
-                ui.button(label)
-                    .outline()
-                    .icon(IconName::FolderOpen)
-                    .response()
-            };
-            if button.clicked() {
-                if failed {
-                    super::contents::choose_book(ui);
-                } else {
-                    import_books(ui);
+        ui.row()
+            .w_fill()
+            .px(pad)
+            .h(if compact { 56 } else { 78 })
+            .gap(12)
+            .children(|ui| {
+                ui.text("书架")
+                    .text_size(if compact { 19 } else { 26 })
+                    .font_semibold();
+                if !self.books.is_empty() {
+                    let total = self.books.len();
+                    ui.row().pt(6).children(|ui| {
+                        if self.query.trim().is_empty() {
+                            ui.text(format_args!("{total} 本")).text_sm().muted();
+                        } else {
+                            ui.text(format_args!("{} / {total} 本", self.filtered.len()))
+                                .text_sm()
+                                .muted();
+                        }
+                    });
                 }
-            }
-        });
+                ui.spacer();
+                if !self.books.is_empty() {
+                    self.sort_menu(ui, compact);
+                }
+                let label = if failed {
+                    "打开书籍"
+                } else {
+                    "导入书籍"
+                };
+                let button = if compact {
+                    compact_button(
+                        ui,
+                        label,
+                        IconName::FolderOpen,
+                        ButtonVariant::Primary,
+                        None,
+                    )
+                } else {
+                    ui.button(label)
+                        .primary()
+                        .icon(if failed {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Plus
+                        })
+                        .response()
+                };
+                if button.clicked() {
+                    if failed {
+                        super::contents::choose_book(ui);
+                    } else {
+                        import_books(ui);
+                    }
+                }
+            });
     }
 
     fn sort_menu(&mut self, ui: &mut Ui<'_>, compact: bool) {
@@ -363,9 +389,10 @@ impl Shelf {
     fn grid(&mut self, ui: &mut Ui<'_>, client: &Client, width: f32) -> Option<(PathBuf, bool)> {
         // Reserve the scrollbar gutter even when the last row fits.
         let available = width - 12.0;
-        let layout = card::Layout::for_window(ui);
-        let cols = ((available / (layout.width + 8.0)).floor() as usize).max(1);
-        let gap = (available / cols as f32 - layout.width).max(0.0);
+        let layout = card::Layout::for_window(ui, available);
+        let cols = (((available + 8.0) / (layout.width + 8.0)).floor() as usize).max(1);
+        let gap = ((available - layout.width * cols as f32) / cols.saturating_sub(1).max(1) as f32)
+            .max(0.0);
         self.visible_since = self.cover_tick;
         let mut visible = HashSet::new();
         let mut open = None;
@@ -475,193 +502,82 @@ pub(super) fn import_books(ui: &mut Ui<'_>) {
 }
 
 fn empty(ui: &mut Ui<'_>) {
-    let t = ui.theme();
-    ui.column().fill().center().gap(14).children(|ui| {
-        ui.canvas(122, 80).paint(|p| paint_empty_shelf(p, t));
-        ui.text("导入第一本书").text_size(21).font_semibold();
-        ui.text("将 EPUB 拖到这里，或从本地选择文件").muted();
-        if ui
-            .button("导入书籍")
-            .primary()
-            .icon(IconName::FolderOpen)
-            .clicked()
-        {
-            import_books(ui);
-        }
-    });
-}
-
-struct BookTransform {
-    ox: f32,
-    oy: f32,
-    sin: f32,
-    cos: f32,
-}
-
-impl BookTransform {
-    fn pt(&self, u: f32, v: f32) -> (f32, f32) {
-        (
-            self.ox + u * self.cos - v * self.sin,
-            self.oy - u * self.sin - v * self.cos,
-        )
-    }
-
-    fn rect(&self, u0: f32, v0: f32, u1: f32, v1: f32) -> Path {
-        let mut path = Path::new();
-        let [a, b, c, d] = [
-            self.pt(u0, v0),
-            self.pt(u1, v0),
-            self.pt(u1, v1),
-            self.pt(u0, v1),
-        ];
-        path.move_to(a.0, a.1)
-            .line_to(b.0, b.1)
-            .line_to(c.0, c.1)
-            .line_to(d.0, d.1)
-            .close();
-        path
-    }
-
-    fn rounded_rect(&self, u0: f32, v0: f32, w: f32, h: f32, r: f32) -> Path {
-        let r = r.min(w * 0.5).min(h * 0.5);
-        let k = r * 0.552_284_8;
-        let (u1, v1) = (u0 + w, v0 + h);
-        let mut path = Path::new();
-        let p = self.pt(u0 + r, v0);
-        path.move_to(p.0, p.1);
-        let p = self.pt(u1 - r, v0);
-        path.line_to(p.0, p.1);
-        let (c1, c2, end) = (
-            self.pt(u1 - r + k, v0),
-            self.pt(u1, v0 + r - k),
-            self.pt(u1, v0 + r),
-        );
-        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
-        let p = self.pt(u1, v1 - r);
-        path.line_to(p.0, p.1);
-        let (c1, c2, end) = (
-            self.pt(u1, v1 - r + k),
-            self.pt(u1 - r + k, v1),
-            self.pt(u1 - r, v1),
-        );
-        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
-        let p = self.pt(u0 + r, v1);
-        path.line_to(p.0, p.1);
-        let (c1, c2, end) = (
-            self.pt(u0 + r - k, v1),
-            self.pt(u0, v1 - r + k),
-            self.pt(u0, v1 - r),
-        );
-        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
-        let p = self.pt(u0, v0 + r);
-        path.line_to(p.0, p.1);
-        let (c1, c2, end) = (
-            self.pt(u0, v0 + r - k),
-            self.pt(u0 + r - k, v0),
-            self.pt(u0 + r, v0),
-        );
-        path.cubic_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1);
-        path.close();
-        path
-    }
-}
-
-struct BookSpine {
-    ox: f32,
-    w: f32,
-    h: f32,
-    angle_deg: f32,
-    color: u32,
-    title_plate: bool,
-}
-
-impl BookSpine {
-    fn paint(&self, p: &mut Painter<'_>, shelf_y: f32) {
-        let r = 2.5;
-        let (sin, cos) = self.angle_deg.to_radians().sin_cos();
-        // Place the tangent of the bottom-left rounded corner flush on the shelf.
-        let xf = BookTransform {
-            ox: self.ox,
-            oy: shelf_y + r * (sin + cos - 1.0),
-            sin,
-            cos,
-        };
-        let body = xf.rounded_rect(0.0, 0.0, self.w, self.h, r);
-        p.fill_path(&body, FillRule::NonZero, Color::hex(self.color));
-
-        // Subtle spine sheen along the left edge without touching the corner arcs.
-        let highlight = xf.rect(1.6, 3.5, 2.6, self.h - 3.5);
-        p.fill_path(
-            &highlight,
-            FillRule::NonZero,
-            Color::hex(0xffffff).alpha(0.10),
-        );
-
-        let foil = Color::hex(0xffefcb);
-        for v in [7.5, 10.5] {
-            let band = xf.rect(3.4, v, self.w - 3.4, v + 1.2);
-            p.fill_path(&band, FillRule::NonZero, foil.alpha(0.86));
-        }
-        if self.title_plate {
-            let plate = xf.rounded_rect(3.6, self.h - 15.5, self.w - 7.2, 4.8, 1.0);
-            p.fill_path(&plate, FillRule::NonZero, foil.alpha(0.82));
-        } else {
-            let top_band = xf.rect(3.4, self.h - 8.5, self.w - 3.4, self.h - 7.3);
-            p.fill_path(&top_band, FillRule::NonZero, foil.alpha(0.75));
-        }
-    }
-}
-
-fn paint_empty_shelf(p: &mut Painter<'_>, theme: Theme) {
-    let shelf_y = 68.0;
-    let books = [
-        BookSpine {
-            ox: 17.3,
-            w: 17.0,
-            h: 52.0,
-            angle_deg: 0.0,
-            color: 0x52645b,
-            title_plate: false,
-        },
-        BookSpine {
-            ox: 36.8,
-            w: 19.0,
-            h: 60.0,
-            angle_deg: 0.0,
-            color: 0x976248,
-            title_plate: true,
-        },
-        BookSpine {
-            ox: 58.3,
-            w: 15.5,
-            h: 46.0,
-            angle_deg: 0.0,
-            color: 0x52647c,
-            title_plate: false,
-        },
-        BookSpine {
-            ox: 90.6,
-            w: 15.0,
-            h: 52.0,
-            angle_deg: 19.0,
-            color: 0xb68b56,
-            title_plate: false,
-        },
-    ];
-    for book in &books {
-        book.paint(p, shelf_y);
-    }
-    let plank = theme
-        .foreground
-        .mix(theme.surface, if theme.is_dark() { 0.45 } else { 0.25 });
-    let shadow = Color::hex(0x000000).alpha(if theme.is_dark() { 0.28 } else { 0.08 });
-    p.rounded(Rect::new(12.0, shelf_y + 3.0, 98.0, 2.0), 1.0, shadow);
-    p.rounded(Rect::new(6.0, shelf_y, 110.0, 3.0), 1.5, plank);
+    let small = ui.window_size().1 < 390.;
+    let theme = ui.theme();
+    ui.column()
+        .fill()
+        .center()
+        .gap(if small { 10 } else { 18 })
+        .children(|ui| {
+            ui.canvas(150, if small { 64 } else { 106 }).paint(|p| {
+                let (w, h) = p.size();
+                let s = h / 106.;
+                let x = w / 2.;
+                let ink = theme.accent;
+                let paper = theme.surface;
+                // Open leaves and a folded bookmark. All coordinates are mirrored
+                // about the binding so the motif stays centered at any zoom.
+                for side in [-1., 1.] {
+                    let mid = x + side * 23. * s;
+                    for page in [0., 1., 2.] {
+                        let edge = x + side * (61. - page * 5.) * s;
+                        let y = (30. - page * 8.) * s;
+                        let mut leaf = Path::new();
+                        leaf.move_to(x, 29. * s)
+                            .cubic_to(mid, y - 8. * s, edge, y, edge, y)
+                            .line_to(edge, y + 64. * s)
+                            .cubic_to(mid, y + 64. * s, mid, 79. * s, x, 94. * s)
+                            .close();
+                        let color = match page as u8 {
+                            0 => ink,
+                            1 => paper.mix(ink, 0.3),
+                            _ => paper,
+                        };
+                        p.fill_path(&leaf, FillRule::NonZero, color);
+                        p.stroke_path(&leaf, cpui::StrokeStyle::new(1.5 * s), ink);
+                    }
+                    for y in [39., 46., 53.] {
+                        let mut line = Path::new();
+                        line.move_to(x + side * 10. * s, y * s).cubic_to(
+                            mid,
+                            (y - 6.) * s,
+                            mid,
+                            (y - 6.) * s,
+                            x + side * 40. * s,
+                            (y - 7.) * s,
+                        );
+                        p.stroke_path(&line, cpui::StrokeStyle::new(1.5 * s), ink.alpha(0.42));
+                    }
+                }
+                let mut ribbon = Path::new();
+                ribbon
+                    .move_to(x + 13. * s, 19. * s)
+                    .line_to(x + 24. * s, 15. * s)
+                    .line_to(x + 24. * s, 49. * s)
+                    .line_to(x + 18. * s, 44. * s)
+                    .line_to(x + 13. * s, 52. * s)
+                    .close();
+                p.fill_path(&ribbon, FillRule::NonZero, ink);
+            });
+            ui.text("将 EPUB 拖到这里")
+                .text_size(if small { 19 } else { 24 })
+                .font_semibold();
+            if ui
+                .button("导入书籍")
+                .primary()
+                .icon(IconName::Plus)
+                .clicked()
+            {
+                import_books(ui);
+            }
+        });
 }
 
 impl SepiaApp {
     pub(in crate::app) fn show_shelf(&mut self) {
         if let Some(client) = &self.library {
+            self.opening = None;
+            self.failed_path = None;
             let cache = if let Some(existing) = self.shelf.take() {
                 existing.into_cache()
             } else {
@@ -673,12 +589,42 @@ impl SepiaApp {
             self.search = None;
             self.marks = None;
             self.show_toc = false;
+            self.note = None;
+            self.selection = None;
+            self.cover.reset();
             self.set_toc_sliding(false);
-            self.clear_page(None);
-            self.last_layout_cache_bytes = 0;
-            if let Some(tx) = &self.worker_tx {
-                let _ = tx.send(crate::worker::WorkerCommand::ReleaseForShelf);
+            self.finish_shelf_return();
+        }
+    }
+
+    pub(in crate::app) fn finish_shelf_return(&mut self) {
+        self.clear_page(None);
+        // Navigation can still be waiting for a chapter boundary. Resolve it
+        // without painting the result on the shelf or losing its saved position.
+        if self.navigation_in_flight() {
+            if self.session.dirty {
+                self.dispatch_render();
             }
+        } else {
+            self.release_reader();
+        }
+    }
+
+    pub(in crate::app) fn release_reader(&mut self) {
+        if !self.has_book() {
+            return;
+        }
+        self.session.next_request();
+        self.restore_failed = false;
+        self.clear_page(None);
+        self.books = vec![crate::app::BookEntry::empty()];
+        self.active_book_idx = 0;
+        self.session.open(self.books[0].book.as_ref());
+        self.chapter_title.clear();
+        self.last_layout_cache_bytes = 0;
+        self.last_stats = Default::default();
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(crate::worker::WorkerCommand::ReleaseForShelf);
         }
     }
 
@@ -686,76 +632,76 @@ impl SepiaApp {
         let Some(shelf) = &mut self.shelf else { return };
         let Some(client) = &self.library else { return };
         shelf.poll(ui);
-        let (width, height) = ui.window_size();
-        let pad = if width < 620.0 { 16.0 } else { 24.0 };
+        let width = ui.window_size().0;
+        let pad = if width < 620.0 { 18.0 } else { 36.0 };
         let theme = ui.theme();
-        let footer_h = STATUSBAR_H.max(theme.control_height_sm + 2.0);
         let mut open = None;
         let failed = client.failed();
-        ui.column().fill().bg(theme.background).children(|ui| {
+        ui.column().fill().bg_surface().children(|ui| {
             shelf.title_bar(
                 ui,
                 self.settings.system_title_bar,
                 self.settings_view.visible(),
             );
-            ui.column().fill().px(INSET).children(|ui| {
-                ui.column()
-                    .fill()
-                    .bg_surface()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .children(|ui| {
-                        if !shelf.books.is_empty() || failed {
-                            shelf.toolbar(ui, pad, failed);
-                        }
-                        if failed {
-                            ui.row().w_fill().px(pad).gap(8).children(|ui| {
-                                ui.text("书库读写失败").muted();
-                                if ui.button("重试").small().clicked() {
-                                    client.retry();
-                                }
-                                if self.close_failed
-                                    && ui.button("仍然退出").small().ghost().clicked()
-                                {
-                                    ui.close_window();
-                                }
-                            });
-                        }
-                        if shelf.books.is_empty() {
-                            if !failed && shelf.updates.is_empty() {
-                                empty(ui);
-                            } else if !failed {
-                                let label = if shelf
-                                    .updates
-                                    .iter()
-                                    .any(|update| matches!(update, PendingUpdate::Import(_)))
-                                {
-                                    "正在导入书籍…"
-                                } else {
-                                    "正在读取书架…"
-                                };
-                                ui.column().fill().center().children(|ui| {
-                                    ui.text(label).muted();
-                                });
+            ui.separator();
+            ui.column().fill().overflow_hidden().children(|ui| {
+                if !shelf.books.is_empty() || failed {
+                    shelf.toolbar(ui, pad, failed);
+                }
+                if failed || self.close_error.is_some() {
+                    ui.row().w_fill().px(pad).gap(8).children(|ui| {
+                        ui.text(self.close_error.unwrap_or("书库读写失败")).muted();
+                        if ui.button("重试").small().clicked() {
+                            if self.close_error.is_some() {
+                                ui.request_close();
+                            } else {
+                                client.retry();
                             }
-                        } else if shelf.filtered.is_empty() {
-                            ui.column().fill().center().children(|ui| {
-                                ui.text("没有匹配的书籍").muted();
-                            });
-                        } else {
-                            let gutter = pad - CARD_PAD;
-                            ui.column().fill().px(gutter).children(|ui| {
-                                open = shelf.grid(ui, client, width - 2.0 * (INSET + gutter));
-                            });
+                        }
+                        if self.close_error.is_some()
+                            && ui.button("仍然退出").small().ghost().clicked()
+                        {
+                            ui.close_window();
                         }
                     });
+                }
+                if shelf.books.is_empty() {
+                    if !failed && shelf.updates.is_empty() {
+                        empty(ui);
+                    } else if !failed {
+                        let label = if shelf
+                            .updates
+                            .iter()
+                            .any(|update| matches!(update, PendingUpdate::Import(_)))
+                        {
+                            "正在导入书籍…"
+                        } else {
+                            "正在读取书架…"
+                        };
+                        ui.column().fill().center().children(|ui| {
+                            ui.text(label).muted();
+                        });
+                    }
+                } else if shelf.filtered.is_empty() {
+                    ui.column().fill().center().children(|ui| {
+                        ui.text("没有匹配的书籍").muted();
+                    });
+                } else {
+                    let gutter = pad - CARD_PAD;
+                    ui.column().fill().px(gutter).children(|ui| {
+                        open = shelf.grid(ui, client, width - 2.0 * gutter);
+                    });
+                }
             });
-            ui.row().w_fill().h(footer_h).children(|_| {});
         });
-        self.settings_button(
-            ui,
-            Rect::new(width - 34.0, height - footer_h, 26.0, footer_h),
-        );
+        let controls = if self.settings.system_title_bar {
+            0.
+        } else {
+            3. * theme.control_height + 10.
+        };
+        let gear_top = (TITLE_HEIGHT.max(theme.control_height + 14.) - 28.) * 0.5;
+        self.settings_button(ui, Rect::new(width - controls - 42., gear_top, 28., 28.));
+        let open_requested = open.is_some();
         if let Some((path, new_window)) = open {
             if new_window {
                 self.open_in_new_window(Some(&path));
@@ -763,7 +709,7 @@ impl SepiaApp {
                 self.open_epub_file(&path);
             }
         }
-        if self.shelf.is_none() || self.notice.is_some() {
+        if self.shelf.is_none() || self.notice.is_some() || open_requested {
             ui.waker().wake();
         }
         ui.set_title(self.window_title());

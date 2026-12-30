@@ -5,11 +5,19 @@ use cpui::{Key, Theme};
 use std::time::Duration;
 
 use super::*;
+use sepia_core::book_key_for_path;
+use sepia_epub::EpubBook;
 
 #[path = "../../tests/support/images.rs"]
 mod images;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+impl RenderResult {
+    fn rgba(&self) -> Arc<[u8]> {
+        self.page.as_ref().expect("rendered page").rgba()
+    }
+}
 
 #[test]
 fn initial_window_fits_scaled_work_area() {
@@ -117,6 +125,19 @@ fn receive_page(app: &SepiaApp) -> RenderResult {
         .unwrap()
 }
 
+fn finish_close(app: &mut SepiaApp) -> bool {
+    assert!(!app.close_requested(Window::MAIN));
+    let deadline = Instant::now() + TIMEOUT;
+    while app.closing.is_some() {
+        if app.poll_close() {
+            return true;
+        }
+        assert!(Instant::now() < deadline, "close barrier timed out");
+        std::thread::yield_now();
+    }
+    false
+}
+
 fn render(app: &mut SepiaApp) {
     let result = request(app);
     app.apply_result(result);
@@ -140,7 +161,7 @@ fn worker_wakes_ui_and_reuses_layout_on_theme_change() {
         let previous = app.session.gens;
         app.set_theme(theme);
         let result = request(&mut app);
-        assert_eq!(result.rgba[..4], theme.palette().bg);
+        assert_eq!(result.rgba()[..4], theme.palette().bg);
         app.apply_result(result);
         wakes.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(app.session.current_anchor, anchor);
@@ -399,10 +420,7 @@ fn opening_and_closing_the_drawer_keeps_the_rendered_page_in_all_modes() {
         // The strip previously covered by the drawer must also be restored.
         assert!(target.snapshot().pixels[rows] == pixels);
         assert_eq!(app.session.latest_request.load(Ordering::Relaxed), request);
-        assert!(std::ptr::eq(
-            app.page_bitmap.as_ref().unwrap().rgba(),
-            bitmap.rgba()
-        ));
+        assert!(Arc::ptr_eq(app.page_bitmap.as_ref().unwrap(), &bitmap));
     }
 }
 
@@ -782,7 +800,7 @@ fn wide_pages_recenter_without_reflow_until_the_reader_chooses_full_width() {
         ctx.frame(&mut surface, &mut app);
         let page = receive_page(&app);
         assert_eq!(page.request_id, previous + 1);
-        assert_eq!(page.width, app.viewport_phys.0);
+        assert_eq!(page.page.as_ref().unwrap().size().0, app.viewport_phys.0);
         app.apply_result(page);
         ctx.frame(&mut surface, &mut app);
     }
@@ -793,7 +811,7 @@ fn wide_pages_recenter_without_reflow_until_the_reader_chooses_full_width() {
     ctx.frame(&mut surface, &mut app);
     assert_eq!(bounds(&ctx, "Sepia reading page"), centered);
     let full = receive_page(&app);
-    assert_eq!(full.width, 2225);
+    assert_eq!(full.page.as_ref().unwrap().size().0, 2225);
     app.apply_result(full);
     ctx.frame(&mut surface, &mut app);
     assert!(bounds(&ctx, "Sepia reading page").unwrap().x0 < 7.);
@@ -838,7 +856,7 @@ fn settings_fade_both_ways_and_block_the_reader_until_dismissed() {
         // A scrim painted behind the panel would darken it halfway through.
         assert_eq!(blue(530, 125), clear);
         if let Some(tile) = bounds(ctx, "暖纸") {
-            // The miniature title bar must never pick up the selection ring's ink.
+            // The paper inside a theme preview must never pick up the selection ring’s ink.
             let bar = blue(tile.x1 as usize - 18, tile.y0 as usize + 6);
             assert!(bar + 1 >= u32::from(ThemeKind::Sepia.palette().bar[2]));
         }
@@ -960,6 +978,14 @@ fn status_bar_slides_both_ways_without_moving_or_repaginating_the_page() {
     }
 }
 
+fn wait_settings(app: &mut SepiaApp) {
+    let (ready, done) = unbounded();
+    app.scheduler.interactive(move || ready.send(()).unwrap());
+    done.recv_timeout(TIMEOUT).unwrap();
+    app.poll_settings();
+    assert!(app.settings_result.is_none());
+}
+
 #[test]
 fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
@@ -1013,6 +1039,7 @@ fn settings_remain_reachable_without_the_status_bar_and_survive_reopening() {
     ctx.frame(&mut target, &mut app);
     assert!(bounds(&ctx, "关闭设置").is_none());
 
+    wait_settings(&mut app);
     let mut reopened = SepiaApp::from_samples(load_samples(), None);
     reopened.load_settings(path);
     assert_eq!(reopened.settings, app.settings);
@@ -1067,6 +1094,7 @@ fn font_menu_reflows_persists_and_resets_only_reading_fonts() {
         click_control(&mut ctx, label);
         advance_frame(&mut ctx, &mut surface, &mut app);
     }
+    wait_settings(&mut app);
     let mut reopened = SepiaApp::from_samples(load_samples(), None);
     reopened.load_settings(path);
     assert_eq!(reopened.settings.typography.cjk_font, "JetBrains Mono");
@@ -1192,26 +1220,24 @@ fn custom_window_controls_request_native_actions_and_preserve_restored_size() {
     ctx.frame(&mut maximized, &mut app);
     open_settings(&mut ctx, &mut maximized, &mut app);
     click_control(&mut ctx, "系统标题栏");
-    let swap = ctx.frame(&mut maximized, &mut app);
-    assert!(
-        !swap.close_window,
-        "keep the old window until creation succeeds"
-    );
-    let [(reader, options)] = swap.open_windows.as_slice() else {
-        panic!("expected one replacement reader");
-    };
-    assert_ne!(*reader, Window::MAIN);
+    let change = ctx.frame(&mut maximized, &mut app);
+    assert_eq!(change.decorations, Some(true));
+    assert!(change.open_windows.is_empty() && !change.close_window);
+    let options = app.window_options();
     assert!(options.icon.is_some());
     assert!(options.decorations && options.maximized);
     assert_eq!(options.size, (880.0, 640.0));
-    assert_eq!(options.position, Some((45.0, 60.0)));
-    let mut replacement = cpui::Context::new(Theme::light());
-    replacement.set_windows(*reader, &[*reader]);
-    replacement.set_zoom(options.zoom);
-    replacement.frame(&mut maximized, &mut app);
-    assert!(bounds(&replacement, "关闭设置").is_some());
-    assert!(bounds(&replacement, "最小化").is_none());
-    assert!(bounds(&replacement, "最大化").is_none());
+    ctx.frame(&mut maximized, &mut app);
+    assert!(bounds(&ctx, "关闭设置").is_some());
+    assert!(bounds(&ctx, "最小化").is_none());
+    assert!(bounds(&ctx, "最大化").is_none());
+    click_control(&mut ctx, "系统标题栏");
+    let change = ctx.frame(&mut maximized, &mut app);
+    assert_eq!(change.decorations, Some(false));
+    assert!(change.open_windows.is_empty() && !change.close_window);
+    ctx.frame(&mut maximized, &mut app);
+    assert!(bounds(&ctx, "最小化").is_some());
+    assert!(bounds(&ctx, "还原").is_some());
 }
 
 #[test]
@@ -1530,6 +1556,7 @@ fn virtual_toc_scrolls_to_the_last_fragment_without_loading_a_cover_up_front() {
     );
 
     app.open_epub_file(&samples.join("mixed.epub"));
+    complete_open(&mut app);
     assert!(
         app.cover
             .thumbnail(&app.books[0].book, &app.scheduler, Waker::new(|| {}))
@@ -1554,7 +1581,7 @@ fn failed_restore_does_not_replace_existing_progress_with_the_first_page() {
     app.turn_page(1);
     render(&mut app);
     let expected = app.session.current_anchor.clone();
-    assert!(app.close_requested(Window::MAIN));
+    assert!(finish_close(&mut app));
     let original = dir.path().join("original.json");
     std::fs::rename(store.path(), &original).unwrap();
     std::fs::write(store.path(), "damaged").unwrap();
@@ -1610,11 +1637,11 @@ fn switching_books_flushes_only_adopted_anchors_and_close_offers_retry() {
     app.turn_page(-1);
     render(&mut app);
     let latest = app.session.current_anchor.clone();
-    assert!(!app.close_requested(Window::MAIN));
+    assert!(!finish_close(&mut app));
     assert!(app.progress_error());
     assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "damaged");
     std::fs::rename(original, store.path()).unwrap();
-    assert!(app.close_requested(Window::MAIN));
+    assert!(finish_close(&mut app));
     assert_eq!(store.get("b").unwrap().unwrap().anchor, latest);
     assert_eq!(store.get("a").unwrap().unwrap().anchor, first);
 }
@@ -1668,23 +1695,29 @@ fn reflow_preserves_pending_cross_chapter_spread_turns() {
 fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let (mut app, _wakes) = reader((400, 430));
     let left = request(&mut app);
-    let first = left.rgba.clone();
+    let first = left.rgba();
     let count = left.page_count;
     app.apply_result(left);
     app.turn_page(1);
     let right = request(&mut app);
-    let second = right.rgba.clone();
+    let second = right.rgba();
     let anchor = right.anchor.clone();
     app.apply_result(right);
 
     app.set_viewport((801, 430), 1.0);
     app.set_mode(ReadingMode::Spread);
     let spread = request(&mut app);
-    assert_eq!(spread.width, 801);
+    assert_eq!(spread.page.as_ref().unwrap().size().0, 801);
     assert_eq!(spread.page_count, count.div_ceil(2));
     assert_eq!(spread.page_index, 0);
     assert_eq!(spread.anchor, anchor);
-    for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+    for (y, row) in spread
+        .rgba()
+        .as_chunks::<{ 801 * 4 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let range = y * 1600..(y + 1) * 1600;
         assert_eq!(&row[..1600], &first[range.clone()], "left row {y}");
         assert_eq!(&row[1604..], &second[range], "right row {y}");
@@ -1698,7 +1731,7 @@ fn spread_pairs_columns_at_native_scale_and_preserves_right_page_anchor() {
     let back = request(&mut app);
     assert_eq!(back.anchor, anchor);
     assert_eq!(back.page_index, 1);
-    assert_eq!(back.rgba, second);
+    assert_eq!(back.rgba(), second);
 }
 
 #[test]
@@ -1708,7 +1741,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     app.set_mode(ReadingMode::Scroll);
     let start = request(&mut app);
     assert!(start.layout_reused);
-    let pixels = start.rgba.clone();
+    let pixels = start.rgba();
     app.apply_result(start);
     app.scroll_by(75.0);
     let moved = request(&mut app);
@@ -1718,7 +1751,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     // The first visible column is now 75px farther into the same text.
     assert_eq!(
         &pixels[119 * stride..274 * stride],
-        &moved.rgba[44 * stride..199 * stride]
+        &moved.rgba()[44 * stride..199 * stride]
     );
     app.apply_result(moved);
     let original = app.session.current_anchor.clone();
@@ -1735,7 +1768,7 @@ fn scroll_moves_by_pixels_across_pages_and_preserves_anchor_on_mode_changes() {
     app.set_theme(ThemeKind::Night);
     let night = request(&mut app);
     assert_eq!(
-        night.rgba[100 * stride..100 * stride + 4],
+        night.rgba()[100 * stride..100 * stride + 4],
         ThemeKind::Night.palette().bg
     );
     app.apply_result(night);
@@ -1780,7 +1813,7 @@ fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
     app.scroll_by(40.0);
     let start = request(&mut app);
     assert_eq!(start.scroll.unwrap().offset, 80);
-    let original = start.rgba.clone();
+    let original = start.rgba();
     let misses = start.stats.page_misses;
     app.apply_result(start);
 
@@ -1795,7 +1828,7 @@ fn hidpi_scroll_reuses_rows_when_only_one_page_fits_in_cache() {
     app.scroll_by(-2.0);
     let back = request(&mut app);
     assert_eq!(back.scroll.unwrap().offset, 80);
-    assert!(back.rgba == original);
+    assert!(back.rgba() == original);
 }
 
 #[test]
@@ -1958,7 +1991,7 @@ fn scroll_starts_at_the_figure_above_its_caption() {
     let first = request(&mut app);
     assert_eq!(first.scroll.unwrap().offset, 0);
     assert!(first.scroll.unwrap().limit > 0);
-    assert!(first.rgba.as_chunks::<4>().0.contains(&[10, 20, 30, 255]));
+    assert!(first.rgba().as_chunks::<4>().0.contains(&[10, 20, 30, 255]));
     app.apply_result(first);
 
     app.set_mode(ReadingMode::Single);
@@ -2003,7 +2036,7 @@ fn rapid_theme_changes_keep_the_reader_and_settings_on_the_same_palette() {
         }
         assert_eq!(*reader.theme(), shown);
         let result = receive_page(&app);
-        assert_eq!(result.rgba[..4], kind.palette().bg);
+        assert_eq!(result.rgba()[..4], kind.palette().bg);
         app.apply_result(result);
         for frame in 0..frames {
             now += Duration::from_millis(16);
@@ -2060,7 +2093,7 @@ fn settings_text_keeps_contrast_across_themes() {
             "恢复默认状态栏",
             "搜索设置",
             "状态栏",
-            "显示页码或滚动进度，多章节书籍还可显示章节号和总进度",
+            "显示页码、章节和阅读进度",
         ] {
             let rect = tree
                 .nodes
@@ -2101,12 +2134,15 @@ fn independent_preference_edits_merge_without_touching_legacy_or_window_state() 
     let mut second = load();
     assert_eq!(first.settings.zoom_percent, 125);
     first.save_settings();
+    wait_settings(&mut first);
     assert!(!config.exists());
     first.settings.typography.font_size = 27.;
     first.settings.theme = ThemeKind::Night;
     second.settings.typography.margin_x = 34.;
     first.save_settings();
     second.save_settings();
+    wait_settings(&mut first);
+    wait_settings(&mut second);
     assert!(!window.exists());
     let mut restored = load();
     assert_eq!(restored.settings.theme, ThemeKind::Night);
@@ -2116,12 +2152,14 @@ fn independent_preference_edits_merge_without_touching_legacy_or_window_state() 
     let mut ctx = cpui::Context::new(Theme::light());
     let mut target = cpui::Offscreen::new(920., 680., 1.).unwrap();
     ctx.frame(&mut target, &mut restored);
-    assert!(restored.close_requested(Window::MAIN));
+    assert!(finish_close(&mut restored));
     assert_eq!(load().window_options().size, (920., 680.));
     assert_eq!(std::fs::read(&legacy).unwrap(), old);
     std::fs::write(&config, "broken = [").unwrap();
     second.settings.motion = false;
     second.save_settings();
+    wait_settings(&mut second);
+    assert_eq!(second.notice, Some("设置未能保存到本地"));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "broken = [");
 }
 
@@ -2151,6 +2189,17 @@ fn write_library_book(path: &Path) {
         ],
     )
     .unwrap();
+}
+
+pub(crate) fn complete_open(app: &mut SepiaApp) {
+    let deadline = Instant::now() + TIMEOUT;
+    while app.opening.is_some() || app.restoring_json.is_some() {
+        app.poll_library();
+        app.poll_render_results();
+        app.poll_open(Waker::new(|| {}));
+        assert!(Instant::now() < deadline, "book did not open");
+        std::thread::yield_now();
+    }
 }
 
 fn open_with_library(path: &Path) -> SepiaApp {
@@ -2188,11 +2237,11 @@ fn sqlite_reopens_renamed_book_and_late_reflow_in_old_window_never_reverts_progr
         .as_ref()
         .unwrap()
         .cache(new.active_entry().id, &[7, 93]);
-    assert!(new.close_requested(Window::MAIN));
+    assert!(finish_close(&mut new));
     drop(new);
     old.adjust_font_size(4.);
     render(&mut old);
-    assert!(old.close_requested(Window::MAIN));
+    assert!(finish_close(&mut old));
     drop(old);
     let renamed = dir.path().join("new.epub");
     std::fs::rename(path, &renamed).unwrap();
@@ -2214,16 +2263,19 @@ fn failed_sqlite_migration_can_retry_without_losing_navigation_or_overwriting_js
     app.library_dir = Some(dir.path().to_owned());
     attach_worker(&mut app);
     app.set_viewport((520, 346), 1.);
+    // Observe the failed migration before turning from the fallback page.
+    assert!(!app.library.as_ref().unwrap().flush());
+    app.poll_library();
     render(&mut app);
     app.turn_page(1);
     render(&mut app);
     assert_eq!(app.session.spine_index, 1);
-    assert!(!app.close_requested(Window::MAIN));
+    assert!(!finish_close(&mut app));
     assert!(app.progress_error());
     assert_eq!(std::fs::read_to_string(&json).unwrap(), "damaged");
     std::fs::rename(json, dir.path().join("preserved.json")).unwrap();
     app.retry_progress();
-    assert!(app.close_requested(Window::MAIN));
+    assert!(finish_close(&mut app));
     assert!(!app.progress_error());
     assert_eq!(
         open_with_library(&path).session.current_anchor,
@@ -2288,11 +2340,13 @@ fn unavailable_shelf_opens_local_books_from_the_chooser_and_drop() {
     assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFile);
     ctx.input.file_dialog = Some((id, vec![path.clone()]));
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     assert_eq!(app.active_entry().book.metadata().title, "海边手记");
     app.show_shelf();
     ctx.input.dropped.push(path);
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     assert!(app.progress_error());
     assert_eq!(std::fs::read_to_string(json).unwrap(), "damaged");
@@ -2315,6 +2369,7 @@ fn chooser_results_keep_their_original_action_across_view_changes() {
     app.show_shelf();
     ctx.input.file_dialog = Some((open, vec![path.clone()]));
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
 
     app.show_shelf();
@@ -2323,6 +2378,8 @@ fn chooser_results_keep_their_original_action_across_view_changes() {
     click_control(&mut ctx, "导入书籍");
     let (import, _) = ctx.frame(&mut surface, &mut app).file_dialog.unwrap();
     click_control(&mut ctx, "海边手记");
+    ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     ctx.frame(&mut surface, &mut app);
     open_settings(&mut ctx, &mut surface, &mut app);
     ctx.input.file_dialog = Some((import, vec![copy.clone()]));
@@ -2418,6 +2475,10 @@ fn compact_shelf_supports_sort_import_and_focused_card_removal() {
     ctx.set_zoom(1.5);
     let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
     ctx.frame(&mut surface, &mut app);
+    let search = bounds(&ctx, "搜索书架").unwrap();
+    let gear = bounds(&ctx, "设置").unwrap();
+    assert!(search.x1 + 10. <= gear.x0);
+    assert!(search.x1 - search.x0 >= 85.);
     click_control(&mut ctx, "书架排序");
     ctx.frame(&mut surface, &mut app);
     click_control(&mut ctx, "按书名");
@@ -2475,11 +2536,10 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     ctx.frame(&mut surface, &mut app);
     assert!(app.library.as_ref().unwrap().flush());
     // Finish the turn after the shelf's initial snapshot was taken.
+    let fraction = (turn.page_index + 1) as f64 / turn.page_count as f64;
+    let progress = app.active_entry().progress(turn.spine_index, fraction);
     app.apply_result(turn);
-    let page = app.session.last_pagination().unwrap();
-    let progress = app
-        .active_entry()
-        .progress(page.spine_index, page.chapter_fraction());
+    assert!(app.page_bitmap.is_none());
     assert!(app.library.as_ref().unwrap().flush());
     ctx.frame(&mut surface, &mut app);
     assert!(app.library.as_ref().unwrap().flush());
@@ -2565,6 +2625,7 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     );
     click_control(&mut ctx, "海边手记");
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     app.show_shelf();
     assert!(app.library.as_ref().unwrap().flush());
@@ -2614,6 +2675,7 @@ fn shelf_opens_filters_and_removes_without_deleting_the_epub() {
     );
     click_control(&mut ctx, "海边手记");
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     assert_eq!(app.active_entry().book.metadata().title, "海边手记");
 }
@@ -2977,6 +3039,7 @@ fn chinese_path_drag_drop_hover_and_non_epub_feedback() {
     // Open the book, then drag hover displays reader drop hint and dropping reopens cleanly.
     click_control(&mut ctx, "海边手记");
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     ctx.input.file_hover = true;
     ctx.frame(&mut surface, &mut app);
@@ -2992,6 +3055,7 @@ fn chinese_path_drag_drop_hover_and_non_epub_feedback() {
     std::fs::copy(&book_path, &second_path).unwrap();
     ctx.input.dropped.push(second_path.clone());
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
     assert_eq!(
         app.active_entry().book_key,
@@ -3256,7 +3320,7 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     let gray = request(&mut app);
     let offset_before = gray.scroll.unwrap().offset;
     assert!(offset_before > 0);
-    let gray_rgba = gray.rgba.clone();
+    let gray_rgba = gray.rgba();
     app.apply_result(gray);
 
     app.set_subpixel_mode(SubpixelMode::LcdRgb);
@@ -3264,8 +3328,8 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     assert!(rgb.layout_reused);
     assert!(!rgb.from_cache);
     assert_eq!(rgb.scroll.unwrap().offset, offset_before);
-    assert!(rgb.rgba != gray_rgba);
-    let rgb_rgba = rgb.rgba.clone();
+    assert!(rgb.rgba() != gray_rgba);
+    let rgb_rgba = rgb.rgba();
     app.apply_result(rgb);
 
     // Subsequent scrolling reuses the refreshed LCD RGB framebuffer instead of stale Grayscale rows.
@@ -3273,33 +3337,33 @@ fn subpixel_mode_change_invalidates_scroll_framebuffer_immediately() {
     let scrolled_rgb = request(&mut app);
     let offset_after = scrolled_rgb.scroll.unwrap().offset;
     assert!(offset_after > offset_before);
-    let scrolled_rgb_rgba = scrolled_rgb.rgba.clone();
+    let scrolled_rgb_rgba = scrolled_rgb.rgba();
     app.apply_result(scrolled_rgb);
 
     app.set_subpixel_mode(SubpixelMode::LcdBgr);
     let bgr = request(&mut app);
     assert!(bgr.layout_reused);
     assert_eq!(bgr.scroll.unwrap().offset, offset_after);
-    assert!(bgr.rgba != scrolled_rgb_rgba);
+    assert!(bgr.rgba() != scrolled_rgb_rgba);
     app.apply_result(bgr);
 
     app.set_subpixel_mode(SubpixelMode::LcdRgb);
     let fresh_rgb = request(&mut app);
     assert_eq!(fresh_rgb.scroll.unwrap().offset, offset_after);
-    assert!(fresh_rgb.rgba == scrolled_rgb_rgba);
+    assert!(fresh_rgb.rgba() == scrolled_rgb_rgba);
     app.apply_result(fresh_rgb);
 
     app.set_subpixel_mode(SubpixelMode::Grayscale);
     let back_gray = request(&mut app);
     assert_eq!(back_gray.scroll.unwrap().offset, offset_after);
-    assert!(back_gray.rgba != scrolled_rgb_rgba);
+    assert!(back_gray.rgba() != scrolled_rgb_rgba);
     app.apply_result(back_gray);
 
     app.scroll_by(-16.0);
     let back_origin = request(&mut app);
     assert_eq!(back_origin.scroll.unwrap().offset, offset_before);
-    assert!(back_origin.rgba == gray_rgba);
-    assert!(back_origin.rgba != rgb_rgba);
+    assert!(back_origin.rgba() == gray_rgba);
+    assert!(back_origin.rgba() != rgb_rgba);
 }
 
 fn write_titled_library_book(path: &Path, title: &str, author: &str, color: [u8; 4]) {
@@ -3378,6 +3442,7 @@ fn shelf_cards_reserve_title_height_and_preserve_covers_on_return() {
     // Opening a book and returning to the shelf must reuse cached covers without re-fetching.
     click_control(&mut ctx, "西遊記");
     ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
     assert!(app.shelf.is_none());
 
     app.show_shelf();
@@ -3452,12 +3517,12 @@ fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
         app.jump_to_chapter(spine, None, PageTarget::START);
         let first = request(&mut app);
         let count = first.page_count;
-        let mut pages = vec![first.rgba.clone()];
+        let mut pages = vec![first.rgba()];
         app.apply_result(first);
         for _ in 1..count {
             app.turn_page(1);
             let page = request(&mut app);
-            pages.push(page.rgba.clone());
+            pages.push(page.rgba());
             app.apply_result(page);
         }
         single_pages.push(pages);
@@ -3470,8 +3535,14 @@ fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
     assert_eq!(single_pages[3].len(), 1);
 
     let assert_halves = |spread: &RenderResult, left: &[u8], right: Option<&[u8]>, bg: [u8; 4]| {
-        assert_eq!(spread.width, 801);
-        for (y, row) in spread.rgba.as_chunks::<{ 801 * 4 }>().0.iter().enumerate() {
+        assert_eq!(spread.page.as_ref().unwrap().size().0, 801);
+        for (y, row) in spread
+            .rgba()
+            .as_chunks::<{ 801 * 4 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let range = y * 1600..(y + 1) * 1600;
             assert_eq!(&row[..1600], &left[range.clone()], "left row {y}");
             if let Some(right) = right {
@@ -3602,4 +3673,632 @@ fn spread_continues_across_chapter_boundaries_and_turns_symmetrically() {
     let back_spread = request(&mut app3);
     assert_eq!(back_spread.spine_index, 0);
     assert_eq!(back_spread.spread.unwrap().left_page, 0);
+}
+
+#[test]
+fn queued_turn_cannot_overwrite_a_later_navigation_in_another_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.epub");
+    write_library_book(&path);
+    let mut slow = open_with_library(&path);
+    let mut fast = open_with_library(&path);
+
+    // Hold A's chapter boundary while B completes a later turn in the same chapter.
+    slow.turn_page(1);
+    let boundary = request(&mut slow);
+    slow.turn_page(1);
+    std::thread::sleep(Duration::from_millis(2));
+    fast.turn_page(1);
+    render(&mut fast);
+    fast.turn_page(1);
+    fast.turn_page(1);
+    render(&mut fast);
+    assert!(fast.library.as_ref().unwrap().flush());
+
+    slow.apply_result(boundary);
+    render(&mut slow);
+    assert!(slow.library.as_ref().unwrap().flush());
+    assert_ne!(slow.session.current_anchor, fast.session.current_anchor);
+    let reopened = open_with_library(&path);
+    assert_eq!(reopened.session.current_anchor, fast.session.current_anchor);
+}
+
+#[test]
+fn returning_to_shelf_releases_book_and_pixels_even_when_a_turn_arrives_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("return.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    let book = Arc::downgrade(&app.active_entry().book);
+    app.turn_page(1);
+    let result = request(&mut app);
+    let anchor = result.anchor.clone();
+    app.show_shelf();
+    app.apply_result(result);
+    assert!(app.library.as_ref().unwrap().flush());
+    assert!(app.page_bitmap.is_none());
+    let deadline = Instant::now() + TIMEOUT;
+    while book.strong_count() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        book.upgrade().is_none(),
+        "shelf still owns the reading archive"
+    );
+    assert_eq!(open_with_library(&path).session.current_anchor, anchor);
+}
+
+#[test]
+fn restoring_the_same_book_preserves_early_turns_but_a_jump_supersedes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.epub");
+    write_library_book(&path);
+    let mut prior = open_with_library(&path);
+    prior.turn_page(1);
+    render(&mut prior);
+    prior.turn_page(1);
+    render(&mut prior);
+    assert!(finish_close(&mut prior));
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    app.library_dir = Some(dir.path().to_owned());
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    app.turn_page(1);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    assert_eq!(app.session.current_anchor, prior.session.current_anchor);
+    assert!(app.session.has_queued_turns());
+    render(&mut app);
+    render(&mut app);
+    assert_eq!(app.session.page_index, prior.session.page_index + 1);
+    app.jump_to_chapter(0, None, PageTarget::START);
+    app.turn_page(1);
+    app.jump_to_chapter(1, None, PageTarget::START);
+    assert!(!app.session.has_queued_turns());
+    render(&mut app);
+    assert_eq!(app.session.page_index, 0);
+}
+
+#[test]
+fn closing_during_a_boundary_turn_saves_the_replayed_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closing.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.turn_page(1);
+    app.turn_page(1);
+    assert!(app.session.has_queued_turns());
+    assert!(finish_close(&mut app));
+    assert_eq!(app.session.spine_index, 1);
+    assert_eq!(app.session.page_index, 1);
+    assert_eq!(
+        open_with_library(&path).session.current_anchor,
+        app.session.current_anchor
+    );
+}
+
+#[test]
+fn a_blocked_configuration_write_does_not_hold_the_window_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SepiaApp::empty(None);
+    let path = dir.path().join("config.toml");
+    app.load_settings(path.clone());
+    app.settings.zoom_percent = 125;
+    let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let wakes = attach_worker(&mut app);
+    assert!(!app.close_requested(Window::MAIN));
+    assert!(!app.close_requested(Window::MAIN));
+    assert!(!app.poll_close());
+    assert!(app.closing.is_some());
+    lock.unlock().unwrap();
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    assert!(app.poll_close());
+    assert_eq!(
+        sepia_storage::config::read::<Settings>(&path)
+            .unwrap()
+            .zoom_percent,
+        125
+    );
+}
+
+#[test]
+fn a_failed_config_write_keeps_the_window_and_edits_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut app = SepiaApp::empty(None);
+    app.load_settings(path.clone());
+    app.settings.zoom_percent = 120;
+    std::fs::write(&path, b"broken [").unwrap();
+    assert!(!finish_close(&mut app));
+    assert!(app.close_error.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), b"broken [");
+    std::fs::rename(&path, dir.path().join("preserved")).unwrap();
+    assert!(finish_close(&mut app));
+    assert_eq!(
+        sepia_storage::config::read::<Settings>(&path)
+            .unwrap()
+            .zoom_percent,
+        120
+    );
+}
+
+#[test]
+fn a_failed_turn_cannot_pin_the_archive_on_the_shelf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.turn_page(1);
+    let mut result = request(&mut app);
+    result.error = Some("missing chapter".into());
+    app.apply_result(result);
+    assert!(app.status_error.is_some());
+    app.show_shelf();
+    assert_eq!(app.active_entry().id, BookId(0));
+    assert!(!app.navigation_in_flight());
+}
+
+#[test]
+fn opening_another_book_after_returning_preserves_the_first_books_last_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.epub");
+    let next = dir.path().join("next.epub");
+    write_library_book(&path);
+    write_library_book(&next);
+    let mut app = open_with_library(&path);
+    app.turn_page(1);
+    let late = request(&mut app);
+    let anchor = late.anchor.clone();
+    app.show_shelf();
+    app.open_epub_file(&next);
+    assert!(!app.poll_open(Waker::new(|| {})));
+    app.apply_result(late);
+    complete_open(&mut app);
+    assert_eq!(app.active_entry().book_key, Some(book_key_for_path(&next)));
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    assert_eq!(app.session.current_anchor, anchor);
+}
+
+#[test]
+fn changing_an_open_file_cannot_block_shelf_access_or_save_unverified_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.epub");
+    write_library_book(&path);
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    std::fs::write(&path, b"different").unwrap();
+    app.library_dir = Some(dir.path().to_owned());
+    attach_worker(&mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    assert!(app.restore_failed);
+    assert!(!finish_close(&mut app));
+    assert_eq!(app.close_error, Some(library::SOURCE_CHANGED));
+    let db = sepia_storage::Library::open(dir.path()).unwrap();
+    assert!(db.shelf().unwrap().is_empty());
+    let good = dir.path().join("repaired.epub");
+    write_library_book(&good);
+    std::fs::rename(good, &path).unwrap();
+    app.retry_progress();
+    complete_open(&mut app);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    assert!(!app.restore_failed);
+    assert_eq!(db.shelf().unwrap().len(), 1);
+}
+
+#[test]
+fn json_close_waits_for_a_dispatched_turn_even_after_the_queue_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.epub");
+    write_library_book(&path);
+    let store = JsonProgressStore::new(dir.path().join("state.json"));
+    let mut app = SepiaApp::from_epub_path(&path, Some(store.clone())).unwrap();
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    render(&mut app);
+    app.turn_page(1);
+    app.dispatch_render();
+    assert!(finish_close(&mut app));
+    let saved = store.get(&book_key_for_path(&path)).unwrap().unwrap();
+    assert_eq!(saved.anchor.spine_href, "OEBPS/b.xhtml");
+    assert_eq!(saved.anchor, app.session.current_anchor);
+}
+
+#[test]
+fn a_slow_library_cannot_replay_relative_turns_from_the_wrong_chapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.epub");
+    write_library_book(&path);
+    let mut prior = open_with_library(&path);
+    for _ in 0..3 {
+        prior.turn_page(1);
+        render(&mut prior);
+    }
+    assert_eq!(prior.session.page_index, 2);
+    assert!(finish_close(&mut prior));
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    attach_worker(&mut app);
+    let release = pause_library_before_open(&mut app, dir.path());
+    app.set_viewport((520, 346), 1.);
+    app.turn_page(1);
+    render(&mut app);
+    assert!(app.session.has_queued_turns());
+    assert!(app.navigation_at.is_none());
+    drop(release);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    render(&mut app);
+    render(&mut app);
+    assert!(finish_close(&mut app));
+    let reopened = open_with_library(&path);
+    assert_eq!(
+        (reopened.session.spine_index, reopened.session.page_index),
+        (1, 3)
+    );
+}
+
+#[test]
+fn going_home_cancels_an_unfinished_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.open_epub_file(&path);
+    app.show_shelf();
+    complete_open(&mut app);
+    assert!(app.shelf.is_some());
+    assert_eq!(app.active_entry().id, BookId(0));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_library_queues_verification_without_pinning_each_book_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outage.epub");
+    let json = dir.path().join("progress.json");
+    write_library_book(&path);
+    std::fs::write(&json, "invalid").unwrap();
+    let mut app = SepiaApp::empty(None);
+    app.init_shelf_for_bench(dir.path().to_owned());
+    attach_worker(&mut app);
+    assert!(!app.library.as_ref().unwrap().flush());
+    for _ in 0..32 {
+        app.open_epub_file(&path);
+        complete_open(&mut app);
+        app.show_shelf();
+    }
+    assert!(!app.library.as_ref().unwrap().flush());
+    let handles = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|file| file == &path)
+        .count();
+    assert_eq!(handles, 0);
+    std::fs::rename(json, dir.path().join("preserved.json")).unwrap();
+    app.retry_progress();
+    assert!(app.library.as_ref().unwrap().flush());
+    assert_eq!(
+        sepia_storage::Library::open(dir.path())
+            .unwrap()
+            .shelf()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// Hold the library worker at the shelf reply until the test releases it.
+fn pause_library_before_open(app: &mut SepiaApp, directory: &Path) -> Sender<()> {
+    let (wake, observed) = unbounded();
+    let (release, wait) = unbounded::<()>();
+    let client = library::Client::start(
+        directory.to_owned(),
+        Waker::new(move || {
+            let _ = wake.send(());
+            let _ = wait.recv_timeout(TIMEOUT);
+        }),
+    );
+    let _shelf = client.shelf(None);
+    observed.recv_timeout(TIMEOUT).unwrap();
+    app.library = Some(client);
+    app.open_library_entry();
+    release
+}
+
+#[test]
+fn verification_failure_after_return_cannot_silently_close_the_shelf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.epub");
+    write_library_book(&path);
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    attach_worker(&mut app);
+    let release = pause_library_before_open(&mut app, dir.path());
+    app.set_viewport((520, 346), 1.);
+    render(&mut app);
+    app.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut app);
+    app.show_shelf();
+    std::fs::write(&path, "changed").unwrap();
+    app.request_close();
+    drop(release);
+    assert!(!finish_close(&mut app));
+    assert_eq!(app.close_error, Some(library::SOURCE_CHANGED));
+    assert!(
+        sepia_storage::Library::open(dir.path())
+            .unwrap()
+            .shelf()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn simultaneous_keys_preserve_input_order_and_reversals() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.session.page_count = 20;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut target = cpui::Offscreen::new(960., 740., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.extend([
+        Key::PageUp,
+        Key::PageDown,
+        Key::PageDown,
+        Key::PageUp,
+        Key::PageDown,
+    ]);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.session.page_index, 2);
+}
+
+#[test]
+fn a_wheel_delta_received_during_restore_applies_to_the_saved_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wheel.epub");
+    write_library_book(&path);
+    let mut prior = open_with_library(&path);
+    prior.set_mode(ReadingMode::Scroll);
+    prior.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut prior);
+    prior.scroll_by(940.);
+    render(&mut prior);
+    let old = prior.session.current_anchor.block_index;
+    assert!(old > 0);
+    assert!(finish_close(&mut prior));
+    let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+    app.settings.mode = ReadingMode::Scroll;
+    attach_worker(&mut app);
+    let release = pause_library_before_open(&mut app, dir.path());
+    app.set_viewport((520, 346), 1.);
+    render(&mut app);
+    app.scroll_by(220.);
+    assert!(app.session.has_queued_turns());
+    drop(release);
+    assert!(app.library.as_ref().unwrap().flush());
+    app.poll_library();
+    render(&mut app);
+    render(&mut app);
+    assert_eq!(app.session.spine_index, 1);
+    assert!(app.session.current_anchor.block_index > old);
+    assert!(finish_close(&mut app));
+}
+
+#[test]
+fn a_blocked_json_writer_does_not_hold_the_window_during_a_book_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.epub");
+    let next = dir.path().join("next.epub");
+    write_library_book(&first);
+    write_library_book(&next);
+    let path = dir.path().join("state.json");
+    let store = JsonProgressStore::new(&path);
+    let mut app = SepiaApp::from_epub_path(&first, Some(store.clone())).unwrap();
+    attach_worker(&mut app);
+    app.set_viewport((520, 346), 1.);
+    let lock = std::fs::File::create(path.with_added_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    render(&mut app);
+    app.open_epub_file(&next);
+    let (ready, wait) = unbounded();
+    app.scheduler.interactive(move || ready.send(()).unwrap());
+    wait.recv_timeout(TIMEOUT).unwrap();
+    let (signal, returned) = unbounded::<()>();
+    let guard = std::thread::spawn(move || {
+        let nonblocking = returned.recv_timeout(TIMEOUT).is_ok();
+        drop(lock);
+        nonblocking
+    });
+    assert!(app.poll_open(Waker::new(|| {})));
+    assert!(app.restoring_json.is_some());
+    let _ = signal.send(());
+    assert!(guard.join().unwrap());
+    complete_open(&mut app);
+    render(&mut app);
+    assert!(finish_close(&mut app));
+    assert_eq!(store.load_all().unwrap().books.len(), 2);
+}
+
+#[test]
+fn a_scroll_key_burst_settles_the_boundary_and_replays_discrete_keys_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bursts.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.set_mode(ReadingMode::Scroll);
+    app.jump_to_chapter(1, None, PageTarget::START);
+    render(&mut app);
+    for _ in 0..8 {
+        app.turn_page(1);
+    }
+    render(&mut app);
+    assert!(app.session.scroll.unwrap().offset > 0);
+    for _ in 0..9 {
+        app.turn_page(-1);
+    }
+    assert!(app.session.has_queued_turns());
+    render(&mut app);
+    assert!(app.session.scroll.is_none());
+    render(&mut app);
+    assert_eq!(
+        (app.session.spine_index, app.session.scroll.unwrap().offset),
+        (0, 0)
+    );
+    assert!(!app.session.has_queued_turns());
+}
+
+#[test]
+fn failed_direct_open_offers_a_real_retry_without_reader_only_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offline.epub");
+    let mut app = SepiaApp::empty(None);
+    attach_worker(&mut app);
+    app.open_epub_file(&path);
+    complete_open(&mut app);
+    let mut ctx = cpui::Context::new(Theme::light());
+    ctx.set_zoom(1.5);
+    let mut surface = cpui::Offscreen::new(520., 420., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    assert!(bounds(&ctx, "选择其他书籍").is_some());
+    for action in ["搜索本书", "书签", "目录", "下一页", "上一页"] {
+        assert!(
+            bounds(&ctx, action).is_none(),
+            "{action} needs an open book"
+        );
+    }
+    write_library_book(&path);
+    click_control(&mut ctx, "重试");
+    ctx.frame(&mut surface, &mut app);
+    complete_open(&mut app);
+    ctx.frame(&mut surface, &mut app);
+    assert!(app.has_book());
+    assert!(app.status_error.is_none());
+    assert!(bounds(&ctx, "搜索本书").is_some());
+}
+
+#[test]
+fn closing_search_keeps_its_own_contents_while_returning_focus_to_the_page() {
+    let mut app = SepiaApp::from_samples(load_samples(), None);
+    app.session.page_count = 4;
+    let mut ctx = cpui::Context::new(Theme::light());
+    let mut surface = cpui::Offscreen::new(1040., 760., 1.).unwrap();
+    ctx.frame(&mut surface, &mut app);
+    ctx.input.shortcuts.push(cpui::Shortcut::command('f'));
+    for _ in 0..6 {
+        advance_frame(&mut ctx, &mut surface, &mut app);
+    }
+    assert!(app.show_toc);
+    ctx.input.keys.push(Key::Escape);
+    advance_frame(&mut ctx, &mut surface, &mut app);
+    assert!(!app.show_toc);
+    ctx.input.keys.push(Key::PageDown);
+    advance_frame(&mut ctx, &mut surface, &mut app);
+    assert_eq!(app.session.page_index, 1);
+    assert!(app.search.is_some());
+    assert!(bounds(&ctx, "搜索本书").is_some());
+    assert!(bounds(&ctx, "打开").is_none());
+    for _ in 0..6 {
+        advance_frame(&mut ctx, &mut surface, &mut app);
+    }
+    assert!(app.search.is_none());
+}
+
+#[test]
+fn chapter_keys_during_restore_use_the_saved_chapter_in_input_order() {
+    for (keys, expected) in [
+        (vec![Key::WordLeft], (0, 0)),
+        (vec![Key::PageDown, Key::Home], (1, 0)),
+        (vec![Key::WordRight, Key::Home], (1, 0)),
+        (vec![Key::End, Key::Home, Key::PageDown], (1, 1)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restoring.epub");
+        write_library_book(&path);
+        let mut prior = open_with_library(&path);
+        for _ in 0..3 {
+            prior.turn_page(1);
+            render(&mut prior);
+        }
+        assert!(finish_close(&mut prior));
+        let mut app = SepiaApp::from_epub_path(&path, None).unwrap();
+        attach_worker(&mut app);
+        let release = pause_library_before_open(&mut app, dir.path());
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(540., 440., 1.).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        app.apply_result(receive_page(&app));
+        assert_eq!(app.session.spine_index, 0);
+        assert!(app.session.page_count > 0);
+        ctx.input.keys.extend(keys.iter().copied());
+        ctx.frame(&mut surface, &mut app);
+        drop(release);
+        assert!(finish_close(&mut app));
+        let saved = open_with_library(&path);
+        assert_eq!(
+            (saved.session.spine_index, saved.session.page_index),
+            expected,
+            "{keys:?}"
+        );
+    }
+}
+
+#[test]
+fn dismissing_settings_returns_while_another_window_holds_the_file_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SepiaApp::empty(None);
+    let path = dir.path().join("config.toml");
+    app.load_settings(path.clone());
+    attach_worker(&mut app);
+    app.settings.zoom_percent = 125;
+    let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let (returned, wait) = unbounded::<()>();
+    let guard = std::thread::spawn(move || {
+        let responsive = wait.recv_timeout(Duration::from_millis(500)).is_ok();
+        drop(lock);
+        responsive
+    });
+    app.save_settings();
+    let _ = returned.send(());
+    assert!(guard.join().unwrap());
+    app.settings.theme = ThemeKind::Night;
+    app.save_settings();
+    app.settings.zoom_percent = 120;
+    assert!(finish_close(&mut app));
+    assert_eq!(
+        sepia_storage::config::read::<Settings>(&path).unwrap(),
+        app.settings
+    );
+}
+
+#[test]
+fn exiting_the_last_reader_waits_for_the_library_to_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last.epub");
+    write_library_book(&path);
+    let mut app = open_with_library(&path);
+    app.turn_page(1);
+    assert!(finish_close(&mut app));
+    drop(app);
+
+    // With no other connection, SQLite folds this reader's WAL into the
+    // standalone database. Reopening a copy must not need either sidecar.
+    let snapshot = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        dir.path().join("library.db"),
+        snapshot.path().join("library.db"),
+    )
+    .unwrap();
+    let library = sepia_storage::Library::open(snapshot.path()).unwrap();
+    let shelf = library.shelf().unwrap();
+    assert_eq!(shelf.len(), 1);
+    assert_eq!(
+        library
+            .position(shelf[0].id)
+            .unwrap()
+            .unwrap()
+            .anchor
+            .spine_href,
+        "OEBPS/b.xhtml"
+    );
 }

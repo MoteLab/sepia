@@ -232,7 +232,7 @@ fn superscript_and_subscript_keep_their_baseline_shift() {
         typography: TypographyConfig::default(),
     };
     let layout = engine.layout_chapter(&doc, &params);
-    let runs = &layout.pages[0].lines[0].runs;
+    let runs = &layout.pages[0].lines[0].positioned_runs();
     let baseline = runs[0].glyphs[0].y_offset;
     assert!(runs[1].glyphs[0].y_offset < baseline);
     assert!(runs[2].glyphs[0].y_offset > baseline);
@@ -249,12 +249,12 @@ fn system_fonts_keep_bundled_files_lazy_and_cover_chinese() {
     };
     let latin = ChapterDoc::from_plain_text("latin", "Sample", "Reading");
     let page = engine.layout_chapter(&latin, &params);
-    assert!(!page.pages[0].lines[0].runs.is_empty());
+    assert!(!page.pages[0].lines[0].positioned_runs().is_empty());
     assert!(engine.loaded_fonts().is_empty());
 
     let han = ChapterDoc::from_plain_text("han", "Sample", "中文");
     let page = engine.layout_chapter(&han, &params);
-    let glyph = &page.pages[0].lines[0].runs[0].glyphs[0];
+    let glyph = &page.pages[0].lines[0].positioned_runs()[0].glyphs[0];
     assert_ne!(glyph.id, 0, "use the bundled fallback if the OS lacks Han");
     if engine.system_han.as_deref() != Some(crate::fonts::BUNDLED_HAN) {
         assert!(engine.loaded_fonts().is_empty());
@@ -266,7 +266,7 @@ fn system_fonts_keep_bundled_files_lazy_and_cover_chinese() {
         .fallback_fonts
         .push("JetBrains Mono".into());
     let page = engine.layout_chapter(&latin, &params);
-    let data = &page.pages[0].lines[0].runs[0].font_data.data;
+    let data = &page.pages[0].lines[0].positioned_runs()[0].font_data.data;
     let mono = discover_font_dir()
         .unwrap()
         .join("JetBrainsMono-Regular.ttf");
@@ -310,7 +310,7 @@ fn lazy_fonts_follow_configured_families_across_roles() {
         let block = TextBlock::plain(0, kind, "ASCII".into(), BlockStyle::default());
         let doc = ChapterDoc::new("fonts", "Fonts", vec![block]);
         let layout = engine.layout_chapter(&doc, &params);
-        let run = &layout.pages[0].lines[0].runs[0];
+        let run = &layout.pages[0].lines[0].positioned_runs()[0];
         let expected = std::fs::read(font_dir.join(file_name)).unwrap();
         assert!(
             run.font_data.data.as_ref() == expected.as_slice(),
@@ -645,8 +645,8 @@ fn regular_only_cjk_font_requests_synthetic_bold_for_headings() {
     let doc = ChapterDoc::from_plain_text("ch", "ch", "第一章\n\n正文");
     let layout = engine.layout_chapter(&doc, &params);
     let lines = &layout.pages[0].lines;
-    assert!(lines[0].runs[0].embolden);
-    assert!(!lines[1].runs[0].embolden);
+    assert!(lines[0].positioned_runs()[0].embolden);
+    assert!(!lines[1].positioned_runs()[0].embolden);
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn chinese_punctuation_and_long_urls_keep_source_positions() {
                 "{width}: {part}"
             );
             assert!(
-                line.runs
+                line.positioned_runs()
                     .iter()
                     .flat_map(|r| &r.glyphs)
                     .all(|g| g.x < params.content_width_px()),
@@ -817,7 +817,7 @@ fn mixed_spacing_counts_before_wrapping_and_justification_respects_breaks() {
         typography: TypographyConfig::default(),
     };
     let positions = |l: &crate::PositionedLine| {
-        l.runs
+        l.positioned_runs()
             .iter()
             .flat_map(|r| &r.glyphs)
             .map(|g| g.x)
@@ -873,7 +873,7 @@ fn line_spacing_tracks_scaled_runs_without_reshaping_plain_text() {
         params.viewport_height_px += 10;
         let layout = cache.layout_chunk(&mut engine, &doc, 0, &params, &mut |_| None);
         let line = &layout.pages[0].lines[1];
-        assert_eq!(line.runs[0].font_size_px, 48.);
+        assert_eq!(line.positioned_runs()[0].font_size_px, 48.);
         assert!((line.line_height_px - 48. * ratio).abs() < 0.01);
         assert_eq!(engine.text_passes.shaped, shaped);
     }
@@ -954,7 +954,7 @@ fn overlong_punctuation_can_wrap_without_splitting_pairs() {
         assert!(layout.total_lines > 2);
         for line in layout.pages.iter().flat_map(|p| &p.lines) {
             assert!(
-                line.runs
+                line.positioned_runs()
                     .iter()
                     .flat_map(|r| &r.glyphs)
                     .all(|g| g.x < params.content_width_px()),
@@ -1111,13 +1111,12 @@ fn multi_digit_ordered_list_markers_keep_gap_and_stay_inside_margin() {
             .iter()
             .find(|l| l.block_index == block_idx)
             .unwrap();
-        let marker_run = line
-            .runs
+        let runs = line.positioned_runs();
+        let marker_run = runs
             .iter()
             .find(|r| r.color_kind == crate::RunColorKind::Muted)
             .expect("marker run");
-        let text_run = line
-            .runs
+        let text_run = runs
             .iter()
             .find(|r| r.color_kind == crate::RunColorKind::Normal)
             .expect("text run");
@@ -1172,8 +1171,8 @@ fn rtl_text_align_right_stays_on_right_edge() {
     let layout = engine.layout_chapter(&doc, &params);
     let right_line = &layout.pages[0].lines[0];
     let left_line = &layout.pages[0].lines[1];
-    let right_x = right_line.runs[0].glyphs[0].x;
-    let left_x = left_line.runs[0].glyphs[0].x;
+    let right_x = right_line.positioned_runs()[0].glyphs[0].x;
+    let left_x = left_line.positioned_runs()[0].glyphs[0].x;
     assert!(
         right_x > params.content_width_px() * 0.5,
         "RTL text-align: right must align to the right half (right_x={right_x}, width={})",
@@ -1183,4 +1182,45 @@ fn rtl_text_align_right_stays_on_right_edge() {
         left_x < params.content_width_px() * 0.2,
         "RTL text-align: left must align to the left edge (left_x={left_x})"
     );
+}
+
+#[test]
+fn repeated_paragraphs_share_shape_but_not_source_ranges_or_styles() {
+    use std::sync::Arc;
+
+    let text = "春天的早晨。".repeat(90);
+    let mut doc =
+        ChapterDoc::from_plain_text("poem", "Poem", &format!("{text}\n\n{text}\n\n{text}"));
+    doc.blocks[2].style.relative_scale = 1.25;
+    let doc = Arc::new(doc);
+    let mut engine = LayoutEngine::new_lazy(discover_font_dir().as_deref());
+    let mut cache = crate::ReflowCache::default();
+    let params = LayoutParams {
+        viewport_width_px: 600,
+        viewport_height_px: 420,
+        scale_factor: 1.0,
+        typography: TypographyConfig::default(),
+    };
+    let mut layout = cache.layout_chunk(&mut engine, &doc, 0, &params, &mut |_| None);
+    assert_eq!(engine.text_passes.shaped, 2);
+    let lines = layout.pages.iter().flat_map(|p| &p.lines);
+    let first = |id| lines.clone().find(|line| line.block_index == id).unwrap();
+    assert_eq!(first(1).byte_start, 0);
+    assert_eq!(first(0).positioned_runs()[0].font_size_px, 20.);
+    assert_eq!(first(2).positioned_runs()[0].font_size_px, 25.);
+    let bytes_before = layout.approx_bytes();
+    let checks = std::cell::Cell::new(0);
+    let interrupted =
+        engine.try_populate_block_clusters(&doc, &mut layout, &params, 1, &mut |_| None, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+    assert!(interrupted.is_none());
+    assert_eq!(layout.approx_bytes(), bytes_before);
+    engine.populate_block_clusters(&doc, &mut layout, &params, 1, &mut |_| None);
+    assert_eq!(engine.text_passes.shaped, 2);
+    assert!(layout.approx_bytes() > bytes_before);
+    for line in layout.pages.iter().flat_map(|p| &p.lines) {
+        assert_eq!(!line.clusters.is_empty(), line.block_index == 1);
+    }
 }

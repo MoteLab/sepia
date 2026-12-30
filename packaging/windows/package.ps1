@@ -30,13 +30,18 @@ $requiredFonts = @(
     "LXGWWenKaiGBScreen.ttf",
     "Literata[opsz,wght].ttf",
     "Literata-Italic[opsz,wght].ttf",
+    "NotoSansDevanagari-Regular.ttf",
+    "SepiaTitles.ttf",
+    "NotoSansSymbols2-Regular.ttf",
     "JetBrainsMono-Regular.ttf",
     "JetBrainsMono-Bold.ttf"
 )
 $requiredFontLicenses = @(
     "LXGWWenKai-OFL.txt",
     "Literata-OFL.txt",
-    "JetBrainsMono-OFL.txt"
+    "NotoFallback-OFL.txt",
+    "JetBrainsMono-OFL.txt",
+    "NotoSansSC-OFL.txt"
 )
 
 $outPath = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
@@ -79,7 +84,9 @@ Dual-licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
 Bundled Fonts (SIL Open Font License 1.1, see assets\fonts\licenses\):
 - LXGW WenKai GB Screen (LXGWWenKai-OFL.txt)
 - Literata (Literata-OFL.txt)
+- Noto Sans Devanagari and Noto Sans Symbols 2 (NotoFallback-OFL.txt)
 - JetBrains Mono (JetBrainsMono-OFL.txt)
+- Sepia Interface and Sepia Titles, subsets of Noto Sans SC (NotoSansSC-OFL.txt)
 
 ---
 $mit

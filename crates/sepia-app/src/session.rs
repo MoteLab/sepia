@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sepia_core::{BookId, BookSource, Generations, ReadingAnchor};
 
-use crate::frame_log::Trace;
+use crate::frame_log::{Action, Trace};
 use crate::presentation::{ReadingMode, ScrollPosition};
 use crate::worker::RenderResult;
 
@@ -80,6 +80,24 @@ impl Pagination {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Turn {
+    Page(isize),
+    Line(f32),
+    Scroll(f32),
+    ChapterStart(isize),
+    ChapterEnd,
+}
+
+impl Turn {
+    pub fn action(self) -> Action {
+        match self {
+            Self::ChapterStart(_) | Self::ChapterEnd => Action::Jump,
+            Self::Page(_) | Self::Line(_) | Self::Scroll(_) => Action::Turn,
+        }
+    }
+}
+
 pub struct ReadingSession {
     pub gens: Generations,
     pub spine_index: usize,
@@ -98,7 +116,7 @@ pub struct ReadingSession {
     pub dirty: bool,
     spine_len: usize,
     last_pagination: Option<Pagination>,
-    queued_turns: VecDeque<(isize, Trace)>,
+    queued_turns: VecDeque<(Turn, i64, Trace)>,
 }
 
 impl ReadingSession {
@@ -142,8 +160,10 @@ impl ReadingSession {
     }
 
     pub fn restore(&mut self, spine_index: usize, anchor: ReadingAnchor) {
+        // Restoring a provisional position is part of opening the same book.
+        // Unlike a user jump, it must not supersede turns already received.
         self.current_anchor = anchor.clone();
-        self.jump(
+        self.set_destination(
             spine_index,
             PageTarget::Anchor {
                 anchor,
@@ -337,13 +357,34 @@ impl ReadingSession {
         self.pending_target = target;
     }
 
-    pub fn queue_turn(&mut self, delta: isize, trace: Trace) {
-        self.queued_turns.push_back((delta, trace));
+    pub fn queue_turn(&mut self, delta: Turn, at: i64, trace: Trace) {
+        self.queued_turns.push_back((delta, at, trace));
+    }
+
+    pub fn has_queued_turns(&self) -> bool {
+        !self.queued_turns.is_empty()
+    }
+
+    pub fn waiting_for_page(&self, turn: Turn) -> bool {
+        // A chapter shortcut only needs the restored chapter. A discrete
+        // turn must also wait for the last screen before crossing a boundary.
+        let forward = match turn {
+            Turn::ChapterStart(_) | Turn::ChapterEnd => return false,
+            Turn::Scroll(_) => return self.page_count == 0,
+            Turn::Page(delta) => delta > 0,
+            Turn::Line(pixels) => pixels > 0.,
+        };
+        if self.page_count == 0 {
+            return true;
+        }
+        let Some(pos) = self.scroll else { return false };
+        matches!(self.pending_target, PageTarget::Scroll { .. })
+            && pos.offset == if forward { pos.limit } else { 0 }
     }
 
     // Pause replay at the next unknown boundary until pagination arrives.
-    pub fn next_queued_turn(&mut self) -> Option<(isize, Trace)> {
-        if self.page_count == 0 {
+    pub fn next_queued_turn(&mut self) -> Option<(Turn, i64, Trace)> {
+        if self.waiting_for_page(self.queued_turns.front()?.0) {
             return None;
         }
         self.queued_turns.pop_front()
@@ -377,7 +418,9 @@ impl ReadingSession {
         if delta == 0 {
             return false;
         }
-        let offset = (i64::from(pos.offset) + delta).clamp(0, i64::from(pos.limit)) as u32;
+        let offset = i64::from(pos.offset)
+            .saturating_add(delta)
+            .clamp(0, i64::from(pos.limit)) as u32;
         if offset == pos.offset {
             // A wheel burst must not skip the last screen before it is displayed.
             return !matches!(self.pending_target, PageTarget::Scroll { .. })
@@ -389,6 +432,18 @@ impl ReadingSession {
             offset,
         };
         self.pending_prefetch_dir = 0;
+        true
+    }
+
+    pub fn turn_chapter(&mut self, delta: isize, target: PageTarget) -> bool {
+        let Some(index) = self.spine_index.checked_add_signed(delta) else {
+            return false;
+        };
+        if index >= self.spine_len {
+            return false;
+        }
+        // Further keys in the same input burst belong to the new chapter.
+        self.set_destination(index, target);
         true
     }
 
@@ -579,7 +634,7 @@ mod tests {
 
         // A pending wheel event has not reached the screen yet.
         assert!(session.scroll_by(40));
-        session.queue_turn(1, None);
+        session.queue_turn(Turn::Page(1), 42, None);
         for _ in 0..3 {
             session.reset_scroll();
             session.page_count = 0;
@@ -589,7 +644,7 @@ mod tests {
         }
         session.page_count = 5;
         assert_eq!(session.displayed_pagination(mode).page_count, 5);
-        assert_eq!(session.next_queued_turn().unwrap().0, 1);
+        assert_eq!(session.next_queued_turn().unwrap().0, Turn::Page(1));
 
         session.jump(1, PageTarget::START);
         assert_eq!(session.displayed_pagination(mode).page_count, 0);

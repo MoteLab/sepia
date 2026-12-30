@@ -1,6 +1,5 @@
-//! CPUI chooses decorations at creation time. Keep the session, page and
-//! settings panel in place while replacing the native window.
-use cpui::{AppControl, Bitmap, Locale, Options, Ui, Window};
+//! Persist the native reader size independently of UI zoom and decorations.
+use cpui::{Bitmap, FontSet, FontSpec, Locale, Options, Ui};
 
 use sepia_storage::config;
 use serde::{Deserialize, Serialize};
@@ -20,26 +19,36 @@ pub(super) fn app_icon() -> &'static Bitmap {
     &ICON
 }
 
-pub(super) fn app_options(title: impl Into<String>) -> Options {
-    Options::new(title).icon(app_icon().clone())
-}
-
-pub(super) struct Windows {
-    current: Window,
-    replacing: Option<Window>,
-    reader: Placement,
-    saved: Option<(PathBuf, WindowState)>,
-}
-
-impl Default for Windows {
-    fn default() -> Self {
-        Self {
-            current: Window::MAIN,
-            replacing: None,
-            reader: Placement::default(),
-            saved: None,
+/// Interface text uses the embedded controls face. A separate face for
+/// multilingual book titles loads on demand, before system fallback.
+/// Body shaping always uses the user's reading fonts.
+pub(crate) fn interface_fonts() -> FontSet {
+    let mut fonts = FontSet::default();
+    fonts.ui.push(FontSpec::Bytes(include_bytes!(
+        "../../../../assets/interface/SepiaInterface.ttf"
+    )));
+    if let Some(dir) = sepia_layout::discover_font_dir() {
+        for name in [
+            "SepiaTitles.ttf",
+            "NotoSansSymbols2-Regular.ttf",
+            "NotoSansDevanagari-Regular.ttf",
+        ] {
+            fonts.ui.push(FontSpec::Path(dir.join(name)));
         }
     }
+    fonts
+}
+
+pub(super) fn app_options(title: impl Into<String>) -> Options {
+    Options::new(title)
+        .icon(app_icon().clone())
+        .fonts(interface_fonts())
+}
+
+#[derive(Default)]
+pub(super) struct Windows {
+    reader: Placement,
+    saved: Option<(PathBuf, WindowState)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -62,7 +71,6 @@ impl Default for WindowState {
 #[derive(Default)]
 struct Placement {
     size: Option<(f32, f32)>,
-    position: Option<(f32, f32)>,
     maximized: bool,
 }
 
@@ -83,18 +91,13 @@ impl Placement {
             let (native_w, native_h) = (w * ui.zoom(), h * ui.zoom());
             if native_w >= MIN_SIZE.0 * 0.5 && native_h >= MIN_SIZE.1 * 0.5 {
                 self.size = Some((native_w, native_h));
-                self.position = ui.window_position();
             }
         }
     }
 
     fn options(&self, options: Options) -> Options {
         let (w, h) = self.size.unwrap_or(DEFAULT_SIZE);
-        let options = options.size(w, h).maximized(self.maximized);
-        match self.position {
-            Some((x, y)) => options.position(x, y),
-            None => options.centered(),
-        }
+        options.size(w, h).maximized(self.maximized).centered()
     }
 }
 
@@ -138,14 +141,10 @@ impl Windows {
     }
 
     pub fn observe(&mut self, ui: &mut Ui<'_>) {
-        if self.reader.position.is_none() && !self.reader.maximized {
+        if !self.reader.maximized {
             fit_initial_window(ui, self.reader.size.unwrap_or(DEFAULT_SIZE));
         }
         self.reader.observe(ui);
-    }
-
-    pub fn reader(&self) -> Window {
-        self.current
     }
 }
 
@@ -167,29 +166,5 @@ impl SepiaApp {
             .zoom(self.settings.zoom())
             .decorations(self.settings.system_title_bar);
         self.windows.reader.options(options)
-    }
-
-    pub(super) fn change_title_bar(&mut self, ui: &mut Ui<'_>) {
-        let next = if self.windows.current == Window::MAIN {
-            Window::named("reader")
-        } else {
-            Window::MAIN
-        };
-        self.windows.replacing = Some(next);
-        ui.open_window(next, self.window_options());
-        ui.waker().wake();
-    }
-
-    pub(super) fn finish_window_change(&mut self, app: &mut AppControl<'_>) {
-        let Some(next) = self.windows.replacing.take() else {
-            return;
-        };
-        if app.windows().contains(&next) {
-            let previous = std::mem::replace(&mut self.windows.current, next);
-            app.close_window(previous);
-        } else {
-            self.settings.system_title_bar = !self.settings.system_title_bar;
-            self.notice = Some("无法切换标题栏，已保留原窗口");
-        }
     }
 }

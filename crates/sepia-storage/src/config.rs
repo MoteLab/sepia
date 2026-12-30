@@ -1,8 +1,9 @@
 //! Merge only this window's edits into the latest on-disk preferences.
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 
+use sepia_core::atomic_file;
 use serde::{Serialize, de::DeserializeOwned};
 use toml::Value;
 
@@ -35,15 +36,7 @@ pub fn save<T: Serialize + DeserializeOwned>(
     original: &T,
     edited: &T,
 ) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.lock()?;
+    let _lock = atomic_file::lock(&path.with_extension("lock"))?;
     let before = Value::try_from(original).map_err(io::Error::other)?;
     let after = Value::try_from(edited).map_err(io::Error::other)?;
     let mut disk: Value = match read(path) {
@@ -53,13 +46,6 @@ pub fn save<T: Serialize + DeserializeOwned>(
     };
     let _: T = disk.clone().try_into().map_err(io::Error::other)?;
     merge(&mut disk, &before, after);
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(
-        toml::to_string_pretty(&disk)
-            .map_err(io::Error::other)?
-            .as_bytes(),
-    )?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    Ok(())
+    let text = toml::to_string_pretty(&disk).map_err(io::Error::other)?;
+    atomic_file::replace(path, text.as_bytes())
 }

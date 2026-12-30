@@ -140,7 +140,8 @@ fn bench_cold_shelf() {
     }));
     app.flush_library_for_bench();
     let mut ctx = Context::new(Theme::light());
-    let mut surface = Offscreen::new(1040.0, 760.0, 1.0).expect("offscreen shelf");
+    let mut surface = Offscreen::with_fonts(1040.0, 760.0, 1.0, &crate::app::interface_fonts())
+        .expect("offscreen shelf");
     ctx.frame(&mut surface, &mut app);
     app.poll_library();
     let frame = ctx.frame(&mut surface, &mut app);
@@ -164,7 +165,8 @@ fn bench_open_first_screen(path: &Path) {
         let _ = wake_tx.send(());
     }));
     let mut ctx = Context::new(Theme::light());
-    let mut surface = Offscreen::new(1040.0, 760.0, 1.0).expect("offscreen reader");
+    let mut surface = Offscreen::with_fonts(1040.0, 760.0, 1.0, &crate::app::interface_fonts())
+        .expect("offscreen reader");
     ctx.frame(&mut surface, &mut app);
     wakes
         .recv_timeout(Duration::from_secs(10))
@@ -194,8 +196,13 @@ fn bench_reading_rss(path: &Path, phys_w: u32, phys_h: u32, scale: f32) {
         let _ = wake_tx.send(());
     }));
     let mut ctx = Context::new(Theme::light());
-    let mut surface =
-        Offscreen::new(phys_w as f32 / scale, phys_h as f32 / scale, scale).expect("offscreen rss");
+    let mut surface = Offscreen::with_fonts(
+        phys_w as f32 / scale,
+        phys_h as f32 / scale,
+        scale,
+        &crate::app::interface_fonts(),
+    )
+    .expect("offscreen rss");
 
     let step = |app: &mut SepiaApp, ctx: &mut Context, surface: &mut Offscreen| -> bool {
         let before = app.session.latest_request.load(Ordering::Relaxed);
@@ -216,6 +223,10 @@ fn bench_reading_rss(path: &Path, phys_w: u32, phys_h: u32, scale: f32) {
         true
     };
     assert!(step(&mut app, &mut ctx, &mut surface), "initial page");
+    // Offscreen frames do not call App::update. Apply the initial restore
+    // explicitly so that the first page turn cannot stay queued.
+    app.flush_library_for_bench();
+    app.poll_library();
     for _ in 0..8 {
         ctx.input.keys.push(Key::PageDown);
         if !step(&mut app, &mut ctx, &mut surface) {
@@ -243,7 +254,8 @@ fn bench_idle_cpu(path: &Path) {
         let _ = wake_tx.send(());
     }));
     let mut ctx = Context::new(Theme::light());
-    let mut surface = Offscreen::new(1040.0, 760.0, 1.0).expect("offscreen idle");
+    let mut surface = Offscreen::with_fonts(1040.0, 760.0, 1.0, &crate::app::interface_fonts())
+        .expect("offscreen idle");
     ctx.frame(&mut surface, &mut app);
     let page = app
         .worker_rx

@@ -11,9 +11,11 @@ pub mod xhtml;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use sepia_core::{
-    BookError, BookMetadata, BookSource, ChapterDoc, ResolvedHref, ResourceData, SpineItem, TocItem,
+    BookError, BookFile, BookMetadata, BookSource, ChapterDoc, ResolvedHref, ResourceData,
+    SpineItem, TocItem,
 };
 
 pub use limits::ResourceLimits;
@@ -21,7 +23,7 @@ pub use limits::ResourceLimits;
 use archive::EpubArchive;
 use css_cache::StylesheetCache;
 use limits::resolve_relative_href;
-use opf::{ManifestItem, parse_container_xml, parse_opf};
+use opf::{parse_container_xml, parse_opf};
 use toc::{fallback_toc_from_spine, parse_epub3_nav, parse_ncx};
 use xhtml::{extract_cover_image_from_xhtml, parse_xhtml_chapter_with_css_cache};
 
@@ -33,15 +35,27 @@ pub struct EpubBook {
     css_cache: StylesheetCache,
     background_ceiling: u64,
     metadata: BookMetadata,
-    manifest_by_href: HashMap<String, ManifestItem>,
+    media_by_href: HashMap<String, String>,
     spine: Vec<SpineItem>,
     spine_by_href: HashMap<String, usize>,
-    toc: Vec<TocItem>,
+    nav_href: Option<String>,
+    ncx_href: Option<String>,
+    toc: OnceLock<Vec<TocItem>>,
 }
 
 impl EpubBook {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BookError> {
-        Self::open_with_limits(path, ResourceLimits::default())
+        Self::from_file(BookFile::open(path)?)
+    }
+
+    pub fn from_file(file: BookFile) -> Result<Self, BookError> {
+        Self::from_archive(EpubArchive::from_file(file, ResourceLimits::default())?)
+    }
+
+    /// Imports and thumbnails need the package and cover but not navigation.
+    /// Reading through this object still loads the full TOC on first use.
+    pub fn for_shelf(file: BookFile) -> Result<Self, BookError> {
+        Self::read_package(EpubArchive::from_file(file, ResourceLimits::default())?)
     }
 
     pub fn open_with_limits(
@@ -66,6 +80,13 @@ impl EpubBook {
     }
 
     fn from_archive(archive: EpubArchive) -> Result<Self, BookError> {
+        let book = Self::read_package(archive)?;
+        // Reserve the navigation reads before any speculative chapter loads.
+        book.toc();
+        Ok(book)
+    }
+
+    fn read_package(archive: EpubArchive) -> Result<Self, BookError> {
         let limits = archive.limits();
 
         let container_bytes = archive.read_xhtml("META-INF/container.xml")?;
@@ -95,46 +116,28 @@ impl EpubBook {
         let mut spine_by_href = HashMap::with_capacity(parsed.spine.len() * 2);
         for item in &parsed.spine {
             spine_by_href.insert(item.href.clone(), item.index);
-            spine_by_href
-                .entry(item.href.to_ascii_lowercase())
-                .or_insert(item.index);
-        }
-
-        let mut manifest_by_href = HashMap::with_capacity(parsed.manifest.len());
-        for item in parsed.manifest.into_values() {
-            manifest_by_href.insert(item.href.clone(), item);
-        }
-
-        // Prefer EPUB 3 `nav`, fall back to EPUB 2 `toc.ncx`, then spine fallback.
-        let mut toc = Vec::new();
-        if let Some(nav_href) = parsed.nav_href.as_deref()
-            && let Ok(nav_bytes) = archive.read_xhtml(nav_href)
-        {
-            let nav_html = String::from_utf8_lossy(&nav_bytes);
-            if let Ok(items) = parse_epub3_nav(&nav_html, nav_href, &spine_by_href, limits) {
-                toc = items;
+            if item.href.bytes().any(|b| b.is_ascii_uppercase()) {
+                spine_by_href
+                    .entry(item.href.to_ascii_lowercase())
+                    .or_insert(item.index);
             }
         }
-        if toc.is_empty()
-            && let Some(ncx_href) = parsed.ncx_href.as_deref()
-            && let Ok(ncx_bytes) = archive.read_xhtml(ncx_href)
-        {
-            let ncx_xml = String::from_utf8_lossy(&ncx_bytes);
-            if let Ok(items) = parse_ncx(&ncx_xml, ncx_href, &spine_by_href) {
-                toc = items;
-            }
-        }
-        if toc.is_empty() {
-            toc = fallback_toc_from_spine(&parsed.spine);
-        }
+
+        // IDs and properties have served their purpose once the spine and
+        // cover are resolved. Keep just the resource types needed at runtime.
+        let media_by_href: HashMap<_, _> = parsed
+            .manifest
+            .into_values()
+            .map(|item| (item.href, item.media_type))
+            .collect();
 
         // Scanned chapters can be evicted before the reader reaches them.
         // Reserve a full pass over the spine, including linked stylesheets
         // which may be read once per chapter. Use ZIP metadata only.
-        let styles = manifest_by_href
-            .values()
-            .filter(|item| item.media_type.eq_ignore_ascii_case("text/css"))
-            .filter_map(|item| archive.uncompressed_size(&item.href))
+        let styles = media_by_href
+            .iter()
+            .filter(|(_, media_type)| media_type.eq_ignore_ascii_case("text/css"))
+            .filter_map(|(href, _)| archive.uncompressed_size(href))
             .fold(0u64, u64::saturating_add);
         let reserve = parsed.spine.iter().fold(0u64, |total, item| {
             total
@@ -149,11 +152,42 @@ impl EpubBook {
             css_cache: StylesheetCache::default(),
             background_ceiling,
             metadata: parsed.metadata,
-            manifest_by_href,
+            media_by_href,
             spine: parsed.spine,
             spine_by_href,
-            toc,
+            nav_href: parsed.nav_href,
+            ncx_href: parsed.ncx_href,
+            toc: OnceLock::new(),
         })
+    }
+
+    fn read_toc(&self) -> Vec<TocItem> {
+        // Prefer EPUB 3 `nav`, fall back to EPUB 2 `toc.ncx`, then spine fallback.
+        let mut toc = Vec::new();
+        if let Some(nav_href) = self.nav_href.as_deref()
+            && let Ok(nav_bytes) = self.archive.read_xhtml(nav_href)
+        {
+            let nav_html = String::from_utf8_lossy(&nav_bytes);
+            if let Ok(items) =
+                parse_epub3_nav(&nav_html, nav_href, &self.spine_by_href, self.limits())
+            {
+                toc = items;
+            }
+        }
+        if toc.is_empty()
+            && let Some(ncx_href) = self.ncx_href.as_deref()
+            && let Ok(ncx_bytes) = self.archive.read_xhtml(ncx_href)
+        {
+            let ncx_xml = String::from_utf8_lossy(&ncx_bytes);
+            if let Ok(items) = parse_ncx(&ncx_xml, ncx_href, &self.spine_by_href) {
+                toc = items;
+            }
+        }
+        if toc.is_empty() {
+            toc = fallback_toc_from_spine(&self.spine);
+        }
+
+        toc
     }
 
     fn read_chapter(
@@ -165,15 +199,15 @@ impl EpubBook {
             .spine
             .get(spine_idx)
             .ok_or_else(|| BookError::NotFound(format!("spine index {spine_idx}")))?;
-        let raw_bytes = self
-            .archive
-            .read_xhtml_with_budget(&item.href, limits.max_total_decompressed_bytes)?;
         let fallback_title = self
-            .toc
+            .toc()
             .iter()
             .find(|t| t.spine_index == Some(spine_idx))
             .map(|t| t.title.as_str())
             .unwrap_or(&self.metadata.title);
+        let raw_bytes = self
+            .archive
+            .read_xhtml_with_budget(&item.href, limits.max_total_decompressed_bytes)?;
         parse_xhtml_chapter_with_css_cache(
             &item.href,
             fallback_title,
@@ -195,7 +229,7 @@ impl BookSource for EpubBook {
     }
 
     fn toc(&self) -> &[TocItem] {
-        &self.toc
+        self.toc.get_or_init(|| self.read_toc())
     }
 
     fn spine(&self) -> &[SpineItem] {
@@ -214,23 +248,19 @@ impl BookSource for EpubBook {
 
     fn load_footnote(&self, target: &str) -> Result<String, BookError> {
         let (path, id) = target.split_once('#').unwrap_or((target, ""));
-        let item = self
-            .manifest_by_href
-            .get(path)
-            .filter(|item| {
-                matches!(
-                    item.media_type.as_str(),
-                    "application/xhtml+xml" | "text/html"
-                )
-            })
-            .ok_or_else(|| BookError::NotFound(path.to_string()))?;
-        let bytes = self.archive.read_xhtml(&item.href)?;
+        if !matches!(
+            self.media_by_href.get(path).map(String::as_str),
+            Some("application/xhtml+xml" | "text/html")
+        ) {
+            return Err(BookError::NotFound(path.to_string()));
+        }
+        let bytes = self.archive.read_xhtml(path)?;
         xhtml::footnote_text(path, id, &bytes, self.limits())
     }
 
     fn load_resource(&self, key: &str) -> Result<ResourceData, BookError> {
         let bytes = self.archive.read_resource(key)?;
-        let media_type = self.manifest_by_href.get(key).map(|m| m.media_type.clone());
+        let media_type = self.media_by_href.get(key).cloned();
         Ok(ResourceData {
             key: key.to_string(),
             media_type,
@@ -292,6 +322,76 @@ mod tests {
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>"#;
+
+    #[test]
+    fn shelf_metadata_and_cover_do_not_parse_navigation_until_requested() {
+        let opf = br#"<package version="3.0">
+          <metadata><title>Title</title></metadata>
+          <manifest>
+            <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="ch"/></spine>
+        </package>"#;
+        let nav = br#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+            <nav epub:type="toc"><ol><li><a href="ch.xhtml">Chapter</a></li></ol></nav>
+        </body></html>"#;
+        let bytes = build_zip(&[
+            ("META-INF/container.xml", CONTAINER_XML.as_bytes()),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/cover.png", b"cover"),
+            ("OEBPS/nav.xhtml", nav),
+            ("OEBPS/ch.xhtml", b"<p>test</p>"),
+        ]);
+        let limits = ResourceLimits::default();
+        let archive = EpubArchive::open_bytes(bytes.clone(), limits).unwrap();
+        let shelf = EpubBook::read_package(archive).unwrap();
+        let reader = EpubBook::from_bytes(bytes, limits).unwrap();
+        assert_eq!(shelf.metadata(), reader.metadata());
+        assert_eq!(shelf.spine(), reader.spine());
+        let cover = shelf.metadata().cover_resource.as_deref().unwrap();
+        let resource = shelf.load_resource(cover).unwrap();
+        assert_eq!(resource.bytes, b"cover");
+        assert_eq!(resource.media_type.as_deref(), Some("image/png"));
+        let before = shelf.total_decompressed_bytes();
+        assert_eq!(
+            before + nav.len() as u64,
+            reader.total_decompressed_bytes() + 5
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(shelf.toc(), reader.toc()));
+            }
+        });
+        assert_eq!(shelf.toc()[0].title, "Chapter");
+        assert_eq!(shelf.total_decompressed_bytes(), before + nav.len() as u64);
+    }
+
+    #[test]
+    fn opening_checks_unread_local_headers_and_loading_checks_resource_crc() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("one", stored).unwrap();
+        writer.write_all(b"first").unwrap();
+        writer.start_file("two", stored).unwrap();
+        writer.write_all(b"second").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let mut invalid_header = bytes.clone();
+        let second = bytes.windows(4).rposition(|s| s == b"PK\x03\x04").unwrap();
+        invalid_header[second] = 0;
+        assert!(matches!(
+            EpubArchive::open_bytes(invalid_header, ResourceLimits::default()),
+            Err(BookError::InvalidArchive(_))
+        ));
+        let mut invalid_crc = bytes;
+        let at = invalid_crc.windows(6).position(|s| s == b"second").unwrap();
+        invalid_crc[at] ^= 1;
+        let archive = EpubArchive::open_bytes(invalid_crc, ResourceLimits::default()).unwrap();
+        assert_eq!(archive.read_resource("one").unwrap(), b"first");
+        assert!(archive.read_resource("two").is_err());
+    }
 
     #[test]
     fn external_css_cache_evicts_by_size_and_preserves_styles_on_reload() {

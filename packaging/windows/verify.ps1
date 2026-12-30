@@ -56,11 +56,16 @@ $requiredFiles = @(
     "assets\fonts\LXGWWenKaiGBScreen.ttf",
     "assets\fonts\Literata[opsz,wght].ttf",
     "assets\fonts\Literata-Italic[opsz,wght].ttf",
+    "assets\fonts\NotoSansDevanagari-Regular.ttf",
+    "assets\fonts\SepiaTitles.ttf",
+    "assets\fonts\NotoSansSymbols2-Regular.ttf",
     "assets\fonts\JetBrainsMono-Regular.ttf",
     "assets\fonts\JetBrainsMono-Bold.ttf",
     "assets\fonts\licenses\LXGWWenKai-OFL.txt",
     "assets\fonts\licenses\Literata-OFL.txt",
-    "assets\fonts\licenses\JetBrainsMono-OFL.txt"
+    "assets\fonts\licenses\NotoFallback-OFL.txt",
+    "assets\fonts\licenses\JetBrainsMono-OFL.txt",
+    "assets\fonts\licenses\NotoSansSC-OFL.txt"
 )
 
 $menuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "Sepia.lnk"

@@ -120,20 +120,11 @@ pub fn resolve_relative_href(
         return Ok((current_doc_path.to_string(), frag));
     }
 
-    check_no_external_or_scheme(path_part, raw_href)?;
-
-    let decoded = percent_decode(path_part)?;
-    check_no_external_or_scheme(&decoded, raw_href)?;
-
-    if decoded.starts_with('/') || decoded.starts_with('\\') {
-        return Err(BookError::PathTraversal(raw_href.to_string()));
-    }
-
     let base_dir = match current_doc_path.rfind('/') {
         Some(pos) => &current_doc_path[..pos],
         None => "",
     };
-    let normalized = normalize_joined(base_dir, &decoded, raw_href)?;
+    let normalized = normalize_path(base_dir, path_part, raw_href)?;
     Ok((normalized, frag))
 }
 
@@ -143,13 +134,23 @@ pub fn normalize_archive_root_path(raw_path: &str) -> Result<String, BookError> 
     if trimmed.is_empty() {
         return Err(BookError::PathTraversal(raw_path.to_string()));
     }
-    check_no_external_or_scheme(trimmed, raw_path)?;
-    let decoded = percent_decode(trimmed)?;
-    check_no_external_or_scheme(&decoded, raw_path)?;
-    if decoded.starts_with('/') || decoded.starts_with('\\') {
-        return Err(BookError::PathTraversal(raw_path.to_string()));
+    normalize_path("", trimmed, raw_path)
+}
+
+fn normalize_path(base_dir: &str, path: &str, raw: &str) -> Result<String, BookError> {
+    check_no_external_or_scheme(path, raw)?;
+    let decoded;
+    let path = if path.contains('%') {
+        decoded = percent_decode(path)?;
+        check_no_external_or_scheme(&decoded, raw)?;
+        decoded.as_str()
+    } else {
+        path
+    };
+    if path.starts_with(['/', '\\']) {
+        return Err(BookError::PathTraversal(raw.to_string()));
     }
-    normalize_joined("", &decoded, raw_path)
+    normalize_joined(base_dir, path, raw)
 }
 
 fn check_no_external_or_scheme(path: &str, raw_for_err: &str) -> Result<(), BookError> {
@@ -196,36 +197,37 @@ fn check_no_external_or_scheme(path: &str, raw_for_err: &str) -> Result<(), Book
 }
 
 fn normalize_joined(base_dir: &str, rel: &str, raw_for_err: &str) -> Result<String, BookError> {
-    let mut stack: Vec<&str> = Vec::new();
-    if !base_dir.is_empty() {
-        for seg in base_dir.split(['/', '\\']) {
-            if !seg.is_empty() && seg != "." {
-                stack.push(seg);
-            }
+    // Keep a trailing slash per segment, so ".." removes exactly one
+    // segment without allocating a separate stack of slices.
+    let mut path = String::with_capacity(base_dir.len() + 1 + rel.len());
+    for seg in base_dir.split(['/', '\\']) {
+        if !seg.is_empty() && seg != "." {
+            path.push_str(seg);
+            path.push('/');
         }
     }
-
     for seg in rel.split(['/', '\\']) {
         match seg {
             "" | "." => continue,
             ".." => {
-                if stack.pop().is_none() {
+                if path.pop().is_none() {
                     return Err(BookError::PathTraversal(raw_for_err.to_string()));
                 }
+                path.truncate(path.rfind('/').map_or(0, |pos| pos + 1));
             }
             other => {
                 if other.contains('\0') {
                     return Err(BookError::PathTraversal(raw_for_err.to_string()));
                 }
-                stack.push(other);
+                path.push_str(other);
+                path.push('/');
             }
         }
     }
-
-    if stack.is_empty() {
+    if path.pop().is_none() {
         return Err(BookError::PathTraversal(raw_for_err.to_string()));
     }
-    Ok(stack.join("/"))
+    Ok(path)
 }
 
 pub fn percent_decode(input: &str) -> Result<String, BookError> {
@@ -258,5 +260,37 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_escaped_and_plain_segments_without_crossing_the_archive_root() {
+        let from = "OEBPS/正文/ch.xhtml";
+        for href in [
+            "../Images/./封面.png",
+            r"..\Images\\封面.png",
+            "%2e%2e%2fImages//封面.png",
+        ] {
+            assert_eq!(
+                resolve_relative_href(from, href).unwrap().0,
+                "OEBPS/Images/封面.png"
+            );
+        }
+        for href in [
+            "../../../secret",
+            "../%2e%2e/../secret",
+            "x%00y",
+            "x\0y",
+            "C%3A/foo",
+            "https%3A//example.invalid/file",
+            "%2F%2Fexample.invalid/file",
+        ] {
+            assert!(resolve_relative_href(from, href).is_err(), "{href}");
+            assert!(normalize_archive_root_path(href).is_err(), "{href}");
+        }
     }
 }

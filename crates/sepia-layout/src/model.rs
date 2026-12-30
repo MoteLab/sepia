@@ -1,5 +1,11 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use parley::FontData;
 use sepia_core::{ChapterDoc, ReadingAnchor, TypographyConfig};
+
+use crate::reflow::DeferredLine;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutParams {
@@ -182,7 +188,23 @@ pub struct PositionedLine {
     /// Number of images at `byte_start` on earlier lines.
     pub inline_offset: u32,
     pub is_heading: bool,
-    pub runs: Vec<PositionedGlyphRun>,
+    pub(super) glyphs: LineGlyphs,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum LineGlyphs {
+    Positioned(Vec<PositionedGlyphRun>),
+    Deferred(DeferredLine),
+}
+
+impl PositionedLine {
+    /// Reuse paginated lines and position glyphs only while painting a visible page.
+    pub fn positioned_runs(&self) -> Cow<'_, [PositionedGlyphRun]> {
+        match &self.glyphs {
+            LineGlyphs::Positioned(runs) => Cow::Borrowed(runs),
+            LineGlyphs::Deferred(source) => Cow::Owned(source.positioned_runs()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -304,19 +326,35 @@ impl ChapterLayout {
 
     /// Approximate memory footprint of this laid-out chapter in bytes (for budget tracking).
     pub fn approx_bytes(&self) -> usize {
-        let mut total = std::mem::size_of::<Self>() + self.spine_href.capacity();
+        let mut total = std::mem::size_of::<Self>()
+            + self.spine_href.capacity()
+            + self.pages.capacity() * std::mem::size_of::<PageLayout>();
+        let mut paragraphs = HashSet::new();
         for page in &self.pages {
-            total += std::mem::size_of::<PageLayout>()
-                + page.lines.capacity() * std::mem::size_of::<PositionedLine>()
+            total += page.lines.capacity() * std::mem::size_of::<PositionedLine>()
                 + page.images.capacity() * std::mem::size_of::<PositionedImage>()
                 + page.decorations.capacity() * std::mem::size_of::<PageDecoration>();
+            for image in &page.images {
+                total += image.resource_key.capacity()
+                    + image.alt.capacity()
+                    + image.inline_svg.as_ref().map_or(0, String::capacity);
+            }
             for line in &page.lines {
+                // Repeated paragraphs and every wrapped line share the same allocation.
+                if let LineGlyphs::Deferred(source) = &line.glyphs
+                    && paragraphs.insert(Arc::as_ptr(&source.paragraph))
+                {
+                    total += source.paragraph.approx_bytes();
+                }
                 total += line.clusters.capacity() * std::mem::size_of::<TextCluster>();
             }
             for runs in page
                 .lines
                 .iter()
-                .map(|line| &line.runs)
+                .filter_map(|line| match &line.glyphs {
+                    LineGlyphs::Positioned(runs) => Some(runs),
+                    LineGlyphs::Deferred(_) => None,
+                })
                 .chain(page.images.iter().map(|image| &image.alt_runs))
             {
                 total += runs.capacity() * std::mem::size_of::<PositionedGlyphRun>();

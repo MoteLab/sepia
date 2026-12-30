@@ -8,13 +8,35 @@ use crate::{ChapterLayout, LayoutEngine, LayoutParams, RunColorKind, chunk_range
 /// Resident byte budget for chapter layouts, reflow state, and parsed chapter docs (16 MiB).
 pub const DEFAULT_LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
 pub(super) struct Shaped {
     pub leading: f32,
-    pub approx_bytes: usize,
     pub layout: Layout<RunColorKind>,
+    pub justification: Option<(Box<str>, f32)>,
 }
 
-pub(super) type Slot = Option<Box<Shaped>>;
+impl Shaped {
+    /// Parley does not expose backing vector capacities. Keep an allowance
+    /// per source byte for shaped text, plus our retained justification text.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.layout.text_len().saturating_mul(32)
+            + std::mem::size_of_val(self.layout.styles())
+            + self
+                .justification
+                .as_ref()
+                .map_or(0, |(text, _)| text.len())
+    }
+}
+
+pub(super) type Slot = Option<Arc<Shaped>>;
+
+#[derive(Debug, Clone)]
+pub(super) struct DeferredLine {
+    pub paragraph: Arc<Shaped>,
+    pub index: usize,
+}
 
 /// The reader retains shaped paragraphs for just the active virtual chunk.
 /// A Weak distinguishes two books with identical hrefs without pinning the document.
@@ -30,8 +52,23 @@ impl ReflowCache {
     pub fn approx_bytes(&self) -> usize {
         let mut total =
             std::mem::size_of::<Self>() + self.blocks.capacity() * std::mem::size_of::<Slot>();
+        if let Some(params) = &self.previous {
+            let fonts = &params.typography;
+            total += fonts.latin_font.capacity()
+                + fonts.cjk_font.capacity()
+                + fonts.mono_font.capacity()
+                + fonts.fallback_fonts.capacity() * std::mem::size_of::<String>()
+                + fonts
+                    .fallback_fonts
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>();
+        }
         for slot in self.blocks.iter().flatten() {
-            total += slot.approx_bytes;
+            // Paragraphs referenced by a page are charged to that chapter.
+            if Arc::strong_count(slot) == 1 {
+                total += slot.approx_bytes();
+            }
         }
         total
     }

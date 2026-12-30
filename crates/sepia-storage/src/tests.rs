@@ -283,6 +283,7 @@ fn removing_shelf_entry_preserves_source_bookmarks_and_progress() {
     }
     db.cache_thumbnail(
         id,
+        &Probe::open(&file).unwrap().verify().unwrap(),
         &Thumbnail {
             width: 2,
             height: 1,
@@ -316,8 +317,9 @@ fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let original: BTreeMap<String, i32> = (0..8).map(|i| (format!("field{i}"), 0)).collect();
-    fs::write(&path, "other_version = 27\n").unwrap();
-    let gate = Barrier::new(original.len());
+    let lock = fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let gate = Barrier::new(original.len() + 1);
     std::thread::scope(|s| {
         for field in original.keys() {
             s.spawn(|| {
@@ -327,10 +329,33 @@ fn concurrent_config_writers_preserve_disjoint_edits_and_unknown_fields() {
                 config::save(&path, &original, &edit).unwrap();
             });
         }
+        // A ninth writer is still flushing its settings on a busy volume.
+        gate.wait();
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&path, "other_version = 27\n").unwrap();
+        drop(lock);
     });
     let all: BTreeMap<String, i32> = config::read(&path).unwrap();
     for key in original.keys() {
         assert_eq!(all[key], 1);
     }
     assert_eq!(all["other_version"], 27);
+}
+
+#[test]
+fn same_path_new_edition_cannot_replace_the_original_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    fs::write(&path, b"first").unwrap();
+    let mut db = Library::open(dir.path()).unwrap();
+    let original = register(&mut db, &path);
+    fs::write(&path, b"second").unwrap();
+    let other = Probe::open(&path).unwrap().verify().unwrap();
+    let cover = Thumbnail {
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    assert!(!db.cache_thumbnail(original, &other, &cover).unwrap());
+    assert!(db.thumbnail(original).unwrap().is_none());
 }

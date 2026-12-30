@@ -2,6 +2,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crossbeam_channel::{TryRecvError, bounded};
 
 use sepia_core::{SubpixelMode, ThemeKind, TypographyConfig};
 use sepia_layout::LayoutParams;
@@ -196,9 +199,23 @@ impl Settings {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SettingsFile {
     path: PathBuf,
-    saved: Settings,
+    // Only the serial book worker takes this lock. Consecutive dismissals
+    // and the exit barrier must all merge from the last successful write.
+    saved: Arc<Mutex<Settings>>,
+}
+
+impl SettingsFile {
+    pub(super) fn save(&self, settings: &Settings) -> io::Result<()> {
+        let mut saved = self.saved.lock().unwrap();
+        if *saved != *settings {
+            config::save(&self.path, &*saved, settings)?;
+            *saved = settings.clone();
+        }
+        Ok(())
+    }
 }
 
 impl SepiaApp {
@@ -206,7 +223,10 @@ impl SepiaApp {
         match Settings::read(&path) {
             Ok(saved) => {
                 self.settings = saved.clone();
-                self.settings_file = Some(SettingsFile { path, saved });
+                self.settings_file = Some(SettingsFile {
+                    path,
+                    saved: Arc::new(Mutex::new(saved)),
+                });
             }
             Err(_) => {
                 // Don't overwrite an unreadable file with the defaults.
@@ -217,14 +237,35 @@ impl SepiaApp {
 
     // Only on dismissal or exit, never on the hot path of a slider drag.
     pub(super) fn save_settings(&mut self) {
-        if let Some(file) = &mut self.settings_file
-            && file.saved != self.settings
-        {
-            if config::save(&file.path, &file.saved, &self.settings).is_ok() {
-                file.saved = self.settings.clone();
-            } else {
+        let Some(file) = self.settings_file.clone() else {
+            return;
+        };
+        let settings = self.settings.clone();
+        let waker = self.waker.clone();
+        let (reply, result) = bounded(1);
+        self.settings_result = Some(result);
+        self.scheduler.interactive(move || {
+            let saved = file.save(&settings).is_ok();
+            if reply.send(saved).is_ok()
+                && !saved
+                && let Some(waker) = waker
+            {
+                waker.wake();
+            }
+        });
+    }
+
+    pub(super) fn poll_settings(&mut self) {
+        let Some(receiver) = &self.settings_result else {
+            return;
+        };
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(true) => {}
+            Ok(false) | Err(TryRecvError::Disconnected) => {
                 self.notice = Some("设置未能保存到本地");
             }
         }
+        self.settings_result = None;
     }
 }

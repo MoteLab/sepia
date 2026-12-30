@@ -1,13 +1,14 @@
 //! Search one chapter at a time. Never let a query own a second full-book copy.
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use cpui::Waker;
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use memchr::memmem::Finder;
-use sepia_core::{BookId, BookSource, ChapterDoc, SearchSegment};
+use sepia_core::{BookId, BookSource, SearchSegment};
 
 use crate::scheduler::Shared;
+use crate::scheduler::text::{Source, TEXT_BUDGET, TextSession};
 
 const LIMIT: usize = 5000;
 /// Resident byte budget for search results and normalized text buffers (8 MiB).
@@ -22,13 +23,21 @@ pub struct Selection {
 
 pub struct Match {
     pub selection: Selection,
-    pub excerpt: String,
+    pub excerpt: Box<str>,
+    /// The excerpt includes at most 12 Unicode scalars before the match.
+    context_bytes: u8,
     pub chapter: Arc<str>,
 }
 
 impl Match {
+    pub fn excerpt_parts(&self) -> (&str, &str, &str) {
+        let (before, tail) = self.excerpt.split_at(usize::from(self.context_bytes));
+        let (hit, after) = tail.split_at(self.selection.bytes.len());
+        (before, hit, after)
+    }
+
     pub fn approx_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.excerpt.capacity()
+        std::mem::size_of::<Self>() + self.excerpt.len()
     }
 }
 
@@ -62,10 +71,10 @@ struct Folded {
 }
 
 impl Folded {
-    fn normalize(&mut self, block: u32, raw: &str) {
+    fn normalize(&mut self, block: u32, raw: &str, ascii_needle: bool) {
         self.text.clear();
         self.changes.clear();
-        if raw.is_ascii() {
+        if raw.is_ascii() || (ascii_needle && !raw.contains('İ') && !raw.contains('K')) {
             self.text.push_str(raw);
             self.text.make_ascii_lowercase();
             return;
@@ -111,151 +120,249 @@ impl Folded {
             change.source_range.end + (byte - change.normalized_range.end)
         }
     }
+
+    // Only called at a source character boundary, so a lowercase expansion
+    // is always completely before or after this cut.
+    fn normalized(&self, byte: usize) -> usize {
+        let n = self
+            .changes
+            .partition_point(|c| c.source_range.end as usize <= byte);
+        self.changes[..n].last().map_or(byte, |change| {
+            change.normalized_range.end as usize + byte - change.source_range.end as usize
+        })
+    }
 }
 
-fn scan(
-    doc: &ChapterDoc,
-    spine: usize,
-    keyword: &str,
+struct Query {
+    finder: Finder<'static>,
+    direct: bool,
+    ascii_needle: bool,
+    ascii_probe: Option<u8>,
     remaining: usize,
-    remaining_bytes: usize,
-    cancelled: impl Fn() -> bool,
-) -> Vec<Match> {
-    let mut hits = Vec::new();
-    let mut bytes_used = 0usize;
-    let finder = Finder::new(keyword);
-    let direct = is_case_invariant(keyword);
-    let mut folded = Folded::default();
-    let mut tail = String::new();
-    let mut previous = None;
-    let chapter: Arc<str> = doc.title.chars().take(96).collect::<String>().into();
-    for block in &doc.blocks {
-        if cancelled() {
-            break;
+    budget: usize,
+}
+
+impl Query {
+    fn new(keyword: &str, remaining: usize, budget: usize) -> Self {
+        // A required ASCII letter is a cheap negative test for multilingual
+        // text. İ and K can lowercase to ASCII, so never probe with i or k.
+        let ascii_probe = keyword
+            .bytes()
+            .find(|b| b.is_ascii_lowercase() && !matches!(b, b'i' | b'k'));
+        Self {
+            finder: Finder::new(keyword).into_owned(),
+            direct: is_case_invariant(keyword),
+            ascii_needle: keyword.is_ascii(),
+            ascii_probe,
+            remaining,
+            budget,
         }
-        if previous != Some((block.block_index, block.base_byte_offset)) {
-            tail.clear();
+    }
+
+    fn scan(&mut self, doc: &Source<'_>, spine: usize, cancelled: impl Fn() -> bool) -> Batch {
+        let mut batch = Batch::default();
+        if let Some(letter) = self.ascii_probe
+            && let Some(text) = doc.contiguous_text()
+            && memchr::memchr2(letter, letter.to_ascii_uppercase(), text.as_bytes()).is_none()
+        {
+            return batch;
         }
-        let prefix = tail.len();
-        let base = block.base_byte_offset - prefix as u32;
-        tail.push_str(&block.text);
-        let haystack = if direct {
-            tail.as_bytes()
-        } else {
-            folded.normalize(block.block_index, &tail);
-            folded.text.as_bytes()
-        };
-        for at in finder.find_iter(haystack) {
-            let (from, to) = if direct {
-                (at as u32, (at + keyword.len()) as u32)
-            } else {
-                (
-                    folded.original(at, false),
-                    folded.original(at + keyword.len(), true),
-                )
-            };
-            if to <= prefix as u32 {
+        let keyword = self.finder.needle();
+        let mut folded = Folded::default();
+        let mut tail = String::new();
+        let mut resume = 0;
+        let mut chapter: Option<Arc<str>> = None;
+        let mut blocks = doc.blocks().peekable();
+        while let Some(block) = blocks.next() {
+            if cancelled() {
+                break;
+            }
+            let continues = blocks.peek().is_some_and(|next| {
+                next.block_index == block.block_index
+                    && next.base_byte_offset == block.base_byte_offset + block.text.len() as u32
+            });
+            if tail.is_empty()
+                && !continues
+                && let Some(letter) = self.ascii_probe
+                && memchr::memchr2(letter, letter.to_ascii_uppercase(), block.text.as_bytes())
+                    .is_none()
+            {
                 continue;
             }
-            let before = &tail[..from as usize];
-            let after = &tail[to as usize..];
-            let start = before.char_indices().rev().nth(11).map_or(0, |(i, _)| i);
-            let end = to as usize + after.char_indices().nth(26).map_or(after.len(), |(i, _)| i);
-            let excerpt = tail[start..end].replace(['\n', '\r'], " ");
-            let hit = Match {
-                selection: Selection {
-                    spine,
-                    block: block.block_index,
-                    bytes: (base + from)..(base + to),
-                },
-                excerpt,
-                chapter: chapter.clone(),
+            let base = block.base_byte_offset - tail.len() as u32;
+            let text = if tail.is_empty() {
+                block.text
+            } else {
+                tail.push_str(block.text);
+                &tail
             };
-            let hit_bytes = hit.approx_bytes();
-            if bytes_used.saturating_add(hit_bytes) > remaining_bytes {
-                return hits;
+            let haystack = if self.direct {
+                text.as_bytes()
+            } else {
+                // A retained suffix must have the same normalized length
+                // on both passes, even if its preceding characters changed.
+                let local_needle = self.ascii_needle && !continues && tail.is_empty();
+                folded.normalize(block.block_index, text, local_needle);
+                folded.text.as_bytes()
+            };
+            let mut next = resume.max(haystack.len().saturating_sub(keyword.len() - 1));
+            for relative in self.finder.find_iter(&haystack[resume..]) {
+                let at = resume + relative;
+                next = next.max(at + keyword.len());
+                let (from, to) = if self.direct {
+                    (at as u32, (at + keyword.len()) as u32)
+                } else {
+                    (
+                        folded.original(at, false),
+                        folded.original(at + keyword.len(), true),
+                    )
+                };
+                let before = &text[..from as usize];
+                let after = &text[to as usize..];
+                let start = before.char_indices().rev().nth(11).map_or(0, |(i, _)| i);
+                let end =
+                    to as usize + after.char_indices().nth(26).map_or(after.len(), |(i, _)| i);
+                let excerpt = text[start..end].replace(['\n', '\r'], " ");
+                let first = chapter.is_none();
+                let title = chapter.get_or_insert_with(|| Arc::from(doc.title()));
+                let hit = Match {
+                    selection: Selection {
+                        spine,
+                        block: block.block_index,
+                        bytes: (base + from)..(base + to),
+                    },
+                    excerpt: excerpt.into_boxed_str(),
+                    context_bytes: (from as usize - start) as u8,
+                    chapter: title.clone(),
+                };
+                let mut bytes = hit.approx_bytes();
+                if first {
+                    bytes += title.len() + 2 * size_of::<usize>();
+                }
+                // Reserve for growth of the result vector as batches are merged.
+                let charge = bytes + size_of::<Match>();
+                if charge > self.budget {
+                    batch.capped = true;
+                    return batch;
+                }
+                self.budget -= charge;
+                self.remaining -= 1;
+                batch.bytes += bytes;
+                batch.matches.push(hit);
+                if self.remaining == 0 {
+                    batch.capped = true;
+                    return batch;
+                }
             }
-            bytes_used += hit_bytes;
-            hits.push(hit);
-            if hits.len() >= remaining {
-                return hits;
+            if continues {
+                // Keep context for excerpts, but resume *after* the previous
+                // non-overlapping match, in normalized bytes even inside İ.
+                let cut = text
+                    .char_indices()
+                    .rev()
+                    .nth(keyword.len() + 12)
+                    .map_or(0, |(i, _)| i);
+                resume = next
+                    - if self.direct {
+                        cut
+                    } else {
+                        folded.normalized(cut)
+                    };
+                if tail.is_empty() {
+                    tail.push_str(&block.text[cut..]);
+                } else {
+                    tail.drain(..cut);
+                }
+            } else {
+                tail.clear();
+                resume = 0;
             }
         }
-        // A semantic paragraph may span multiple layout chunks. Keep enough
-        // source characters for a match crossing the next chunk boundary.
-        if let Some((i, _)) = tail.char_indices().rev().nth(keyword.len() + 12) {
-            tail.drain(..i);
-        }
-        previous = Some((
-            block.block_index,
-            block.base_byte_offset + block.text.len() as u32,
-        ));
+        batch
     }
-    hits
 }
 
+#[derive(Default)]
 struct Batch {
     matches: Vec<Match>,
     bytes: usize,
-    failed: bool,
+    skipped: usize,
     capped: bool,
     last: bool,
+    notified: bool,
+}
+
+impl Batch {
+    fn changed(&self) -> bool {
+        self.last || self.skipped > 0 || !self.matches.is_empty()
+    }
 }
 
 struct Task {
     shared: Shared,
-    id: BookId,
-    book: Weak<dyn BookSource>,
-    token: Weak<()>,
-    keyword: String,
-    results: Sender<Batch>,
+    text: Weak<TextSession>,
+    query: Query,
+    results: Weak<Mutex<Batch>>,
     waker: Waker,
+    last_wake: Option<Instant>,
 }
 
 impl Task {
-    fn submit(self, spine: usize, remaining: usize, remaining_bytes: usize) {
+    fn submit(mut self, spine: usize) {
         self.shared.clone().interactive(move || {
-            let cancelled = || self.token.strong_count() == 0;
+            let cancelled = || self.results.strong_count() == 0;
             if cancelled() {
                 return;
             }
-            let Some(book) = self.book.upgrade() else {
+            let Some(text) = self.text.upgrade() else {
                 return;
             };
-            let doc = self.shared.for_search(self.id, book.as_ref(), spine);
-            let matches = doc.as_ref().map_or_else(Vec::new, |doc| {
-                scan(
-                    doc,
-                    spine,
-                    &self.keyword,
-                    remaining,
-                    remaining_bytes,
-                    cancelled,
-                )
-            });
-            let batch_bytes: usize = matches.iter().map(Match::approx_bytes).sum();
-            let left = remaining - matches.len();
-            let left_bytes = remaining_bytes.saturating_sub(batch_bytes);
-            let budget_full = left_bytes < std::mem::size_of::<Match>() + 64;
-            let capped = left == 0 || budget_full;
-            let last = capped || spine + 1 >= book.spine().len();
-            if cancelled()
-                || self
-                    .results
-                    .send(Batch {
-                        matches,
-                        bytes: batch_bytes,
-                        failed: doc.is_none(),
-                        capped,
-                        last,
-                    })
-                    .is_err()
-            {
+            let Some(book) = text.book() else {
                 return;
+            };
+            let mut batch = match text.load(&self.shared, book.as_ref(), spine) {
+                Some(doc) => self.query.scan(&doc, spine, cancelled),
+                None => Batch {
+                    skipped: 1,
+                    ..Default::default()
+                },
+            };
+            let last = batch.capped || spine + 1 >= book.spine().len();
+            batch.last = last;
+            if batch.changed() {
+                let Some(results) = self.results.upgrade() else {
+                    return;
+                };
+                // Publish one wake per unconsumed batch. Never hold the lock
+                // during I/O, matching, or a callback to the event loop.
+                let mut pending = results.lock().unwrap();
+                if !pending.changed() {
+                    *pending = batch;
+                } else {
+                    pending.matches.append(&mut batch.matches);
+                    pending.bytes += batch.bytes;
+                    pending.skipped += batch.skipped;
+                    pending.capped = batch.capped;
+                    pending.last = last;
+                }
+                // Show the first match and completion immediately. While the
+                // user is typing, do not wake once for every tiny chapter.
+                let wake = !pending.notified
+                    && (last
+                        || self
+                            .last_wake
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(8)));
+                if wake {
+                    pending.notified = true;
+                    self.last_wake = Some(Instant::now());
+                }
+                drop(pending);
+                if wake {
+                    self.waker.wake();
+                }
             }
-            self.waker.wake();
-            if !last {
-                self.submit(spine + 1, left, left_bytes);
+            if !last && !cancelled() {
+                self.submit(spine + 1);
             }
         });
     }
@@ -268,24 +375,27 @@ pub struct Search {
     pub skipped: usize,
     match_bytes: usize,
     capped: bool,
-    token: Option<Arc<()>>,
-    batches: Option<Receiver<Batch>>,
+    text: Option<Arc<TextSession>>,
+    batches: Option<Arc<Mutex<Batch>>>,
     pub focus: bool,
 }
 
 impl Search {
     pub fn approx_bytes(&self) -> usize {
+        let queued = self.batches.as_ref().map_or(0, |b| {
+            let batch = b.lock().unwrap();
+            batch.bytes + (batch.matches.capacity() - batch.matches.len()) * size_of::<Match>()
+        });
         self.query.capacity()
-            + self.matches.capacity() * std::mem::size_of::<Match>()
-            + self
-                .match_bytes
-                .saturating_sub(self.matches.len() * std::mem::size_of::<Match>())
+            + self.text.as_ref().map_or(0, |t| t.bytes())
+            + queued
+            + (self.matches.capacity() - self.matches.len()) * size_of::<Match>()
+            + self.match_bytes
     }
 
     pub fn start(&mut self, shared: Shared, id: BookId, book: &Arc<dyn BookSource>, waker: Waker) {
-        self.cancel();
-        self.matches.clear();
-        self.matches.shrink_to_fit();
+        self.batches = None;
+        self.matches = Vec::new();
         self.match_bytes = 0;
         self.capped = false;
         self.skipped = 0;
@@ -293,38 +403,45 @@ impl Search {
         if keyword.is_empty() || book.spine().is_empty() {
             return;
         }
-        let token = Arc::new(());
-        let (results, rx) = unbounded();
-        self.batches = Some(rx);
+        let text = shared.search_text(id, book);
+        let results = Arc::new(Mutex::new(Batch::default()));
+        let budget = DEFAULT_SEARCH_CACHE_BYTES
+            .saturating_sub(TEXT_BUDGET + self.query.capacity() + keyword.len());
         let task = Task {
             shared,
-            id,
-            book: Arc::downgrade(book),
-            token: Arc::downgrade(&token),
-            keyword,
-            results,
+            text: Arc::downgrade(&text),
+            query: Query::new(&keyword, LIMIT, budget),
+            results: Arc::downgrade(&results),
             waker,
+            last_wake: None,
         };
-        self.token = Some(token);
-        let budget = DEFAULT_SEARCH_CACHE_BYTES.saturating_sub(self.query.capacity());
-        task.submit(0, LIMIT, budget);
-    }
-
-    pub fn cancel(&mut self) {
-        self.token = None;
-        self.batches = None;
+        self.text = Some(text);
+        self.batches = Some(results);
+        task.submit(0);
     }
 
     pub fn poll(&mut self) {
-        while let Some(batch) = self.batches.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.match_bytes = self.match_bytes.saturating_add(batch.bytes);
+        let Some(results) = &self.batches else {
+            return;
+        };
+        let batch = std::mem::take(&mut *results.lock().unwrap());
+        self.match_bytes += batch.bytes;
+        if self.matches.is_empty() {
+            self.matches = batch.matches;
+        } else {
             self.matches.extend(batch.matches);
-            self.skipped += usize::from(batch.failed);
-            self.capped |= batch.capped;
-            if batch.last {
-                self.cancel();
-            }
         }
+        self.skipped += batch.skipped;
+        self.capped |= batch.capped;
+        if batch.last {
+            self.batches = None;
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.batches = None;
+        self.text = None;
+        self.focus = false;
     }
 
     pub fn status(&self) -> String {
@@ -344,85 +461,4 @@ impl Search {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use sepia_core::{BlockKind, BlockStyle, InlineSpan, InlineStyle, TextBlock};
-
-    #[test]
-    fn expanded_lowercase_and_style_boundaries_map_back_to_source_bytes() {
-        let mut block = TextBlock::plain(
-            7,
-            BlockKind::Paragraph,
-            "İ海ABC风K后".into(),
-            BlockStyle::default(),
-        );
-        block.spans.push(InlineSpan::Text {
-            byte_range: 5..8,
-            style: InlineStyle {
-                bold: true,
-                ..Default::default()
-            },
-        });
-        let doc = ChapterDoc::new("a", "章", vec![block]);
-        for (q, original) in [
-            ("i", "İ"),
-            ("\u{307}海", "İ海"),
-            ("海abc风", "海ABC风"),
-            ("k后", "K后"),
-            ("后", "后"),
-        ] {
-            let hits = scan(&doc, 0, q, 5, DEFAULT_SEARCH_CACHE_BYTES, || false);
-            assert_eq!(hits.len(), 1);
-            let range = &hits[0].selection.bytes;
-            assert_eq!(
-                &doc.blocks[0].text[range.start as usize..range.end as usize],
-                original
-            );
-        }
-    }
-
-    #[test]
-    fn split_paragraphs_match_once_and_cancel_before_next_block() {
-        let block = TextBlock::plain(
-            1,
-            BlockKind::Paragraph,
-            format!("{}aBc尾", "x".repeat(4095)),
-            BlockStyle::default(),
-        );
-        let doc = ChapterDoc::new("a", "章", vec![block]);
-        assert!(doc.blocks.len() > 1);
-        let hits = scan(&doc, 0, "abc", 10, DEFAULT_SEARCH_CACHE_BYTES, || false);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].selection.bytes, 4095..4098);
-        assert!(scan(&doc, 0, "x", 10, DEFAULT_SEARCH_CACHE_BYTES, || true).is_empty());
-    }
-
-    #[test]
-    fn search_respects_byte_budget_and_reclaims_memory_on_clear() {
-        let repeated = "测试关键词出现很多次。".repeat(300);
-        let doc = ChapterDoc::from_plain_text("a", "章", &repeated);
-        let hits = scan(&doc, 0, "关键词", 5000, 1024, || false);
-        let bytes: usize = hits.iter().map(Match::approx_bytes).sum();
-        assert!(!hits.is_empty());
-        assert!(bytes <= 1024, "expected search scan <= 1024 B, got {bytes}");
-
-        let mut search = Search {
-            query: "关键词".into(),
-            matches: hits,
-            match_bytes: bytes,
-            ..Default::default()
-        };
-        assert!(search.approx_bytes() > 0 && search.approx_bytes() <= DEFAULT_SEARCH_CACHE_BYTES);
-        search.query.clear();
-        let book: Arc<dyn BookSource> =
-            Arc::new(sepia_core::PlainTextBook::single_chapter("书", "a", "x"));
-        search.start(
-            crate::scheduler::Scheduler::default().shared,
-            BookId(1),
-            &book,
-            Waker::new(|| {}),
-        );
-        assert!(search.matches.is_empty());
-        assert_eq!(search.matches.capacity(), 0);
-    }
-}
+mod tests;

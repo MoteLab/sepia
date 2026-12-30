@@ -145,6 +145,8 @@ impl SepiaApp {
                     .disabled(visible < 76.0)
                     .children(open_book_button);
                 ui.spacer();
+                ui.text("目录").font_semibold().truncate();
+                ui.spacer();
                 ui.row()
                     .opacity(fade(112.0))
                     .disabled(visible < 112.0)
@@ -171,16 +173,18 @@ impl SepiaApp {
         let chapter_count = entry.book.spine().len();
         let mut clicked_row = None;
         let theme = ui.theme();
-        let row_h = 24.0 * theme.text_scale;
-        let header_h = (72.0 * theme.text_scale).min(height * 0.4);
+        let row_h = 32.0 * theme.text_scale;
+        let header_h = (84.0 * theme.text_scale).min(height * 0.4);
         let normal = Theme {
-            row_height: row_h - 2.0,
+            row_height: row_h - 3.0,
+            radius_sm: 7.,
             ..theme
         };
         let selected = Theme {
+            foreground: theme.accent,
             muted: theme
                 .surface
-                .mix(theme.accent, if theme.is_dark() { 0.32 } else { 0.16 }),
+                .mix(theme.accent, if theme.is_dark() { 0.18 } else { 0.10 }),
             ..normal
         };
         ui.row().w_fill().h(header_h).px(16).gap(10).children(|ui| {
@@ -192,13 +196,19 @@ impl SepiaApp {
                     .alt("书籍封面");
             }
             ui.column().w_fill().gap(3).children(|ui| {
-                ui.text(&metadata.title).font_semibold().truncate();
+                ui.text(&metadata.title)
+                    .font_semibold()
+                    .text_size(16)
+                    .truncate();
                 if !author.is_empty() && header_h >= 60.0 {
                     ui.text(&author).text_sm().muted().truncate();
                 }
-                ui.text(format_args!("共 {chapter_count} 章"))
-                    .text_sm()
-                    .muted();
+                ui.text(format_args!(
+                    "第 {} 章，共 {chapter_count} 章",
+                    self.session.spine_index + 1
+                ))
+                .text_sm()
+                .muted();
             });
         });
         ui.column().fill().p(PADDING).gap(PADDING).children(|ui| {
@@ -212,7 +222,7 @@ impl SepiaApp {
                     .scrollbar_gutter()
                     .show(|ui, index| {
                         let row = &rows[index];
-                        let indent = f32::from(row.depth) * 16.0;
+                        let indent = f32::from(row.depth) * 13.0;
                         ui.row().w_fill().h(row_h).pl(indent).children(|ui| {
                             if row.is_group() {
                                 ui.text(&row.title).offset(8, 0).font_semibold().truncate();
@@ -228,6 +238,17 @@ impl SepiaApp {
                                 ui.sidebar_item(&mut choice, Some(index), &row.title)
                                     .response()
                             });
+                            if current == Some(index) {
+                                ui.column()
+                                    .absolute()
+                                    .left(indent)
+                                    .top(row_h * 0.25)
+                                    .w(3.)
+                                    .h(row_h * 0.5)
+                                    .rounded(2.)
+                                    .bg(theme.accent)
+                                    .children(|_| {});
+                            }
                             if response.hovered()
                                 && ui
                                     .font_system()

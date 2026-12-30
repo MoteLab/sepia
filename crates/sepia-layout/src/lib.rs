@@ -136,47 +136,75 @@ impl LayoutEngine {
         if !first.clusters.is_empty() && !lines.clone().any(|line| line.clusters.is_empty()) {
             return Some(());
         }
-        // Bound the semantic block by the source bytes represented in this layout.
-        // The last line's exclusive end may be the start of the next virtual chunk.
-        let last = lines.next_back().unwrap_or(first);
-        let after_fragment = |offset| {
-            doc.blocks
-                .partition_point(|b| (b.block_index, b.base_byte_offset) <= (block_index, offset))
-        };
-        let start = after_fragment(first.byte_start).saturating_sub(1);
-        let end = after_fragment(last.byte_end.saturating_sub(1).max(first.byte_start));
-        if start >= end || doc.blocks[start].block_index != block_index {
-            return Some(());
+        // Keep the old hit boxes untouched if another navigation supersedes
+        // the search. Existing Parley lines already describe the exact wraps.
+        let mut computed = Vec::new();
+        let mut retained = true;
+        for line in std::iter::once(first).chain(lines.clone()) {
+            let model::LineGlyphs::Deferred(source) = &line.glyphs else {
+                retained = false;
+                break;
+            };
+            if cancelled() {
+                return None;
+            }
+            computed.push((
+                line.byte_start,
+                line.byte_end,
+                line.inline_offset,
+                source.clusters(line.byte_start),
+            ));
         }
-        let items = self.shape_blocks(
-            doc,
-            start..end,
-            column_params,
-            image_sizer,
-            &mut [],
-            cancelled,
-            true,
-        )?;
+        if !retained {
+            computed.clear();
+            // Bound the semantic block by the source bytes represented in this layout.
+            // The last line's exclusive end may be the start of the next virtual chunk.
+            let last = lines.next_back().unwrap_or(first);
+            let after_fragment = |offset| {
+                doc.blocks.partition_point(|b| {
+                    (b.block_index, b.base_byte_offset) <= (block_index, offset)
+                })
+            };
+            let start = after_fragment(first.byte_start).saturating_sub(1);
+            let end = after_fragment(last.byte_end.saturating_sub(1).max(first.byte_start));
+            if start >= end || doc.blocks[start].block_index != block_index {
+                return Some(());
+            }
+            self.shape_blocks(
+                doc,
+                start..end,
+                column_params,
+                image_sizer,
+                &mut [],
+                cancelled,
+                true,
+                &mut |item| {
+                    if let FlowItem::Line(line) = item {
+                        computed.push((
+                            line.byte_start,
+                            line.byte_end,
+                            line.inline_offset,
+                            line.clusters,
+                        ));
+                    }
+                },
+            )?;
+        }
         if cancelled() {
             return None;
         }
         // Pagination and spread pairing preserve line order. Move the clusters
         // in one pass instead of searching all reshaped lines for every line.
-        let computed = items.into_iter().filter_map(|item| match item {
-            FlowItem::Line(line) => Some(line),
-            _ => None,
-        });
         let lines = chapter
             .pages
             .iter_mut()
             .flat_map(|page| &mut page.lines)
             .filter(|line| line.block_index == block_index);
-        for (line, shaped) in lines.zip(computed) {
+        for (line, (start, end, inline, clusters)) in lines.zip(computed) {
             if line.clusters.is_empty()
-                && (line.byte_start, line.byte_end, line.inline_offset)
-                    == (shaped.byte_start, shaped.byte_end, shaped.inline_offset)
+                && (line.byte_start, line.byte_end, line.inline_offset) == (start, end, inline)
             {
-                line.clusters = shaped.clusters;
+                line.clusters = clusters;
             }
         }
         Some(())
@@ -195,13 +223,8 @@ impl LayoutEngine {
         F: FnMut(&ImageBlockData) -> Option<(u32, u32)>,
     {
         let started = Instant::now();
-        let scale = params.scale_factor.max(0.5);
-        let content_w = params.content_width_px();
-        let content_h = params.content_height_px();
-        let margin_x = params.margin_x_px();
-        let margin_y = params.margin_y_px();
-
-        let items = self.shape_blocks(
+        let mut paginator = pagination::Paginator::new(params);
+        self.shape_blocks(
             doc,
             block_range,
             params,
@@ -209,21 +232,18 @@ impl LayoutEngine {
             cached,
             cancelled,
             false,
+            &mut |item| paginator.push(item),
         )?;
-        let total_lines = items
-            .iter()
-            .filter(|it| matches!(it, FlowItem::Line(_)))
-            .count();
-        let pages =
-            pagination::paginate_items(items, margin_x, margin_y, content_w, content_h, scale);
+        let pages = paginator.finish();
+        let total_lines = pages.iter().map(|page| page.lines.len()).sum();
 
         Some(ChapterLayout {
             spine_href: doc.spine_href.clone(),
             viewport_width_px: params.viewport_width_px,
             viewport_height_px: params.viewport_height_px,
-            scale_factor: scale,
-            margin_x_px: margin_x,
-            margin_y_px: margin_y,
+            scale_factor: params.scale_factor.max(0.5),
+            margin_x_px: params.margin_x_px(),
+            margin_y_px: params.margin_y_px(),
             pages,
             total_lines,
             layout_elapsed_us: started.elapsed().as_micros() as u64,
@@ -266,7 +286,7 @@ struct RawLine {
     table_divider_after: bool,
     decorations: Vec<LineDeco>,
     images: Vec<PositionedImage>,
-    runs: Vec<PositionedGlyphRun>,
+    glyphs: model::LineGlyphs,
 }
 
 enum FlowItem {

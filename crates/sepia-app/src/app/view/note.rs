@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cpui::Ui;
+use cpui::{Scrollbar, Ui};
 use crossbeam_channel::{Receiver, bounded};
 
 use super::SepiaApp;
@@ -49,7 +49,15 @@ impl SepiaApp {
             note.text = text;
         }
         ui.dialog("footnote").title("脚注").children(|ui| {
-            ui.text(&note.text);
+            let max_height = (ui.window_size().1 * 0.5).max(64.);
+            ui.scroll()
+                .w_fill()
+                .max_h(max_height)
+                .scrollbar(Scrollbar::Auto)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    ui.text(&note.text).w_fill().line_height(22);
+                });
             ui.row().w_fill().justify_end().children(|ui| {
                 if ui.button("返回正文").primary().clicked() {
                     ui.close_dialog("footnote");
